@@ -1,5 +1,19 @@
 # Use of DecRADAR
 
+## Dish selection
+
+The program starts with this screen. Click a dish, or build your own:
+
+| Control | Effect |
+|---|---|
+| `Band` | L, S, C, X, Ku or Ka: wavelength, transmitter power and loss in the air |
+| `Diameter` | Beam width and gain. A large dish is heavy, so it turns slowly |
+| `Feed` | `Wide search`: the search beam is 8° high. `Pencil`: the narrow beam also in search |
+
+`RESULT` shows the beam, the gain and the detection range. A double click on a dish starts the radar
+immediately. `Select a dish` in the window opens this screen again. A new dish starts the scenario
+again, and the first targets are nearer for a radar with a short range.
+
 ## Displays
 
 | Display | Contents |
@@ -17,7 +31,8 @@ target positions in red, or in white on the blind zone chart.
 
 | Key | Action |
 |---|---|
-| Left click | Lock the track or plot at this place |
+| Left click | Lock the track or plot at this place. Pulse mode: the strongest echo there |
+| Shift + click | Hold this place. The dish stays there and tracks nothing |
 | Right click | Move the cursor. The echo sound uses its range in search |
 | `1` to `4` | Pulse, HPRF, MPRF, LPRF |
 | `L` | Lock the best track |
@@ -26,13 +41,30 @@ target positions in red, or in white on the blind zone chart.
 | `T` | Truth on or off |
 | `M` | Mute |
 
+## Ground echoes in Pulse mode
+
+Pulse mode has no Doppler, so it can lock a hill, a building or a mast. Click a bright place on the
+B-scope. The range gate takes the strongest echo within 0.5 nm, and the lock can move to a stronger
+echo near it. `STATIONARY ECHO` appears when the echo has no speed. With `Hold`, the `Tilt` control
+moves the dish up and down.
+
+A clutter map keeps the level of the last scan. An echo that does not become much stronger makes no
+track, so the B-scope shows only targets that move.
+
+## Small dish
+
+The picture at the bottom left shows the true position of the dish. The two dials show the motor
+shafts. A dial shows a ring in place of a pointer when the shaft turns too fast to see.
+
 ## Things to try
 
 1. Select `Beam turns` and MPRF, and lock the target. The lock breaks when the target flies across.
 2. Select `Low intruder` with a tilt of -6°. Compare Pulse with MPRF.
 3. Select `Tail chase` and HPRF. The target is in the sidelobe clutter.
-4. Select `Ground dish`, and set `Max speed` to 150°/s and `Accel` to 600°/s². The motors lose
+4. Select the `Tracking` dish, and set `Max speed` to 150°/s and `Accel` to 600°/s². The motors lose
    steps and the bearings become wrong. Push `Home` to correct the step count.
+5. Select Pulse, and lock the ground. Then lock a target that flies low over a hill.
+6. Select the `Millimetre` dish. Its beam is 0.75° wide, but the air takes much of its power.
 
 ## Sounds
 
@@ -45,4 +77,5 @@ target positions in red, or in white on the blind zone chart.
 ## Command line
 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
-`--shot FILE.png` saves a picture of the window.
+`--shot FILE.png` saves a picture of the window. `--band`, `--dish` and `--feed` select the antenna.
+The selection screen opens only when there are no radar options.

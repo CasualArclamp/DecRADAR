@@ -1,4 +1,4 @@
-//! Long locks with several seeds: lock time and largest errors. stt MODE air|ground
+//! Long locks with several seeds: lock time and largest errors. stt MODE air|ground [BAND METRES]
 use decradar::{engine::*, wave::Mode, world::*};
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -6,7 +6,13 @@ fn main() {
     let ground = a[1] == "ground";
     let mut held = 0;
     for seed in 0..12 {
-        let c = Controls { mode, platform: if ground { Platform::Ground } else { Platform::Airborne }, scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
+        let platform = if ground { Platform::Ground } else { Platform::Airborne };
+        let mut antenna = Antenna::of(platform);
+        if let (Some(b), Some(d)) = (a.get(2), a.get(3)) {
+            antenna.band = Band::ALL.iter().find(|x| x.1 == b).unwrap().0;
+            antenna.size = d.parse().unwrap();
+        }
+        let c = Controls { mode, platform, antenna, drive: decradar::servo::Drive::of(antenna.size), scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
         let mut e = Engine::new(c, seed);
         while e.world.time < 10.0 { e.step(); }
         let l = e.world.look(&e.world.targets[0]);

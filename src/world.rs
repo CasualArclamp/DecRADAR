@@ -16,7 +16,87 @@ pub enum Platform {
     Ground,
 }
 
-/// The fixed hardware values of a radar.
+/// The radar bands, with a typical wavelength for each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Band {
+    L,
+    S,
+    C,
+    X,
+    Ku,
+    Ka,
+}
+
+impl Band {
+    pub const ALL: [(Band, &'static str); 6] =
+        [(Band::L, "L"), (Band::S, "S"), (Band::C, "C"), (Band::X, "X"), (Band::Ku, "Ku"), (Band::Ka, "Ka")];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|b| b.0 == self).unwrap().1
+    }
+    /// Wavelength (m), transmitter peak power (W) and loss in air at sea level (dB/km, one way).
+    fn values(self) -> (f64, f64, f64) {
+        match self {
+            Band::L => (0.230, 100e3, 0.005),
+            Band::S => (0.100, 80e3, 0.006),
+            Band::C => (0.0535, 60e3, 0.008),
+            Band::X => (0.030, 40e3, 0.012),
+            Band::Ku => (0.0187, 20e3, 0.025),
+            Band::Ka => (0.0086, 8e3, 0.09),
+        }
+    }
+    pub fn lambda(self) -> f64 {
+        self.values().0
+    }
+}
+
+/// The feed that the ground dish uses for search. A track always uses the pencil beam.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feed {
+    /// A second feed makes the beam 8 degrees high.
+    Wide,
+    Pencil,
+}
+
+/// The antenna that the user selects.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Antenna {
+    pub band: Band,
+    /// Diameter, metres.
+    pub size: f64,
+    pub feed: Feed,
+}
+
+impl Antenna {
+    pub fn of(p: Platform) -> Self {
+        match p {
+            Platform::Airborne => Self { band: Band::X, size: 0.65, feed: Feed::Pencil },
+            Platform::Ground => Self { band: Band::C, size: 2.5, feed: Feed::Wide },
+        }
+    }
+    /// Beam width of the full dish at -3 dB, degrees.
+    pub fn beam(&self) -> f64 {
+        70.0 * self.band.lambda() / self.size
+    }
+    /// Half of the scan width at the start, degrees. A narrow beam turns slowly, so it gets
+    /// a sector.
+    pub fn scan(&self, p: Platform) -> f64 {
+        if p == Platform::Ground && self.beam() > 1.4 { 180.0 } else { 60.0 }
+    }
+    /// Smallest and largest diameter: the beam stays between 0.3 and 12 degrees.
+    pub fn limits(band: Band, p: Platform) -> (f64, f64) {
+        let l = 70.0 * band.lambda();
+        let max = if p == Platform::Ground { 9.0 } else { 1.5 };
+        let round = |v: f64| (v * 20.0).ceil() / 20.0;
+        (round((l / 12.0).max(0.3)), round(l / 0.3).min(max))
+    }
+    pub fn fit(mut self, p: Platform) -> Self {
+        let (a, b) = Self::limits(self.band, p);
+        self.size = self.size.clamp(a, b);
+        self
+    }
+}
+
+/// The hardware values of a radar.
 #[derive(Clone, Copy, Debug)]
 pub struct Hardware {
     pub lambda: f64,
@@ -29,23 +109,38 @@ pub struct Hardware {
     pub peak_w: f64,
     /// Noise figure plus system losses.
     pub loss_db: f64,
-}
-
-impl Platform {
-    pub fn hardware(self) -> Hardware {
-        let d = std::f64::consts::PI / 180.0;
-        match self {
-            Platform::Airborne => {
-                Hardware { lambda: 0.030, bw_az: 3.3 * d, bw_el: 3.3 * d, gain_db: 34.5, lobes_db: [-35.0, -48.0], peak_w: 20e3, loss_db: 6.0 }
-            }
-            Platform::Ground => {
-                Hardware { lambda: 0.0535, bw_az: 1.5 * d, bw_el: 8.0 * d, gain_db: 34.0, lobes_db: [-30.0, -40.0], peak_w: 60e3, loss_db: 8.0 }
-            }
-        }
-    }
+    /// Loss in air at sea level, dB/km, one way.
+    pub air_db: f64,
 }
 
 impl Hardware {
+    /// The values for an antenna. `track`: the pencil beam of a dish with a wide search feed.
+    pub fn new(p: Platform, a: &Antenna, track: bool) -> Self {
+        let (lambda, power, air_db) = a.band.values();
+        let bw = a.beam().to_radians();
+        let (eff, lobes_db, peak_w, loss_db) = match p {
+            Platform::Airborne => (0.61, [-35.0, -48.0], power / 2.0, 6.0),
+            Platform::Ground => (0.60, [-30.0, -40.0], power, 8.0),
+        };
+        let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
+        let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
+        let bw_el = if wide { bw.max(8f64.to_radians()) } else { bw };
+        Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db }
+    }
+    /// Loss in the air on the way out and back, as a power factor. The air gets thin with
+    /// height (`h1` to `h2`, metres), and the loss with it.
+    pub fn air(&self, h1: f64, h2: f64, range: f64) -> f64 {
+        const H: f64 = 3500.0;
+        let (a, b) = ((-h1.max(0.0) / H).exp(), (-h2.max(0.0) / H).exp());
+        let d = h2.max(0.0) - h1.max(0.0);
+        let mean = if d.abs() < 50.0 { (a + b) / 2.0 } else { H * (a - b) / d };
+        10f64.powf(-2.0 * self.air_db * range / 1000.0 * mean / 10.0)
+    }
+    /// Detection range in clear air, metres: 5 square metres, 64 pulses of 10 us, 13 dB.
+    pub fn reach(&self) -> f64 {
+        let free = (self.snr1(10e-6) * 64.0 * 5.0 / 20.0).powf(0.25);
+        (0..12).fold(free, |r, _| 0.5 * (r + free * self.air(20.0, 5000.0, r).powf(0.25)))
+    }
     /// One-way antenna pattern relative to the peak, dB: a Gaussian main lobe on a
     /// sidelobe floor.
     pub fn pattern_db(&self, daz: f64, del: f64) -> f64 {
@@ -127,25 +222,38 @@ pub struct World {
     pub own_speed: f64,
     pub alt: f64,
     pub time: f64,
+    /// Time at which the scenario started.
+    start: f64,
     pub targets: Vec<Target>,
     pub scenario: Scenario,
+    /// Scale of the scenario distances: a small dish gets nearer targets.
+    near: f64,
     next_id: u32,
 }
 
 impl World {
-    pub fn new(platform: Platform, scenario: Scenario) -> Self {
+    /// `time`: the simulator clock. It never goes back, because the displays use it.
+    pub fn new(platform: Platform, scenario: Scenario, reach: f64, time: f64) -> Self {
         let (alt, spd) = match platform {
             Platform::Airborne => (20_000.0 * FT, 480.0 * KT),
             Platform::Ground => (20.0, 0.0),
         };
         let mut w =
-            Self { platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time: 0.0, targets: vec![], scenario, next_id: 1 };
+            Self { near: Self::near(platform, reach), platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time, start: time, targets: vec![], scenario, next_id: 1 };
         w.load(scenario);
         w
     }
 
+    /// Scale of the scenario distances for a radar with this detection range.
+    pub fn near(p: Platform, reach: f64) -> f64 {
+        // The dish turns through 360 degrees and sees each target less often.
+        let full = if p == Platform::Ground { 115.0 } else { 75.0 };
+        (reach / (full * NM)).clamp(0.12, 1.0)
+    }
+
     pub fn load(&mut self, s: Scenario) {
         self.scenario = s;
+        self.start = self.time;
         self.targets.clear();
         // range nm, azimuth deg, altitude ft, speed kt, aspect, cycle s, RCS m2
         let list: &[(f64, f64, f64, f64, Turn, f64, f64)] = match s {
@@ -165,7 +273,7 @@ impl World {
             ],
         };
         for &(r, az, alt, spd, turn, cycle, rcs) in list {
-            self.spawn(r * NM, az.to_radians(), alt * FT, spd * KT, turn, cycle, rcs);
+            self.spawn(r * NM * self.near, az.to_radians(), alt * FT * self.near, spd * KT, turn, cycle, rcs);
         }
     }
 
@@ -192,7 +300,7 @@ impl World {
     /// Heading that gives the ordered aspect.
     fn steer(&self, t: &Target) -> f64 {
         let to_radar = (self.own[0] - t.pos[0]).atan2(self.own[1] - t.pos[1]);
-        let turn = if t.cycle > 0.0 && (self.time / t.cycle) as u64 % 2 == 1 { Turn::Beam } else { t.turn };
+        let turn = if t.cycle > 0.0 && ((self.time - self.start) / t.cycle) as u64 % 2 == 1 { Turn::Beam } else { t.turn };
         match turn {
             Turn::Hot => to_radar,
             // Beam to the radar line: the shorter way round.
@@ -227,7 +335,7 @@ impl World {
                 let (alt, id) = (self.targets[i].pos[2], self.next_id);
                 self.next_id += 1;
                 let az = (f64::from(rng.f32()) - 0.5) * 1.2;
-                let r = if self.targets[i].turn == Turn::Cold { 10.0 } else { 45.0 } * NM;
+                let r = if self.targets[i].turn == Turn::Cold { 10.0 } else { 45.0 } * NM * self.near;
                 let own = self.own;
                 let t = &mut self.targets[i];
                 t.id = id;

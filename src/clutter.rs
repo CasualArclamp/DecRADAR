@@ -3,6 +3,10 @@
 //! of many patches is a complex normal process, so its slow-time samples come from a
 //! folded power spectrum: this is exact in its statistics and it needs no sample for
 //! each patch and pulse.
+//!
+//! The ground radar does not move, so its ground echo is steady: each patch keeps the
+//! amplitude and phase of its place, and only a tenth of the power moves with the wind.
+//! Some patches also have a building or a mast. The radar can lock on such echoes.
 
 use crate::dsp::{C32, Plans, Rng, wrap};
 use crate::wave::Wave;
@@ -18,6 +22,8 @@ pub struct Patch {
     width: f64,
     /// Signal to noise ratio for one second of transmitted pulse.
     power: f64,
+    /// Steady amplitude (root of the same unit). Zero: the full power fluctuates.
+    fixed: C32,
     daz: f32,
     del: f32,
 }
@@ -28,6 +34,15 @@ fn hash(x: i64, y: i64) -> f64 {
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 32;
     (h & 0xFFFF_FFFF) as f64 / 4_294_967_296.0
+}
+
+/// The part of the steady ground echo that moves with the wind.
+const WIND: f64 = 0.1;
+
+/// Complex normal value that belongs to a place.
+fn fixed_cn(x: i64, y: i64) -> C32 {
+    let (u, v) = (hash(x, y).max(1e-9), hash(x + 7919, y - 104_729));
+    C32::from_polar((-u.ln()).sqrt() as f32, (TAU * v) as f32)
 }
 
 /// Smooth noise, 0 to 1.
@@ -65,8 +80,10 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
     let vm = main_lobe_speed(w, az, el);
     let max = if w.platform == Platform::Airborne { 200e3 } else { 150e3f64 };
     let snr1 = hw.snr1(1.0);
-    let mut patch = |r: f64, a: f64, da: f64, rng: &mut Rng| {
-        let a = a + (f64::from(rng.f32()) - 0.5) * da;
+    // `cell`: the ring and the azimuth step of a steady patch.
+    let mut patch = |r: f64, a: f64, da: f64, cell: Option<(i64, i64)>, rng: &mut Rng| {
+        let jitter = cell.map_or_else(|| f64::from(rng.f32()), |(i, j)| hash(i + 31, j + 17));
+        let a = a + (jitter - 0.5) * da;
         let mut sin_g = h / r - r / (2.0 * RE);
         let rg = (r * r - h * h).max(0.0).sqrt();
         let (x, y) = (w.own[0] + rg * a.sin(), w.own[1] + rg * a.cos());
@@ -91,11 +108,24 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
         // Leaves and grass move a little.
         let wind = f64::from(rng.cn().re) * 0.25;
         let v = w.own_speed * a.cos() * depress.cos() - vm + wind;
+        let k = snr1 * g * hw.air(h, 0.0, r);
+        let power = k * sigma0 * DR * da / (r * r * r);
+        let fixed = cell.map_or(C32::default(), |(i, j)| {
+            let mut v = fixed_cn(i, j) * (power * (1.0 - WIND)).sqrt() as f32;
+            // Buildings and masts: 300 to 30 000 square metres, more of them in towns.
+            let km2 = DR * da * r / 1e6;
+            if hash(i - 53, j + 977) < 0.12 * km2 * texture(x, y).min(4.0) {
+                let rcs = 10f64.powf(2.5 + 2.0 * hash(i + 211, j));
+                v += C32::from_polar((k * rcs / r.powi(4)).sqrt() as f32, (TAU * hash(i, j + 331)) as f32);
+            }
+            v
+        });
         out.push(Patch {
             range: r,
             fd: 2.0 * v / hw.lambda,
             width: (2.0 * w.own_speed / hw.lambda * a.sin() * depress.cos() * da).abs(),
-            power: snr1 * g * sigma0 * DR * da / (r * r * r),
+            power,
+            fixed,
             daz: daz.clamp(-hw.bw_az, hw.bw_az) as f32,
             del: del.clamp(-hw.bw_el, hw.bw_el) as f32,
         });
@@ -103,16 +133,25 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
     let mut r = h.max(150.0) + 1.0;
     let main = 3.0 * hw.bw_az;
     while r < max {
-        for i in 0..12 {
+        if w.platform == Platform::Ground {
+            // A fixed grid on the ground, a quarter of a beam wide.
+            let n = (TAU / (hw.bw_az / 4.0)).ceil();
+            let da = TAU / n;
+            let first = ((az - main / 2.0) / da).floor() as i64;
+            for j in first..=first + 12 {
+                patch(r, (j as f64 + 0.5) * da, da, Some(((r / DR) as i64, j.rem_euclid(n as i64))), rng);
+            }
+        }
+        for i in (0..12).take_while(|_| w.platform == Platform::Airborne) {
             let da = main / 12.0;
-            patch(r, az - main / 2.0 + (f64::from(i) + 0.5) * da, da, rng);
+            patch(r, az - main / 2.0 + (f64::from(i) + 0.5) * da, da, None, rng);
         }
         // Sidelobes: far rings add nothing that the receiver can see.
         if r < 30e3 {
             let n = 24;
             let da = (TAU - main) / f64::from(n);
             for i in 0..n {
-                patch(r, az + main / 2.0 + (f64::from(i) + 0.5) * da, da, rng);
+                patch(r, az + main / 2.0 + (f64::from(i) + 0.5) * da, da, None, rng);
             }
         }
         r += DR;
@@ -127,6 +166,8 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
     // Each patch covers a band of Doppler bins: write its start and its end, and add up later.
     let mut s = vec![[0f64; 3]; ng * nf];
     let mut used = vec![false; ng];
+    // Steady echoes, one value for all pulses of the CPI.
+    let mut dc = vec![[C32::default(); 3]; ng];
     let prf = wave.prf();
     let len = wave.tx as f64 * wave.tg;
     for p in patches {
@@ -136,11 +177,22 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
             continue;
         }
         let f = p.fd + wave.ramp * 2.0 * p.range / C;
+        let (at, frac) = (g, g.fract() as f32);
         let g = g as usize % ng;
         used[g] = true;
+        // With an FM slope each patch has its own frequency: use the spectrum for all of it.
+        let still = p.fixed != C32::default() && wave.ramp == 0.0;
+        if still {
+            let a = p.fixed * (len.sqrt() * c) as f32;
+            for (g, k) in [(at as usize % ng, 1.0 - frac), ((at as usize + 1) % ng, frac)] {
+                for (o, w) in dc[g].iter_mut().zip([1.0, p.daz, p.del]) {
+                    *o += a * (k * w);
+                }
+            }
+        }
         let bins = ((p.width / prf * nf as f64) as usize + 1).min(nf);
         let first = (((f / prf).rem_euclid(1.0) * nf as f64) as usize + nf - bins / 2) % nf;
-        let e = p.power * len * c * c / bins as f64;
+        let e = p.power * if still { WIND } else { 1.0 } * len * c * c / bins as f64;
         let row = &mut s[g * nf..(g + 1) * nf];
         let e = [e, e * f64::from(p.daz), e * f64::from(p.del)];
         let last = first + bins;
@@ -156,6 +208,11 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
     }
     let mut buf = vec![C32::default(); nf];
     for g in 0..ng {
+        for (out, d) in ch.iter_mut().zip(dc[g]) {
+            if d != C32::default() {
+                out[g * n..(g + 1) * n].iter_mut().for_each(|v| *v += d);
+            }
+        }
         if !used[g] {
             continue;
         }

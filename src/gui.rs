@@ -2,11 +2,13 @@
 //! waterfall. The look is the DecSAT look. Each picture has one texel for one physical
 //! pixel (see `dsp::resample`), so nothing aliases.
 
+use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, resample};
 use crate::engine::{Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
 use crate::sim::{Mix, Shared};
+use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::{MPRF_NEED, Mode};
-use crate::world::{FT, KT, NM, Platform, Scenario, Turn};
+use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, NM, Platform, Scenario, Turn, World};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke,
     StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -60,9 +62,24 @@ pub struct Options {
     pub after: f32,
     /// Lock the best track after this time, seconds.
     pub lock: Option<f32>,
+    /// Lock or hold this place in place of the best track.
+    pub place: Option<Cmd>,
     pub seed: u64,
     pub size: Option<[f32; 2]>,
+    /// Open the dish selection screen first.
+    pub select: bool,
 }
+
+/// The dishes on the selection screen.
+pub const DISHES: [(&str, Platform, Band, f64); 7] = [
+    ("Marine", Platform::Ground, Band::X, 0.6),
+    ("Fire control", Platform::Ground, Band::Ku, 1.0),
+    ("Millimetre", Platform::Ground, Band::Ka, 0.8),
+    ("Tracking", Platform::Ground, Band::C, 2.5),
+    ("Weather", Platform::Ground, Band::C, 4.2),
+    ("Long range", Platform::Ground, Band::S, 6.0),
+    ("Nose antenna", Platform::Airborne, Band::X, 0.65),
+];
 
 /// A picture that is drawn 1:1 with the physical pixels.
 #[derive(Default)]
@@ -92,6 +109,9 @@ impl Picture {
     }
 }
 
+/// A dish picture, and the pose and size that it shows.
+type DishPicture = (Picture, Option<(Pose, usize, usize)>);
+
 struct App {
     sh: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -113,6 +133,11 @@ struct App {
     started: Instant,
     asked: Option<Instant>,
     locked: bool,
+    /// The selection screen is open. `held`: the pause state from before.
+    select: bool,
+    held: bool,
+    chosen: Option<usize>,
+    dish_pics: Vec<DishPicture>,
 }
 
 fn style(ctx: &egui::Context) {
@@ -268,12 +293,9 @@ impl App {
     fn new(cc: &eframe::CreationContext, opt: Options) -> Self {
         style(&cc.egui_ctx);
         let sh = Shared::new(opt.controls, opt.mix);
-        let s = sh.clone();
-        let seed = opt.seed;
-        let thread = std::thread::Builder::new().name("radar".into()).spawn(move || crate::sim::run(s, seed)).ok();
-        Self {
+        let mut app = Self {
             sh,
-            thread,
+            thread: None,
             c: opt.controls,
             mix: opt.mix,
             truth: opt.truth,
@@ -288,11 +310,205 @@ impl App {
             wf_mode: (opt.controls.mode, 0),
             pics: Default::default(),
             rd_seen: None,
+            select: opt.select,
+            held: false,
+            chosen: DISHES.iter().position(|d| (d.1, d.2, d.3) == (opt.controls.platform, opt.controls.antenna.band, opt.controls.antenna.size)),
+            dish_pics: (0..DISHES.len() + 2).map(|_| Default::default()).collect(),
             opt,
             started: Instant::now(),
             asked: None,
             locked: false,
+        };
+        if !app.select {
+            app.launch();
         }
+        app
+    }
+
+    /// Start the simulator thread, one time only.
+    fn launch(&mut self) {
+        if self.thread.is_none() {
+            let (s, seed) = (self.sh.clone(), self.opt.seed);
+            *s.controls.lock().unwrap() = self.c;
+            self.thread = std::thread::Builder::new().name("radar".into()).spawn(move || crate::sim::run(s, seed)).ok();
+        }
+    }
+
+    /// Draw the antenna in `r`. `slot` keeps the picture until the antenna moves.
+    fn draw_dish(&mut self, ui: &Ui, slot: usize, r: Rect, pose: Pose, zoom: f32) {
+        let (r, w, h) = Picture::snap(ui, r);
+        let (pic, seen) = &mut self.dish_pics[slot];
+        if *seen != Some((pose, w, h)) {
+            // The picture must show all of the antenna, also when it turns.
+            let tall = h as f32 / w as f32;
+            let size = zoom * if pose.plate { 1.15 * tall.max(1.0) } else { 1.68 * (0.88 * tall).max(1.0) };
+            let px = dish3d::render(w, h, [SCOPE.r(), SCOPE.g(), SCOPE.b()], pose, size);
+            pic.set(ui, "dish", w, h, px.into_iter().map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect());
+            *seen = Some((pose, w, h));
+        }
+        pic.draw(ui.painter(), r);
+    }
+
+    /// Select another antenna: the drive limits and the scan follow it.
+    fn set_antenna(&mut self, p: Platform, a: Antenna) {
+        let a = a.fit(p);
+        if self.c.platform != p {
+            let ground = p == Platform::Ground;
+            self.c.tilt = if ground { 3.0 } else { 0.0 };
+            self.c.bars = if ground { 1 } else { 2 };
+        }
+        if self.c.platform != p || self.c.antenna.size != a.size {
+            let d = Drive::of(a.size);
+            self.c.drive = Drive { speed: d.speed, accel: d.accel, size: a.size, ..self.c.drive };
+        }
+        if self.select || self.c.platform != p {
+            self.c.scan = a.scan(p);
+        }
+        if self.select {
+            // A range scale that shows the first targets, which start at 45 nm or nearer.
+            let nm = 48.0 * World::near(p, Hardware::new(p, &a, false).reach());
+            self.c.scale = if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 };
+        }
+        self.c.platform = p;
+        self.c.antenna = a;
+        self.chosen = DISHES.iter().position(|d| (d.1, d.2) == (p, a.band) && (d.3 - a.size).abs() < 1e-6);
+    }
+
+    /// Band, diameter and feed.
+    fn builder(&mut self, ui: &mut Ui) {
+        let (p, mut a) = (self.c.platform, self.c.antenna);
+        choice(ui, "Band", &mut a.band, &Band::ALL);
+        let (lo, hi) = Antenna::limits(a.band, p);
+        a = a.fit(p);
+        slide(ui, "Diameter", &mut a.size, lo..=hi, 0.05, " m");
+        if p == Platform::Ground {
+            choice(ui, "Feed", &mut a.feed, &[(Feed::Wide, "Wide search"), (Feed::Pencil, "Pencil")]);
+        }
+        if a != self.c.antenna {
+            self.set_antenna(p, a);
+        }
+    }
+
+    /// The dish selection screen.
+    fn selection(&mut self, ui: &mut Ui) {
+        let full = ui.available_rect_before_wrap();
+        let t = self.started.elapsed().as_secs_f32();
+        ui.add_space(4.0);
+        ui.label(RichText::new("SELECT A DISH").color(AMBER).strong().size(14.0));
+        ui.add_space(4.0);
+        let (gap, n) = (6.0, DISHES.len() as f32);
+        let (row, _) = ui.allocate_exact_size(vec2(full.width(), (full.height() * 0.36).clamp(190.0, 330.0)), Sense::hover());
+        let w = (row.width() - gap * (n - 1.0)) / n;
+        let mut go = false;
+        for (i, (name, p, band, size)) in DISHES.into_iter().enumerate() {
+            let r = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+            let resp = ui.interact(r, ui.id().with(("dish", i)), Sense::click());
+            let on = self.chosen == Some(i);
+            ui.painter().rect_filled(r, 2.0, SCOPE);
+            let pose = Pose { az: 2.2, el: if p == Platform::Ground { 0.62 } else { 0.1 }, mast: size > 1.5, plate: p == Platform::Airborne };
+            let pose = if pose.plate { Pose { az: -0.5, ..pose } } else { pose };
+            self.draw_dish(ui, i, Rect::from_min_max(r.min + vec2(3.0, 3.0), r.max - vec2(3.0, 44.0)), pose, if pose.plate { 1.0 } else { (6.0 / size as f32).powf(0.15) });
+            let edge = if on { TRACE } else if resp.hovered() { MUTED } else { BORDER };
+            ui.painter().rect_stroke(r, 2.0, Stroke::new(if on { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
+            ui.painter().text(pos2(r.center().x, r.max.y - 30.0), Align2::CENTER_CENTER, name, font(13.0), Color32::WHITE);
+            ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, format!("{} · {size} m", band.name()), font(11.0), MUTED);
+            if resp.clicked() || resp.double_clicked() {
+                let feed = self.c.antenna.feed;
+                self.set_antenna(p, Antenna { band, size, feed });
+            }
+            go |= resp.double_clicked();
+        }
+        ui.add_space(10.0);
+        let rest = ui.available_rect_before_wrap();
+        let mid = rest.min.x + (rest.width() * 0.5).max(420.0);
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(mid - 8.0, rest.max.y))));
+        let ui2 = &mut left;
+        ui2.spacing_mut().slider_width = 220.0;
+        heading(ui2, "BUILD YOUR OWN");
+        self.builder(ui2);
+        heading(ui2, "RESULT");
+        let hw = Hardware::new(self.c.platform, &self.c.antenna, false);
+        let hw2 = Hardware::new(self.c.platform, &self.c.antenna, true);
+        let reach = hw.reach() / NM;
+        let line = |ui: &mut Ui, name: &str, v: String, unit: &str| {
+            ui.horizontal(|ui| {
+                tag(ui, name);
+                ui.label(RichText::new(v).color(Color32::WHITE).size(15.0));
+                ui.label(RichText::new(unit).color(MUTED).size(11.0));
+            });
+        };
+        let deg = f64::to_degrees;
+        line(ui2, "Search", format!("{:.2}° × {:.2}°", deg(hw.bw_az), deg(hw.bw_el)), "beam, azimuth × elevation");
+        line(ui2, "Track", format!("{:.2}°", deg(hw2.bw_az)), "pencil beam");
+        line(ui2, "Gain", format!("{:.1} dB", hw2.gain_db), &format!("pencil · {:.1} dB in search", hw.gain_db));
+        line(ui2, "Power", format!("{:.0} kW", hw.peak_w / 1e3), &format!("peak · {:.1} cm wavelength", hw.lambda * 100.0));
+        line(ui2, "Range", format!("{reach:.0} nm"), "LPRF search, 5 m² target, clear air");
+        if self.c.platform == Platform::Ground {
+            line(ui2, "Motors", format!("{:.0}°/s", self.c.drive.speed), &format!("· {:.0}°/s²", self.c.drive.accel));
+        }
+        ui2.add_space(12.0);
+        let word = if self.thread.is_some() { "CONTINUE" } else { "START RADAR" };
+        let b = egui::Button::new(RichText::new(word).color(OK).size(14.0)).fill(OK_BG).stroke(Stroke::new(1.0, OK));
+        go |= ui2.add_sized([150.0, 32.0], b).clicked() || ui2.input(|i| i.key_pressed(Key::Enter));
+        // The large turning dish.
+        let r = Rect::from_min_max(pos2(mid, rest.min.y), rest.max);
+        ui.painter().rect_filled(r, 0.0, SCOPE);
+        let plate = self.c.platform == Platform::Airborne;
+        let pose = if plate {
+            Pose { az: 0.9 * (t * 0.7).sin(), el: 0.2 * (t * 0.45).sin(), mast: false, plate }
+        } else {
+            Pose { az: (2.2 + t * 0.35).rem_euclid(std::f32::consts::TAU), el: 0.55 + 0.35 * (t * 0.5).sin(), mast: self.c.antenna.size > 1.5, plate }
+        };
+        self.draw_dish(ui, DISHES.len(), r.shrink(4.0), pose, 1.0);
+        let a = self.c.antenna;
+        ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        ui.painter().text(r.min + vec2(8.0, 6.0), Align2::LEFT_TOP, format!("{} band · {:.2} m · {:.2}°", a.band.name(), a.size, a.beam()), font(12.0), TEXT);
+        if go {
+            self.select = false;
+            self.c.paused = self.held;
+            self.launch();
+        }
+    }
+
+    /// The small dish and its two motors, at the bottom left.
+    fn small_dish(&mut self, ui: &mut Ui) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 176.0), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, SCOPE);
+        let Some((az, el, d0, d1)) = self.view.as_ref().map(|v| (v.az, v.el, v.dish.0, v.dish.1)) else { return };
+        let ground = self.c.platform == Platform::Ground;
+        let (az, el) = if ground { (d0.dish, d1.dish) } else { (az, el) };
+        let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: self.c.antenna.size > 1.5, plate: !ground };
+        let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
+        self.draw_dish(ui, DISHES.len() + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
+        let p = ui.painter();
+        let a = self.c.antenna;
+        p.text(rect.min + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{} band · {:.2} m", a.band.name(), a.size), font(11.0), MUTED);
+        p.text(pos2(rect.min.x + 6.0, rect.max.y - 4.0), Align2::LEFT_BOTTOM, format!("az {:+.2}°", crate::dsp::wrap(az).to_degrees()), font(11.0), Color32::WHITE);
+        p.text(pos2(split - 6.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("el {:+.2}°", el.to_degrees()), font(11.0), Color32::WHITE);
+        if ground {
+            for (axis, y, name) in [(d0, 0.27, "az motor"), (d1, 0.72, "el motor")] {
+                let c = pos2(rect.max.x - 38.0, rect.min.y + rect.height() * y);
+                let r = 21.0;
+                p.circle(c, r, BAR, Stroke::new(1.0, MUTED));
+                let shaft = axis.motor * self.c.drive.gear;
+                let at = |t: f64, k: f32| c + vec2(t.sin() as f32, -t.cos() as f32) * k;
+                for i in 0..10 {
+                    let t = f64::from(i) * std::f64::consts::TAU / 10.0;
+                    p.line_segment([at(t, r - 3.0), at(t, r)], Stroke::new(1.0, MUTED));
+                }
+                // A fast shaft is only a blur: one pointer in each picture would show a false speed.
+                let turn = axis.rate.abs() * self.c.drive.gear / 60.0;
+                if turn < 0.9 {
+                    p.line_segment([at(shaft + std::f64::consts::PI, 5.0), at(shaft, r - 4.0)], Stroke::new(2.0, AMBER));
+                } else {
+                    p.circle_stroke(c, r * 0.55, Stroke::new(r * 0.5, AMBER.gamma_multiply(0.35)));
+                }
+                p.circle_filled(c, 2.5, AMBER);
+                let rate = axis.rate.abs().to_degrees() * self.c.drive.gear / MOTOR_STEP;
+                p.text(c + vec2(0.0, r + 3.0), Align2::CENTER_TOP, if rate < 1.0 { name.into() } else { format!("{rate:.0}/s") }, font(10.5), MUTED);
+            }
+        }
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
     }
 
     fn send(&self, c: Cmd) {
@@ -310,14 +526,19 @@ impl App {
             choice(ui, "Search", &mut self.c.velocity, &[(false, "Range (FM)"), (true, "Velocity")]);
         }
         heading(ui, "RADAR");
-        let old = self.c.platform;
-        choice(ui, "", &mut self.c.platform, &[(Platform::Airborne, "Airborne"), (Platform::Ground, "Ground dish")]);
-        if old != self.c.platform {
-            let ground = self.c.platform == Platform::Ground;
-            self.c.tilt = if ground { 3.0 } else { 0.0 };
-            self.c.scan = if ground { 180.0 } else { 60.0 };
-            self.c.bars = if ground { 1 } else { 2 };
+        let mut p = self.c.platform;
+        ui.horizontal(|ui| {
+            choice(ui, "", &mut p, &[(Platform::Airborne, "Airborne"), (Platform::Ground, "Ground dish")]);
+            if ui.button("Select a dish").clicked() {
+                self.select = true;
+                self.held = self.c.paused;
+                self.c.paused = true;
+            }
+        });
+        if p != self.c.platform {
+            self.set_antenna(p, Antenna::of(p));
         }
+        self.builder(ui);
         ui.horizontal(|ui| {
             tag(ui, "Scenario");
             let name = Scenario::ALL.iter().find(|s| s.0 == self.c.scenario).unwrap().1;
@@ -458,6 +679,7 @@ impl App {
         let Some(v) = &self.view else { return };
         let mode = self.c.mode.name();
         let (name, c, bg) = match &v.stt {
+            Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
             Some(s) if s.locked() => (if s.notched { "NOTCH" } else { "COAST" }, AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             Some(_) => ("ACQUIRE", AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
@@ -488,7 +710,10 @@ impl App {
                 item(format!("{:4.1}", v.frame_s), "s frame");
             }
         }
-        p.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, &v.message, font(13.0), AMBER);
+        // An echo that moves with the ground is probably the ground.
+        let still = v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
+        let text = if v.message.is_empty() && still { "STATIONARY ECHO" } else { &v.message };
+        p.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, text, font(13.0), AMBER);
     }
 
     fn b_scope(&mut self, ui: &mut Ui, rect: Rect) {
@@ -562,7 +787,7 @@ impl App {
         if let Some(t) = &v.stt {
             let y = if vs { t.closure / KT } else { t.range / NM };
             let c = pos2(ax.at(deg(t.az)), ay.at(y));
-            let col = if t.coast < 0.15 { OK } else { AMBER };
+            let col = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
             p.circle_stroke(c, 9.0, Stroke::new(1.5, col));
             p.hline(s.plot.x_range(), c.y, Stroke::new(1.0, col.gamma_multiply(0.35)));
         } else if !vs {
@@ -583,7 +808,7 @@ impl App {
         {
             let (az, r) = (ax.inv(q.x).to_radians(), ay.inv(q.y) * NM);
             if resp.clicked() {
-                self.send(Cmd::Lock(az, r));
+                self.send(if ui.input(|i| i.modifiers.shift) { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
             } else if resp.secondary_clicked() {
                 self.send(Cmd::Cursor(az, r));
             }
@@ -837,14 +1062,16 @@ impl eframe::App for App {
             && self.started.elapsed().as_secs_f32() > t
         {
             self.locked = true;
-            self.send(Cmd::LockBest);
+            self.send(self.opt.place.unwrap_or(Cmd::LockBest));
         }
         self.screenshot(ctx);
         ctx.request_repaint();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.keys(ui);
+        if !self.select {
+            self.keys(ui);
+        }
         let dt = ui.input(|i| i.stable_dt).min(0.1);
         let plain = |fill: Color32, m: i8| Frame::new().fill(fill).inner_margin(Margin::same(m));
         egui::Panel::top("top").frame(plain(BAR, 6)).show(ui, |ui| {
@@ -852,10 +1079,16 @@ impl eframe::App for App {
                 ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
                 ui.add_space(12.0);
-                ui.label(RichText::new("Click a track: lock · Right click: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · T: truth · M: mute").color(MUTED));
+                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Right click: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · T: truth · M: mute").color(MUTED));
             });
         });
+        if self.select {
+            egui::CentralPanel::default().frame(plain(BG, 10)).show(ui, |ui| self.selection(ui));
+            *self.sh.controls.lock().unwrap() = self.c;
+            return;
+        }
         egui::Panel::left("settings").frame(plain(BG, 8)).resizable(false).exact_size(286.0).show(ui, |ui| {
+            egui::Panel::bottom("dish").frame(plain(BG, 0)).resizable(false).show_separator_line(false).show(ui, |ui| self.small_dish(ui));
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.set_min_width(262.0);
                 self.settings(ui);

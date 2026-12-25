@@ -1,7 +1,7 @@
 //! Each mode must find, resolve and track targets from the samples alone.
 use decradar::engine::{Cmd, Controls, Engine};
 use decradar::wave::Mode;
-use decradar::world::{NM, Platform, Scenario, Turn};
+use decradar::world::{Antenna, Band, Feed, NM, Platform, Scenario, Turn};
 
 fn run(e: &mut Engine, secs: f64) {
     let end = e.world.time + secs;
@@ -15,7 +15,7 @@ fn check(mode: Mode, platform: Platform, scenario: Scenario) {
     let scale = 80.0;
     // The pulse mode cannot see a target in front of hills, so it gets a clear sky.
     let clutter = mode != Mode::Pulse;
-    let c = Controls { mode, platform, scenario, scale, clutter, scan: 30.0, bars: 1, tilt: if platform == Platform::Ground { 3.0 } else { 0.5 }, ..Default::default() };
+    let c = Controls { mode, platform, antenna: Antenna::of(platform), scenario, scale, clutter, scan: 30.0, bars: 1, tilt: if platform == Platform::Ground { 3.0 } else { 0.5 }, ..Default::default() };
     let mut e = Engine::new(c, 7);
     run(&mut e, 25.0);
     let good = e.tracks.iter().filter(|t| t.firm()).filter(|t| {
@@ -120,7 +120,7 @@ fn beam_turn_breaks_lock() {
 /// The dish follows a crossing target through its step motors.
 #[test]
 fn dish_follows() {
-    let c = Controls { mode: Mode::Mprf, platform: Platform::Ground, scenario: Scenario::Raid, scale: 80.0, tilt: 3.0, ..Default::default() };
+    let c = Controls { mode: Mode::Mprf, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scenario: Scenario::Raid, scale: 80.0, tilt: 3.0, ..Default::default() };
     let mut e = Engine::new(c, 5);
     let t = e.world.targets[0].clone();
     println!("target {} starts at {:.1} deg", t.id, e.world.look(&t).az.to_degrees());
@@ -152,5 +152,139 @@ fn faster_than_real_time() {
         let load = t.elapsed().as_secs_f64() / 3.0;
         println!("{mode:?}: {:.0} % of one core", load * 100.0);
         assert!(load < 0.7);
+    }
+}
+
+/// A change of the radar must not stop the waterfall.
+#[test]
+fn waterfall_runs_after_a_radar_change() {
+    let mut e = Engine::new(Controls::default(), 1);
+    run(&mut e, 12.0);
+    let ground = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 180.0, tilt: 3.0, ..Default::default() };
+    e.control(ground);
+    e.rows.clear();
+    run(&mut e, 1.0);
+    assert!(e.rows.len() > 50, "{} rows", e.rows.len());
+    e.command(Cmd::Reset);
+    e.rows.clear();
+    run(&mut e, 1.0);
+    assert!(e.rows.len() > 50, "{} rows after a restart", e.rows.len());
+}
+
+/// In Pulse mode the dish can lock the ground and stay on it.
+#[test]
+fn pulse_locks_the_ground() {
+    let mut held = 0;
+    let c = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scale: 40.0, scan: 180.0, bars: 1, tilt: 3.0, ..Default::default() };
+    let spots = [(-120.0f64, 6.0), (-60.0, 8.0), (-10.0, 5.0), (40.0, 9.0), (90.0, 7.0), (150.0, 4.0)];
+    for (i, (az, nm)) in spots.into_iter().enumerate() {
+        let mut e = Engine::new(c, i as u64);
+        run(&mut e, 2.0);
+        e.command(Cmd::Lock(az.to_radians(), nm * NM));
+        run(&mut e, 8.0);
+        let a = e.stt;
+        run(&mut e, 15.0);
+        println!("{az} deg {nm} nm: at 8 s {:?} then {:?}", a.map(|s| (s.range / NM, s.closure)), e.stt.map(|s| (s.az.to_degrees(), s.el.to_degrees(), s.range / NM, s.closure, s.snr_db, s.coast, s.narrow)));
+        if let (Some(a), Some(b)) = (a, e.stt)
+            && b.locked()
+            && (a.range - b.range).abs() < 300.0
+            && a.closure.abs() < 15.0
+            && (b.range - nm * NM).abs() < 1300.0
+            && b.closure.abs() < 15.0
+        {
+            held += 1;
+        }
+    }
+    assert!(held >= 5, "{held} of 6");
+}
+
+/// The clutter map removes the ground from the tracks of the pulse mode.
+#[test]
+fn pulse_has_few_false_tracks() {
+    let c = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scale: 40.0, scan: 180.0, bars: 1, tilt: 3.0, ..Default::default() };
+    let mut found = 0;
+    let mut e = Engine::new(c, 1);
+    for seed in 1..5 {
+        e = Engine::new(c, seed);
+        for t in &mut e.world.targets {
+            t.pos = t.pos.map(|v| v * 0.8);
+        }
+        run(&mut e, 30.0);
+        let near = |t: &decradar::engine::Track| e.world.targets.iter().any(|x| (x.pos[0] - t.pos[0]).hypot(x.pos[1] - t.pos[1]) < 3000.0);
+        let (good, all) = (e.tracks.iter().filter(|t| t.firm() && near(t)).count(), e.tracks.iter().filter(|t| t.firm()).count());
+        println!("seed {seed}: {all} firm tracks, {good} on targets");
+        assert!(all - good < 12);
+        found += good.min(1);
+    }
+    assert!(found >= 2, "{found}");
+    // A click on the target locks it, not the ground.
+    let l = e.world.look(&e.world.targets[0]);
+    e.command(Cmd::Lock(l.az, l.range));
+    run(&mut e, 6.0);
+    println!("lock {:?}", e.stt.map(|s| (s.closure, s.snr_db, e.nearest(&s).map(|t| t.id))));
+}
+
+/// A held place does not move, and the dish points at it.
+#[test]
+fn hold_stays() {
+    let c = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 180.0, bars: 1, tilt: 1.0, ..Default::default() };
+    let mut e = Engine::new(c, 1);
+    run(&mut e, 1.0);
+    e.command(Cmd::Hold(1.0, 12.0 * NM));
+    run(&mut e, 10.0);
+    let s = e.stt.expect("hold ended");
+    assert!(s.hold && s.az == 1.0 && s.range == 12.0 * NM);
+    assert!((e.dish.0.dish - 1.0).abs().to_degrees() < 0.05);
+}
+
+/// Each dish of the selection screen finds its first targets with its first scan.
+#[test]
+fn each_dish_finds_the_first_targets() {
+    std::thread::scope(|s| {
+        for (name, p, band, size) in decradar::gui::DISHES {
+            s.spawn(move || {
+                let antenna = Antenna { band, size, feed: Feed::Wide };
+                let ground = p == Platform::Ground;
+                let reach = decradar::world::Hardware::new(p, &antenna, false).reach() / NM;
+                let c = Controls {
+                    platform: p,
+                    antenna,
+                    drive: decradar::servo::Drive::of(size),
+                    scan: antenna.scan(p),
+                    bars: if ground { 1 } else { 2 },
+                    tilt: if ground { 3.0 } else { 0.0 },
+                    ..Default::default()
+                };
+                let mut e = Engine::new(c, 3);
+                let r = e.world.look(&e.world.targets[0]).range / NM;
+                let mut t = 0.0;
+                while t < 45.0 && !e.tracks.iter().any(|t| t.firm()) {
+                    run(&mut e, 1.0);
+                    t += 1.0;
+                }
+                println!("{name}: reach {reach:.0} nm, target at {r:.0} nm, track after {t} s, frame {:.1} s", e.view(0.0).frame_s);
+                assert!(t < 45.0, "{name}");
+                assert_eq!(e.dish.0.lost, 0, "{name}");
+            });
+        }
+    });
+}
+
+/// Band and diameter set the beam. Small and large dishes find and lock the target.
+#[test]
+fn bands_and_sizes() {
+    for (band, size) in [(Band::L, 6.0), (Band::S, 6.0), (Band::X, 0.6), (Band::C, 4.2), (Band::Ku, 1.0), (Band::Ka, 0.8)] {
+        let antenna = Antenna { band, size, feed: Feed::Wide };
+        let c = Controls { platform: Platform::Ground, antenna, drive: decradar::servo::Drive::of(size), scan: 30.0, bars: 1, tilt: 3.0, ..Default::default() };
+        let mut e = Engine::new(c, 2);
+        run(&mut e, 14.0);
+        let firm = e.tracks.iter().filter(|t| t.firm()).count();
+        let l = e.world.look(&e.world.targets[0]);
+        e.command(Cmd::Lock(l.az, l.range));
+        run(&mut e, 5.0);
+        println!("{band:?} {size} m: beam {:.2} deg, {firm} tracks, lock {:?}", antenna.beam(), e.stt.map(|s| (s.snr_db, s.coast, s.narrow)));
+        let s = e.stt.unwrap_or_else(|| panic!("{band:?} {size} m: no lock"));
+        assert!(s.locked() && e.nearest(&s).is_some(), "{band:?} {size} m");
+        assert_eq!(e.dish.0.lost + e.dish.1.lost, 0);
     }
 }

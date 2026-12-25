@@ -6,7 +6,8 @@ use decradar::engine::{Cmd, Engine};
 use decradar::gui::{self, Options};
 use decradar::sound::Synth;
 use decradar::wave::Mode;
-use decradar::world::{Platform, Scenario};
+use decradar::servo::Drive;
+use decradar::world::{Antenna, Band, Feed, NM, Platform, Scenario};
 
 const HELP: &str = "\
 DecRADAR - radar search and track simulator
@@ -17,6 +18,10 @@ DecRADAR - radar search and track simulator
 Options:
   --mode M           pulse | hprf | mprf | lprf (default mprf)
   --ground           ground radar with the stepper-driven dish
+  --band B           L, S, C, X, Ku or Ka
+  --dish N           antenna diameter in metres
+  --feed F           wide | pencil: the search beam of the ground dish
+  --select           open the dish selection screen (the default with no radar options)
   --scenario N       1 pair, 2 low intruder, 3 beam turns, 4 tail chase, 5 raid
   --scale N          range scale: 20, 40, 80 or 160 nm
   --scan N           half of the scan width in degrees; 180 is a full turn
@@ -24,6 +29,8 @@ Options:
   --velocity         HPRF velocity search
   --truth            show the true target positions
   --lock N           lock the best track after N seconds
+  --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
+  --hold-at AZ,NM    with --lock: hold this place
   --mute             no sound
   --seed N           start value of the noise
   --secs N           length of the file for --render (default 30)
@@ -44,12 +51,14 @@ fn parse() -> Result<Args, String> {
     let mut a = Args { opt: Options { seed: 1, after: 10.0, ..Default::default() }, render: None, secs: 30.0, help: false };
     let mut it = std::env::args().skip(1);
     let c = &mut a.opt.controls;
-    let mut tilt = None;
+    let (mut tilt, mut scan, mut select, mut any) = (None, None, false, false);
+    let (mut band, mut size, mut feed) = (None, None, None);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
             s.parse().map_err(|_| format!("'{s}' is not a correct number"))
         }
+        any |= !matches!(arg.as_str(), "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed");
         match arg.as_str() {
             "--render" => a.render = Some(val()?),
             "--mode" => {
@@ -63,18 +72,37 @@ fn parse() -> Result<Args, String> {
             }
             "--ground" => {
                 c.platform = Platform::Ground;
-                (c.scan, c.bars, c.tilt) = (180.0, 1, 3.0);
+                (c.bars, c.tilt) = (1, 3.0);
             }
+            "--band" => {
+                let b = val()?;
+                band = Some(Band::ALL.iter().find(|x| x.1.eq_ignore_ascii_case(&b)).ok_or(format!("unknown band '{b}'"))?.0);
+            }
+            "--dish" => size = Some(num::<f64>(val()?)?),
+            "--feed" => {
+                feed = Some(match val()?.as_str() {
+                    "wide" => Feed::Wide,
+                    "pencil" => Feed::Pencil,
+                    o => return Err(format!("unknown feed '{o}'")),
+                });
+            }
+            "--select" => select = true,
             "--scenario" => {
                 let n: usize = num(val()?)?;
                 c.scenario = Scenario::ALL.get(n.wrapping_sub(1)).ok_or("--scenario needs 1 to 5")?.0;
             }
             "--scale" => c.scale = num::<f64>(val()?)?.clamp(20.0, 160.0),
-            "--scan" => c.scan = num::<f64>(val()?)?.clamp(5.0, 180.0),
+            "--scan" => scan = Some(num::<f64>(val()?)?.clamp(5.0, 180.0)),
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,
             "--truth" => a.opt.truth = true,
             "--lock" => a.opt.lock = Some(num(val()?)?),
+            "--lock-at" | "--hold-at" => {
+                let s = val()?;
+                let (az, nm) = s.split_once(',').ok_or(format!("{arg} needs AZ,NM"))?;
+                let (az, r) = (num::<f64>(az.into())?.to_radians(), num::<f64>(nm.into())? * NM);
+                a.opt.place = Some(if arg == "--lock-at" { Cmd::Lock(az, r) } else { Cmd::Hold(az, r) });
+            }
             "--mute" => a.opt.mix.mute = true,
             "--seed" => a.opt.seed = num(val()?)?,
             "--secs" => a.secs = num(val()?)?,
@@ -96,6 +124,16 @@ fn parse() -> Result<Args, String> {
     if let Some(t) = tilt {
         c.tilt = t;
     }
+    if !any {
+        // The selection screen starts with the tracking dish.
+        c.platform = Platform::Ground;
+        (c.bars, c.tilt) = (1, 3.0);
+    }
+    let base = Antenna::of(c.platform);
+    c.antenna = Antenna { band: band.unwrap_or(base.band), size: size.unwrap_or(base.size), feed: feed.unwrap_or(base.feed) }.fit(c.platform);
+    c.drive = Drive::of(c.antenna.size);
+    c.scan = scan.unwrap_or(c.antenna.scan(c.platform));
+    a.opt.select = select || !any;
     Ok(a)
 }
 
@@ -111,7 +149,7 @@ fn render(path: &str, a: &Args) -> Result<(), String> {
             && !locked
             && e.world.time > f64::from(t)
         {
-            e.command(Cmd::LockBest);
+            e.command(a.opt.place.unwrap_or(Cmd::LockBest));
             locked = true;
         }
         e.step();
