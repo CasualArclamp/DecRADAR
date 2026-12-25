@@ -48,7 +48,7 @@ fn run(band: Band, set: Setup, secs: f64, clock: bool) -> Shot {
         }
         w.step(dt, &mut rng);
         if clock {
-            let wait = if s.message == Some("FOCUS") { 60 } else { 0 };
+            let wait = if s.message == Some("FOCUS") { 300 } else { 0 };
             std::thread::sleep(std::time::Duration::from_millis(wait));
         }
         for o in s.out.drain(..) {
