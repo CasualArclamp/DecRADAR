@@ -327,35 +327,83 @@ fn fast_movement_keeps_the_picture_sharp() {
     assert!(error < 5.0);
 }
 
-/// With Auto PRF the radar changes its PRF and keeps the echo. Without it the PRF stays, and
-/// the echo goes through blind ranges.
+/// In a lock the radar moves its PRF, so that the echo does not go into a blind range.
 #[test]
-fn auto_prf_keeps_the_echo_clear() {
+fn lock_keeps_the_echo_clear() {
     for mode in [Mode::Hprf, Mode::Mprf] {
-        let mut blind = [0; 2];
-        for auto in [true, false] {
-            let mut e = Engine::new(Controls { mode, auto_prf: auto, ..Default::default() }, 3);
-            run(&mut e, 14.0);
-            e.command(Cmd::LockBest);
-            let (mut first, mut changes) = (None, 0);
-            let end = e.world.time + 25.0;
-            while e.world.time < end {
-                e.step();
-                let v = e.view(0.0);
-                let Some(s) = v.stt.filter(|s| s.locked()) else { continue };
-                let prf = v.wave.prf();
-                if first.is_some_and(|f: f64| (f - prf).abs() > 1.0) {
-                    changes += 1;
-                }
-                first = Some(prf);
-                blind[usize::from(auto)] += usize::from(v.wave.clear(v.wave.fold(s.range)) < 0.5);
-            }
-            println!("{mode:?} auto {auto}: {changes} PRF changes, {} blind CPIs", blind[usize::from(auto)]);
-            assert!(first.is_some());
-            assert_eq!(changes > 0, auto);
+        let mut e = Engine::new(Controls { mode, ..Default::default() }, 3);
+        run(&mut e, 14.0);
+        e.command(Cmd::LockBest);
+        let mut blind = 0;
+        let end = e.world.time + 15.0;
+        while e.world.time < end {
+            e.step();
+            let v = e.view(0.0);
+            assert_eq!(v.mode, mode);
+            blind += usize::from(v.stt.is_some_and(|s| s.locked() && v.wave.clear(v.wave.fold(s.range)) < 0.5));
         }
-        assert!(blind[1] * 5 < blind[0]);
+        assert!(e.stt.is_some_and(|s| s.locked()));
+        assert_eq!(blind, 0, "{mode:?}");
     }
+}
+
+/// Auto PRF selects HPRF far away, MPRF near or in clutter, and LPRF very near. The lock stays.
+#[test]
+fn auto_prf_selects_the_mode() {
+    use decradar::world::Turn;
+    let (g, a) = (Platform::Ground, Platform::Airborne);
+    // Platform, search mode, start range (nm), turn after the first check, modes in order.
+    let cases: [(_, _, f64, Option<Turn>, &[Mode]); 5] = [
+        (g, Mode::Mprf, 20.8, None, &[Mode::Hprf, Mode::Mprf]),
+        (g, Mode::Mprf, 12.4, None, &[Mode::Mprf, Mode::Lprf]),
+        (g, Mode::Lprf, 30.0, None, &[Mode::Hprf]),
+        (a, Mode::Mprf, 32.0, Some(Turn::Cold), &[Mode::Hprf, Mode::Mprf]),
+        (a, Mode::Lprf, 16.0, None, &[Mode::Mprf, Mode::Lprf]),
+    ];
+    std::thread::scope(|s| {
+        for (p, mode, nm, turn, want) in cases {
+            s.spawn(move || {
+                let tilt = if p == g { 6.0 } else { 0.5 };
+                // A ground radar gets a lower target, so that it stays in the search beam.
+                let c = Controls { mode, platform: p, antenna: Antenna::of(p), auto_prf: true, scan: 20.0, bars: if p == g { 2 } else { 4 }, tilt, ..Default::default() };
+                let mut e = Engine::new(c, 4);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = (nm + 1.8) * NM / t.pos[0].hypot(t.pos[1]);
+                (t.pos[0], t.pos[1]) = (t.pos[0] * k, t.pos[1] * k);
+                if p == g {
+                    t.pos[2] = 3000.0;
+                }
+                run(&mut e, 10.0);
+                assert_eq!(e.mode(), mode);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                let (mut seen, mut lost) = (vec![], 0.0f64);
+                let end = e.world.time + 34.0;
+                let mut turned = turn.is_none();
+                while e.world.time < end {
+                    e.step();
+                    let Some(s) = e.stt else { panic!("{p:?} {nm} nm: lock lost in {:?} after {seen:?}", e.mode()) };
+                    lost = lost.max(s.coast);
+                    if e.world.time > end - 30.0 && seen.last() != Some(&e.mode()) {
+                        seen.push(e.mode());
+                    }
+                    if e.world.time > end - 26.0 && !turned {
+                        turned = true;
+                        e.command(Cmd::Turn(turn.unwrap()));
+                    }
+                }
+                let s = e.stt.unwrap();
+                let l = e.world.look(&e.world.targets[0]);
+                println!("{p:?} {nm} nm: {seen:?}, longest coast {lost:.2} s, errors {:.0} m {:.1} m/s", s.range - l.range, s.closure - l.closure);
+                assert_eq!(seen, want, "{p:?} {nm}");
+                assert!((s.range - l.range).abs() < 200.0);
+                e.command(Cmd::Unlock);
+                run(&mut e, 0.2);
+                assert_eq!(e.mode(), mode);
+            });
+        }
+    });
 }
 
 /// MTI makes the ground dark and keeps the target that moves.

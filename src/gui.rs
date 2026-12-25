@@ -602,6 +602,19 @@ impl App {
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
     }
 
+    /// The mode in use: Auto PRF can change it in a lock.
+    fn shown(&self) -> Mode {
+        self.view.as_ref().filter(|v| self.c.auto_prf && v.stt.is_some() && self.c.mode != Mode::Pulse).map_or(self.c.mode, |v| v.mode)
+    }
+
+    /// Select a mode by hand. In a lock, this stops Auto PRF.
+    fn set_mode(&mut self, m: Mode) {
+        self.c.mode = m;
+        if self.view.as_ref().is_some_and(|v| v.stt.is_some()) {
+            self.c.auto_prf = false;
+        }
+    }
+
     fn send(&self, c: Cmd) {
         self.sh.cmds.lock().unwrap().push(c);
     }
@@ -612,7 +625,11 @@ impl App {
 
     fn settings(&mut self, ui: &mut Ui) {
         heading(ui, "MODE");
-        choice(ui, "", &mut self.c.mode, &[(Mode::Pulse, "Pulse"), (Mode::Hprf, "HPRF"), (Mode::Mprf, "MPRF"), (Mode::Lprf, "LPRF")]);
+        let mut m = self.shown();
+        choice(ui, "", &mut m, &[(Mode::Pulse, "Pulse"), (Mode::Hprf, "HPRF"), (Mode::Mprf, "MPRF"), (Mode::Lprf, "LPRF")]);
+        if m != self.shown() {
+            self.set_mode(m);
+        }
         if self.c.mode == Mode::Hprf {
             choice(ui, "Search", &mut self.c.velocity, &[(false, "Range (FM)"), (true, "Velocity")]);
         }
@@ -631,16 +648,19 @@ impl App {
                 let on = self.c.auto_prf;
                 let t = RichText::new("Auto PRF").color(if on { Color32::WHITE } else { TEXT });
                 let b = ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR }));
-                if b.on_hover_text("On: the radar changes its PRF in a lock, so that the echo stays clear. Off: the PRF of the lock stays.").clicked() {
+                if b.on_hover_text("After the lock, the radar selects HPRF, MPRF or LPRF for the target.").clicked() {
                     self.c.auto_prf = !on;
                 }
-                if let Some(v) = &self.view
-                    && let Some(s) = v.stt.as_ref().filter(|s| !s.hold)
-                {
-                    let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
-                    let (text, c) = if blind { ("blind range", AMBER) } else if s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
-                    ui.label(RichText::new(format!("{:.2} kHz · {text}", v.wave.prf() / 1e3)).color(c));
-                }
+                let (text, c) = match self.view.as_ref().and_then(|v| v.stt.filter(|s| !s.hold).map(|s| (v, s))) {
+                    Some((v, s)) => {
+                        let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
+                        let (t, c) = if blind { ("blind range", AMBER) } else if s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
+                        (format!("{:.2} kHz · {t}", v.wave.prf() / 1e3), c)
+                    }
+                    None if on => ("selects after the lock".into(), MUTED),
+                    None => (String::new(), MUTED),
+                };
+                ui.label(RichText::new(text).color(c));
             });
         }
         heading(ui, "RADAR");
@@ -705,7 +725,7 @@ impl App {
         if self.c.platform == Platform::Ground {
             level(ui, "Motors", &mut self.mix.motor);
         }
-        let div = self.c.mode.tone_div();
+        let div = self.shown().tone_div();
         if div > 1.0 {
             ui.label(RichText::new(format!("PRF tone is PRF / {div:.0}")).color(MUTED).small());
         }
@@ -793,10 +813,10 @@ impl App {
     }
 
     fn strip(&self, ui: &mut Ui) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         let p = ui.painter();
         let Some(v) = &self.view else { return };
-        let mode = self.c.mode.name();
+        let mode = self.shown().name();
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
@@ -806,35 +826,55 @@ impl App {
             None => ("SEARCH", TRACE, BAR),
         };
         p.rect(rect, 1.0, bg, Stroke::new(1.0, if v.stt.is_some() { c } else { BORDER }), StrokeKind::Inside);
-        p.text(rect.min + vec2(10.0, 6.0), Align2::LEFT_TOP, name, font(16.0), c);
-        p.text(rect.min + vec2(10.0, 26.0), Align2::LEFT_TOP, mode, font(11.0), TEXT);
-        let mut x = rect.min.x + 110.0;
-        let mut item = |value: String, unit: &str| {
-            let r = p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, value, font(20.0), Color32::WHITE);
-            let u = p.text(pos2(r.max.x + 4.0, rect.center().y + 3.0), Align2::LEFT_CENTER, unit, font(11.0), MUTED);
-            x = u.max.x + 22.0;
+        p.text(rect.min + vec2(10.0, 9.0), Align2::LEFT_TOP, name, font(16.0), c);
+        p.text(rect.min + vec2(10.0, 30.0), Align2::LEFT_TOP, mode, font(11.0), TEXT);
+        let mut x = rect.min.x + 100.0;
+        // The unlock button and a short message need the right end.
+        let end = rect.max.x - if v.stt.is_some() { 94.0 } else { 10.0 };
+        let mut item = |value: String, unit: &str, size: f32| {
+            let v = p.layout_no_wrap(value, font(size), Color32::WHITE);
+            let u = p.layout_no_wrap(unit.into(), font(11.0), MUTED);
+            let (wide, y) = (v.size().x, rect.center().y);
+            if x + wide + 5.0 + u.size().x > end {
+                // No room in a small window: the first values are the important ones.
+                x = f32::INFINITY;
+                return;
+            }
+            let (vy, uy) = (y - v.size().y / 2.0, y + size * 0.32 - u.size().y / 2.0);
+            let next = x + wide + 5.0 + u.size().x + 20.0;
+            p.galley(pos2(x, vy), v, Color32::WHITE);
+            p.galley(pos2(x + wide + 5.0, uy), u, MUTED);
+            x = next;
         };
+        // Scan angle and height come first, in large digits, at the same place in a scan and a lock.
+        const BIG: f32 = 28.0;
+        let feet = |r: f64, el: f64| {
+            let h = v.own[2] + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE);
+            format!("{:5.0}", (h / FT / 100.0).round().max(0.0) * 100.0)
+        };
+        let (az, el) = v.stt.map_or((v.az, v.el), |s| (s.az, s.el));
+        item(format!("{:+6.1}°", crate::dsp::wrap(az).to_degrees()), "az", BIG);
+        item(format!("{:+5.1}°", el.to_degrees()), "el", BIG);
         match &v.stt {
             Some(s) => {
-                item(format!("{:5.1}", s.range / NM), "nm");
-                item(format!("{:+5.0}", s.closure / KT), "kt closure");
-                item(format!("{:+6.1}°", s.az.to_degrees()), "az");
-                item(format!("{:+5.1}°", s.el.to_degrees()), "el");
-                item(format!("{:4.1}", s.snr_db), "dB SNR");
+                item(feet(s.range, s.el), "ft", BIG);
+                item(format!("{:5.1}", s.range / NM), "nm", 20.0);
+                item(format!("{:+5.0}", s.closure / KT), "kt closure", 20.0);
+                item(format!("{:4.1}", s.snr_db), "dB SNR", 20.0);
             }
             None => {
-                item(format!("{:+6.1}°", v.az.to_degrees()), "az");
-                item(format!("{:+5.1}°", v.el.to_degrees()), "el");
-                item(format!("{}/{}", v.bar + 1, self.c.bars), "bar");
-                item(format!("{:4.1}", v.frame_s), "s frame");
+                item(feet(v.cursor.1, v.el), &format!("ft beam at {:.0} nm", v.cursor.1 / NM), BIG);
+                item(format!("{}/{}", v.bar + 1, self.c.bars), "bar", 20.0);
+                item(format!("{:4.1}", v.frame_s), "s frame", 20.0);
             }
         }
+        let used = x;
         // An echo that moves with the ground is probably the ground.
         let still = v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
         let text = if v.message.is_empty() && still { "STATIONARY ECHO" } else { &v.message };
         let mut right = rect.max.x - 10.0;
         if v.stt.is_some() {
-            let place = Rect::from_min_max(pos2(right - 70.0, rect.min.y + 10.0), pos2(right, rect.max.y - 10.0));
+            let place = Rect::from_min_max(pos2(right - 70.0, rect.min.y + 14.0), pos2(right, rect.max.y - 14.0));
             right = place.min.x - 14.0;
             let b = egui::Button::new(RichText::new("Unlock").color(Color32::WHITE)).fill(SELECT);
             // A child, so that the button does not move the displays below.
@@ -843,7 +883,10 @@ impl App {
                 self.send(Cmd::Unlock);
             }
         }
-        ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, text, font(13.0), AMBER);
+        let t = ui.painter().layout_no_wrap(text.into(), font(13.0), AMBER);
+        // Do not write over the values: use the free line at the bottom of the strip.
+        let y = if right - t.size().x < used { rect.max.y - t.size().y } else { rect.center().y - t.size().y / 2.0 };
+        ui.painter().galley(pos2(right - t.size().x, y), t, AMBER);
     }
 
     fn b_scope(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1120,7 +1163,7 @@ impl App {
     fn waterfall(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
         let Some(v) = self.view.clone() else { return };
         let range = self.wf_range || self.c.mode == Mode::Pulse;
-        let low = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
+        let low = matches!(self.shown(), Mode::Pulse | Mode::Lprf);
         let title = if range { "RANGE WATERFALL" } else { "DOPPLER WATERFALL" };
         let what = if v.stt.is_some() && !range { "tracked gate" } else { "all gates" };
         let s = Scope::new(ui, rect, title, &format!("{} · {what}", if range { "nm" } else { "kHz" }));
@@ -1211,7 +1254,7 @@ impl App {
         let hit = |k| ui.input(|i| i.key_pressed(k));
         for (k, m) in [(Key::Num1, Mode::Pulse), (Key::Num2, Mode::Hprf), (Key::Num3, Mode::Mprf), (Key::Num4, Mode::Lprf)] {
             if hit(k) {
-                self.c.mode = m;
+                self.set_mode(m);
             }
         }
         if hit(Key::Escape) {
@@ -1269,7 +1312,7 @@ impl eframe::App for App {
             self.view = Some(v);
             self.video.copy_from_slice(&self.sh.video.lock().unwrap());
         }
-        let key = (self.c.mode, self.c.scale.to_bits());
+        let key = (self.shown(), self.c.scale.to_bits());
         if key != self.wf_mode {
             // The axis changes: start the waterfall again.
             self.wf_mode = key;

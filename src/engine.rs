@@ -37,7 +37,7 @@ pub struct Controls {
     pub tilt: f64,
     /// HPRF velocity search: no FM ranging, the B-scope shows velocity.
     pub velocity: bool,
-    /// In a lock, change the PRF when the echo comes near a blind range or the clutter.
+    /// After the lock, select HPRF, MPRF or LPRF for the target.
     pub auto_prf: bool,
     /// Pulse mode: subtract the last scan from the video of the B-scope.
     pub mti: bool,
@@ -75,7 +75,7 @@ impl Default for Controls {
             bars: 2,
             tilt: 0.0,
             velocity: false,
-            auto_prf: true,
+            auto_prf: false,
             mti: false,
             alt: 20_000.0,
             speed: 480.0,
@@ -153,13 +153,49 @@ pub struct Stt {
     /// The pencil beam is on.
     pub narrow: bool,
     good: u32,
+    /// Good measurements since the last change of the mode.
+    fresh: u32,
     wave: Option<Wave>,
     /// HPRF: CPIs since the last FM ranging, and its last range errors.
     turns: u32,
     fm: ([f64; 9], usize),
+    /// After HPRF, which measures range poorly: search for the true range.
+    find: Option<Find>,
+    /// MPRF: sum and number of the last range errors.
+    lag: (f64, u32),
+}
+
+/// Range errors in some CPIs, in gates. Each PRF folds them in a different way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Find {
+    seen: [Option<(f64, f64)>; 8],
+    n: usize,
+    tries: u32,
+}
+
+impl Find {
+    /// The range error (gates) at which most of the CPIs agree.
+    fn result(&self) -> Option<f64> {
+        let mut best: Option<(usize, f64, f64)> = None;
+        for i in -120..=120 {
+            let x = f64::from(i) * 0.5;
+            let d = || self.seen.iter().flatten().map(|(off, gates)| circ(off - x, *gates)).filter(|d| d.abs() < 1.0);
+            let count = d().count();
+            let miss = d().map(f64::abs).sum::<f64>();
+            if count >= 4 && best.is_none_or(|b| count > b.0 || count == b.0 && miss < b.2) {
+                best = Some((count, x + d().sum::<f64>() / count as f64, miss));
+            }
+        }
+        best.map(|b| b.1)
+    }
 }
 
 impl Stt {
+    /// The same track after a change of the mode.
+    fn changed(self, from: Mode, to: Mode) -> Self {
+        let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
+        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), ..self }
+    }
     pub fn locked(&self) -> bool {
         self.good >= 5
     }
@@ -203,6 +239,8 @@ pub struct View {
     pub az: f64,
     pub el: f64,
     pub bar: usize,
+    /// The mode in use: Auto PRF can change it in a lock.
+    pub mode: Mode,
     pub wave: Wave,
     pub vm: f64,
     pub notch: f64,
@@ -323,6 +361,10 @@ pub struct Engine {
     pub plots: VecDeque<Plot>,
     map: Map,
     cursor: (f64, f64),
+    /// Auto PRF: the mode of this lock, and the time of the last change.
+    picked: Option<(Mode, f64)>,
+    /// A mode that lost the echo, and the time until which it is not used.
+    avoid: (Mode, f64),
     pub video: Vec<f32>,
     /// Time of the last paint of each video column.
     painted: Vec<f64>,
@@ -375,6 +417,8 @@ impl Engine {
             plots: VecDeque::new(),
             map: Map::default(),
             cursor: (0.0, 20.0 * NM),
+            picked: None,
+            avoid: (Mode::Mprf, 0.0),
             video: vec![0.0; VIDEO_AZ * VIDEO_R],
             painted: vec![-1.0; VIDEO_AZ],
             rows: VecDeque::new(),
@@ -429,6 +473,9 @@ impl Engine {
             self.clear();
         }
         self.fly();
+        if old.mode != c.mode && self.picked.is_none() {
+            self.stt = self.stt.map(|s| s.changed(old.mode, c.mode));
+        }
         if old.mode != c.mode || old.scale != c.scale || old.velocity != c.velocity {
             self.dwell = None;
             self.plots.clear();
@@ -460,7 +507,7 @@ impl Engine {
         match c {
             Cmd::Lock(az, range) => {
                 self.cursor = (az, range);
-                let pulse = self.ctl.mode == Mode::Pulse;
+                let pulse = self.mode() == Mode::Pulse;
                 // Distance on the scope: one beam width is equal to one mile.
                 let d = |a: f64, r: f64| (wrap(a - az) / self.hw.bw_az).hypot((r - range) / NM);
                 let mut best: Option<(f64, Stt)> = None;
@@ -500,7 +547,7 @@ impl Engine {
                 let moves = |t: &Track| {
                     let d: [f64; 3] = std::array::from_fn(|i| t.pos[i] - own[i]);
                     let r = d.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    self.ctl.mode != Mode::Pulse || (0..3).map(|i| t.vel[i] * d[i] / r).sum::<f64>().abs() > 60.0
+                    self.mode() != Mode::Pulse || (0..3).map(|i| t.vel[i] * d[i] / r).sum::<f64>().abs() > 60.0
                 };
                 let best = self.tracks.iter().filter(|t| t.firm()).max_by(|a, b| {
                     let k = |t: &Track| (moves(t), t.hits.min(8), (t.snr_db * 10.0) as i64);
@@ -588,9 +635,12 @@ impl Engine {
             hold: false,
             narrow: false,
             good: 0,
+            fresh: 0,
             wave: None,
             turns: 0,
             fm: ([0.0; 9], 0),
+            find: None,
+            lag: (0.0, 0),
         }
     }
 
@@ -612,7 +662,7 @@ impl Engine {
     pub fn notch(&self, az: f64, w: &Wave) -> f64 {
         let spread = 2.0 * self.world.own_speed / self.hw.lambda * (az.sin().abs() * self.hw.bw_az * 0.85 + 0.002);
         let still = 2.0 * 0.6 / self.hw.lambda;
-        spread + still + if self.ctl.mode == Mode::Pulse { 0.0 } else { 4.0 * w.prf() / w.pulses as f64 }
+        spread + still + if self.mode() == Mode::Pulse { 0.0 } else { 4.0 * w.prf() / w.pulses as f64 }
     }
 
     /// Make the samples of one CPI and move the world on by its duration.
@@ -728,7 +778,7 @@ impl Engine {
         let w = &cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let mut out = vec![];
-        if self.ctl.mode == Mode::Pulse {
+        if self.mode() == Mode::Pulse {
             let max = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng - 12);
             for g in w.tx + 1..max {
                 let p = power[g];
@@ -788,7 +838,7 @@ impl Engine {
                     }
                     a /= 8.0;
                     b /= 8.0;
-                    if self.ctl.mode == Mode::Mprf { 11.5 } else { 26.0 }
+                    if self.mode() == Mode::Mprf { 11.5 } else { 26.0 }
                 };
                 if p < factor * a.max(b).max(0.8) || self.altitude_line(w, cpi.vm, g as f64, f) {
                     continue;
@@ -827,17 +877,75 @@ impl Engine {
         }
     }
 
+    /// The mode in use.
+    pub fn mode(&self) -> Mode {
+        self.picked.map_or(self.ctl.mode, |p| p.0)
+    }
+
+    /// Auto PRF: the best mode for a target. The limits have a dead zone, so that the mode does
+    /// not change to and fro.
+    fn best_mode(&self, s: &Stt) -> Mode {
+        let now = self.mode();
+        let near = World::near(self.ctl.platform, self.beams[0].reach());
+        let range = s.range / NM / near;
+        // HPRF: far away, with a Doppler that is clear of the ground in the sidelobes.
+        let clear = match self.ctl.platform {
+            Platform::Airborne => s.closure - self.world.own_speed,
+            Platform::Ground => s.closure.abs(),
+        };
+        // A target that turns away must change to MPRF before its echo comes near the clutter.
+        let (r, v) = if now == Mode::Hprf { (18.0, 120.0) } else { (20.0, 150.0) };
+        let hprf = range > r && clear > v;
+        // LPRF: near, and the beam does not touch the ground.
+        let (r, up) = if now == Mode::Lprf { (12.0, 0.6) } else { (10.0, 0.9) };
+        let lprf = range < r && s.range < 0.95 * self.ctl.scale * NM && s.el > up * self.beams[1].bw_el;
+        let ok = |m: Mode| self.avoid.0 != m || self.world.time > self.avoid.1;
+        if hprf && ok(Mode::Hprf) {
+            Mode::Hprf
+        } else if lprf && ok(Mode::Lprf) {
+            Mode::Lprf
+        } else {
+            Mode::Mprf
+        }
+    }
+
+    /// Auto PRF: change the mode of the lock when another one is better.
+    fn pick(&mut self) {
+        let Some(s) = self.stt.filter(|s| self.ctl.auto_prf && !s.hold && self.ctl.mode != Mode::Pulse) else {
+            self.picked = None;
+            return;
+        };
+        let t = self.world.time;
+        if s.good < 30 || self.picked.is_some_and(|p| t - p.1 < 2.0) {
+            return;
+        }
+        let now = self.mode();
+        if s.coast > 0.8 && now != Mode::Mprf {
+            self.avoid = (now, t + 15.0);
+        }
+        let best = self.best_mode(&s);
+        if best != now {
+            self.picked = Some((best, t));
+            self.stt = Some(s.changed(now, best));
+            self.say(&format!("AUTO PRF: {}", best.name().trim_start_matches("PD ")));
+        }
+    }
+
     /// Run one CPI.
     pub fn step(&mut self) {
+        self.pick();
         self.hw = self.beams[usize::from(self.stt.is_some_and(|s| s.narrow))];
         let (wave, az, el, index) = match self.stt {
             Some(s) => {
                 let vm = clutter::main_lobe_speed(&self.world, s.az, s.el);
                 let fd = 2.0 * (s.closure - vm) / self.hw.lambda;
-                let base = wave::dwell(self.ctl.mode, self.ctl.scale, 0)[0];
+                let base = wave::dwell(self.mode(), self.ctl.scale, 0)[0];
                 let notch = self.notch(s.az, &base) - 4.0 * base.prf() / base.pulses as f64;
-                let w = wave::track(self.ctl.mode, self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave, !self.ctl.auto_prf && s.locked());
-                if self.ctl.mode == Mode::Hprf && s.turns >= 6 && s.good > 5 {
+                let w = wave::track(self.mode(), self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave);
+                if let Some(f) = s.find.filter(|_| self.mode() == Mode::Mprf) {
+                    let gates = wave::MPRF_GATES[f.n % 8];
+                    (Wave { gates, tg: 1e-6, tx: 7, pulses: 128, ramp: 0.0 }, wrap(s.az), s.el, 0)
+                } else if self.mode() == Mode::Hprf && s.turns >= 6 && s.good > 5 {
                     // Every seventh CPI has the FM slope: it shows the ambiguity number.
                     (Wave { ramp: wave::RAMP, ..w }, wrap(s.az), s.el, 1)
                 } else {
@@ -846,8 +954,8 @@ impl Engine {
             }
             None => {
                 if self.dwell.is_none() {
-                    let mut waves = wave::dwell(self.ctl.mode, self.ctl.scale, self.turn);
-                    if self.ctl.velocity && self.ctl.mode == Mode::Hprf {
+                    let mut waves = wave::dwell(self.mode(), self.ctl.scale, self.turn);
+                    if self.ctl.velocity && self.mode() == Mode::Hprf {
                         waves.truncate(1);
                     }
                     self.turn += 1;
@@ -883,7 +991,7 @@ impl Engine {
         let cpi = self.receive(wave, true_az, true_el);
         let sp = self.spectra(&cpi);
         let (ng, n) = (wave.gates, wave.pulses);
-        let power: Vec<f32> = if self.ctl.mode == Mode::Pulse {
+        let power: Vec<f32> = if self.mode() == Mode::Pulse {
             cpi.ch[0].chunks_exact(n).map(|r| r.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32).collect()
         } else {
             sp[0].iter().map(|v| v.norm_sqr()).collect()
@@ -902,7 +1010,7 @@ impl Engine {
                 self.stt = self.follow(s, &cpi, &sp, &power, notch, (az, el));
             }
             None => {
-                if self.ctl.mode == Mode::Pulse {
+                if self.mode() == Mode::Pulse {
                     let dr = (self.ctl.scale * NM / Map::RANGE as f64).max(wave.gate_m());
                     if self.map.dr != dr {
                         let az = (TAU / self.hw.bw_az * 2.0).ceil() as usize;
@@ -950,7 +1058,7 @@ impl Engine {
         self.echo = Some(Echo {
             iq: cpi.ch[0][g * n..(g + 1) * n].to_vec(),
             prf: w.prf(),
-            shift: if self.ctl.mode == Mode::Pulse { None } else { Some(f) },
+            shift: if self.mode() == Mode::Pulse { None } else { Some(f) },
             pitch,
         });
         // The warning receiver is in the locked target, or in the one that hears most.
@@ -960,12 +1068,12 @@ impl Engine {
         };
         let locked = self.stt.and_then(|s| self.nearest(&s)).map(gain);
         let db = locked.unwrap_or_else(|| self.world.targets.iter().map(gain).fold(-60.0, f64::max));
-        self.tone = Some(Tone { hz: w.prf() / self.ctl.mode.tone_div(), level: ((db + 38.0) / 38.0).clamp(0.0, 1.0) as f32 });
+        self.tone = Some(Tone { hz: w.prf() / self.mode().tone_div(), level: ((db + 38.0) / 38.0).clamp(0.0, 1.0) as f32 });
     }
 
     fn pictures(&mut self, w: &Wave, power: &[f32], notch: f64, az: f64, index: usize) {
         let (ng, n) = (w.gates, w.pulses);
-        let pulse = self.ctl.mode == Mode::Pulse;
+        let pulse = self.mode() == Mode::Pulse;
         let bin = w.prf() / n as f64;
         // Range profile: outside the notch.
         let profile: Vec<f32> = if pulse {
@@ -974,7 +1082,7 @@ impl Engine {
             let open: Vec<usize> = (0..n).filter(|&k| circ(k as f64 * bin, w.prf()).abs() > notch).collect();
             power.chunks_exact(n).map(|r| db(open.iter().map(|&k| r[k]).fold(0.0, f32::max))).collect()
         };
-        let low = matches!(self.ctl.mode, Mode::Pulse | Mode::Lprf);
+        let low = matches!(self.mode(), Mode::Pulse | Mode::Lprf);
         if low {
             // The video of one beam position, for the B-scope.
             let cells = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng);
@@ -1032,7 +1140,7 @@ impl Engine {
             let line: Vec<f32> =
                 (0..n).map(|k| db(gates.iter().map(|&g| power[g * n + (k + n / 2) % n]).fold(0.0, f32::max))).collect();
             // One fixed frequency axis for all PRFs of the mode.
-            let span = span(self.ctl.mode, self.ctl.scale);
+            let span = span(self.mode(), self.ctl.scale);
             // A wider PRF is cut at the two sides, a narrower one leaves empty sides.
             let cut = ((1.0 - span / w.prf()).max(0.0) * n as f64 / 2.0) as usize;
             let wide = ((w.prf() / span * ROW as f64) as usize).clamp(8, ROW);
@@ -1064,7 +1172,7 @@ impl Engine {
             el: el + x.del,
             snr_db: db(x.p),
         };
-        match self.ctl.mode {
+        match self.mode() {
             Mode::Pulse | Mode::Lprf => {
                 let w = &d.waves[0];
                 d.dets[0].iter().filter(|x| x.g * w.gate_m() < max).map(|x| plot(Some(x.g * w.gate_m()), None, x)).collect()
@@ -1179,7 +1287,7 @@ impl Engine {
             }
             // Nearer than one mile there is only clutter from the edge of the pulse.
             let Some(r) = p.range.filter(|r| *r > NM) else {
-                if self.ctl.mode == Mode::Pulse && self.ctl.mti {
+                if self.mode() == Mode::Pulse && self.ctl.mti {
                     self.plots.pop_back();
                 }
                 continue;
@@ -1187,7 +1295,7 @@ impl Engine {
             let pos = self.world.place(r, p.az, p.el);
             let dir: [f64; 3] = std::array::from_fn(|i| (pos[i] - self.world.own[i]) / r);
             // Not much stronger than the last scan at this place: the ground, and no track.
-            if self.ctl.mode == Mode::Pulse {
+            if self.mode() == Mode::Pulse {
                 // The mean noise is 1, and its peaks in the map are about 1.5.
                 let level = 10f32.powf(p.snr_db / 10.0);
                 let last = self.map.before(p.az, r, self.still(p.az), now, self.frame_s, 3.0 * self.frame_s);
@@ -1337,7 +1445,7 @@ impl Engine {
         let w = cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let dt = w.duration();
-        let mode = self.ctl.mode;
+        let mode = self.mode();
         s.wave = Some(w);
         if s.hold {
             // The antenna stays, and the Tilt control moves it up and down.
@@ -1356,6 +1464,8 @@ impl Engine {
         let acquiring = s.good < 5;
         let reach = if hprf {
             2.0
+        } else if s.find.is_some() {
+            60.0
         } else if mode == Mode::Pulse && acquiring {
             // Wide for the first echo only, or the gate walks along the ground to the radar.
             if s.good == 0 { 6.0 } else { 1.6 }
@@ -1391,7 +1501,9 @@ impl Engine {
             let window = match mode {
                 Mode::Lprf => w.prf(),
                 _ if ranging => 5.0 * bin + 400.0,
-                _ if acquiring => 5.0 * bin + 2.0 * 25.0 / self.hw.lambda,
+                _ if s.find.is_some() => 2.0 * bin + 2.0 * 8.0 / self.hw.lambda,
+                // LPRF gives a poor speed, so the gate is wide after a change also.
+                _ if acquiring || s.fresh < 5 => 5.0 * bin + 2.0 * 25.0 / self.hw.lambda,
                 // A coasting target can turn: open the gate with time.
                 _ => 2.0 * bin + 2.0 * (2.0 + 25.0 * s.coast) / self.hw.lambda,
             };
@@ -1452,6 +1564,21 @@ impl Engine {
             }
             return Some(s);
         }
+        if let Some(mut f) = s.find {
+            f.seen[f.n] = hit.map(|d| (circ(d.g - g, ng as f64), ng as f64));
+            f.n += 1;
+            if f.n == 8 {
+                let found = f.result();
+                if let Some(x) = found {
+                    s.range += x * w.gate_m();
+                }
+                f = Find { tries: f.tries + 1, ..Find::default() };
+                s.find = (found.is_none() && f.tries < 5).then_some(f);
+            } else {
+                s.find = Some(f);
+            }
+            return Some(s);
+        }
         if let Some(d) = hit {
             let e = circ(d.g - g, ng as f64) * w.gate_m();
             let a = gain(if hprf { 0.4 } else { 0.12 });
@@ -1468,6 +1595,18 @@ impl Engine {
                 let f = fp + circ(d.f - fp, w.prf());
                 s.closure += gain(0.04) * (f * self.hw.lambda / 2.0 + cpi.vm - s.closure);
             }
+            // A wrong speed makes a constant range error. MPRF folds the speed, so correct it by
+            // complete folds.
+            if mode == Mode::Mprf && s.fresh > 20 && s.coast == 0.0 {
+                s.lag = (s.lag.0 + e, s.lag.1 + 1);
+                if s.lag.1 == 100 {
+                    let fold = w.prf() * self.hw.lambda / 2.0;
+                    s.closure -= (s.lag.0 / 100.0 * a / dt / fold).round() * fold;
+                    s.lag = (0.0, 0);
+                }
+            } else {
+                s.lag = (0.0, 0);
+            }
             // A weak echo gives a poor angle: it has less weight.
             let a = gain(0.15) * f64::from(d.p / (d.p + 25.0));
             let (da, de) = (d.daz + miss.0, d.del + miss.1);
@@ -1477,6 +1616,7 @@ impl Engine {
             s.el_rate += a * a * 0.2 * de / dt;
             s.snr_db += gain(0.2) as f32 * (db(d.p) - s.snr_db);
             s.good += 1;
+            s.fresh += 1;
             // One noise peak does not end a coast: only a continuous echo does.
             s.coast = (s.coast - dt).max(0.0);
             // When the angle is good, change from the wide feed to the pencil beam.
@@ -1520,6 +1660,7 @@ impl Engine {
             az,
             el,
             bar: self.bar,
+            mode: self.mode(),
             wave: self.last_wave,
             notch: self.notch(az, &self.last_wave),
             vm,
@@ -1543,7 +1684,7 @@ impl Engine {
             message: if self.world.time - self.message.1 < 4.0 { self.message.0.clone() } else { String::new() },
             dets: self.dets,
             load,
-            wf_span: span(self.ctl.mode, self.ctl.scale),
+            wf_span: span(self.mode(), self.ctl.scale),
             own: self.world.own,
             own_vel: [0.0, self.world.own_speed, 0.0],
             dish: self.dish,

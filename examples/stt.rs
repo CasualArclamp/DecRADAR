@@ -2,7 +2,8 @@
 use decradar::{engine::*, wave::Mode, world::*};
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let mode = [Mode::Pulse, Mode::Hprf, Mode::Mprf, Mode::Lprf][a[0].parse::<usize>().unwrap()];
+    // 4: Auto PRF, with MPRF for the search.
+    let mode = [Mode::Pulse, Mode::Hprf, Mode::Mprf, Mode::Lprf, Mode::Mprf][a[0].parse::<usize>().unwrap()];
     let ground = a[1] == "ground";
     let mut held = 0;
     let band = |b: &str| Band::ALL.iter().find(|x| x.1 == b).unwrap().0;
@@ -14,7 +15,7 @@ fn main() {
         }
         // Two more arguments: band and metres of an own track antenna.
         let track = a.get(4).zip(a.get(5)).map(|(b, d)| Antenna::new(platform, band(b), d.parse().unwrap()));
-        let c = Controls { mode, platform, antenna, track, drive: decradar::servo::Drive::of(track.map_or(0.0, |t| t.size).max(antenna.size)), scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
+        let c = Controls { auto_prf: a[0] == "4", mode, platform, antenna, track, drive: decradar::servo::Drive::of(track.map_or(0.0, |t| t.size).max(antenna.size)), scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
         let mut e = Engine::new(c, seed);
         while e.world.time < 10.0 { e.step(); }
         let l = e.world.look(&e.world.targets[0]);
