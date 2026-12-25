@@ -12,7 +12,7 @@ use crate::sar::{self, Sar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
-use crate::world::{Antenna, C, Hardware, KT, Look, NM, Platform, Scenario, Target, Turn, World};
+use crate::world::{Antenna, BEND, C, Hardware, KT, Look, NM, Platform, Scenario, Target, Turn, World};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -994,9 +994,9 @@ impl Engine {
         let (ng, n) = (wave.gates, wave.pulses);
         let dur = wave.duration();
         let mut ch: [Vec<C32>; 3] = std::array::from_fn(|_| (0..ng * n).map(|_| self.rng.cn()).collect());
-        // Noise in the difference channels, as an angle.
+        // The difference channels have the same receiver noise as the sum, here in units of angle.
         for (c, bw) in ch[1..].iter_mut().zip([self.hw.bw_az, self.hw.bw_el]) {
-            let k = 0.6 * bw as f32;
+            let k = (BEND * bw) as f32;
             c.iter_mut().for_each(|v| *v *= k);
         }
         if self.ctl.clutter {
@@ -1041,7 +1041,7 @@ impl Engine {
             // The compressed pulse is a triangle over two gates.
             let (g0, frac) = (gate as usize % ng, gate.fract() as f32);
             let cells = [(g0, 1.0 - frac), ((g0 + 1) % ng, frac)];
-            let off = [1.0, daz.clamp(-self.hw.bw_az, self.hw.bw_az) as f32, del.clamp(-self.hw.bw_el, self.hw.bw_el) as f32];
+            let off = [1.0, Hardware::difference(daz, self.hw.bw_az) as f32, Hardware::difference(del, self.hw.bw_el) as f32];
             for i in 0..n {
                 let a = a0 + (a1 - a0) * (i as f32 / n as f32);
                 let s = a * ph * (C32::new(1.0, 0.0) + jp + jp.conj() * 0.7);
@@ -1144,7 +1144,7 @@ impl Engine {
                     }
                     let (l, r) = (power[g - 1] - 1.0, power[g + 1] - 1.0);
                     let c = f64::from((r - l) / (p + l.max(0.0) + r.max(0.0)));
-                    out.push(Det { g: g as f64 + c, f: 0.0, p, daz: f64::from(a.re / s), del: f64::from(e.re / s) });
+                    out.push(Det { g: g as f64 + c, f: 0.0, p, daz: Hardware::angle(f64::from(a.re / s), self.hw.bw_az), del: Hardware::angle(f64::from(e.re / s), self.hw.bw_el) });
                 }
             }
             return out;
@@ -1222,8 +1222,8 @@ impl Engine {
             g: g as f64 + if dg.abs() < 0.12 { 0.0 } else { dg },
             f: circ((k as f64 + dk) * w.prf() / n as f64, w.prf()),
             p: power[i],
-            daz: mono(&sp[1]).clamp(-self.hw.bw_az, self.hw.bw_az),
-            del: mono(&sp[2]).clamp(-self.hw.bw_el, self.hw.bw_el),
+            daz: Hardware::angle(mono(&sp[1]), self.hw.bw_az),
+            del: Hardware::angle(mono(&sp[2]), self.hw.bw_el),
         }
     }
 
@@ -2152,7 +2152,7 @@ impl Engine {
                         at += soft * d * f64::from(c.norm_sqr());
                     }
                 }
-                hit = Some(Det { g: mid + at / sum, f: 0.0, p: power[k] * n as f32, daz: a / sum, del: e / sum });
+                hit = Some(Det { g: mid + at / sum, f: 0.0, p: power[k] * n as f32, daz: Hardware::angle(a / sum, self.hw.bw_az), del: Hardware::angle(e / sum, self.hw.bw_el) });
             }
         } else {
             s.notched = circ(fp, w.prf()).abs() < notch;

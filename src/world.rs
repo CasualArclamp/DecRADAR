@@ -175,6 +175,11 @@ pub struct Hardware {
     pub air_db: f64,
 }
 
+/// The value at which the difference is equal to the sum, in beam widths: 1 / (2 a q). The field of a
+/// beam is exp(-a x x) with -3 dB at half a width (a = 0.6 ln 10), and the two beams are at +q and -q
+/// with q = 0.5.
+pub const BEND: f64 = 0.723_8;
+
 impl Hardware {
     /// The values for an antenna. `track`: the pencil beam of a dish with a wide search feed.
     pub fn new(p: Platform, a: &Antenna, track: bool) -> Self {
@@ -210,6 +215,16 @@ impl Hardware {
         let off = (daz * daz + del * del).sqrt();
         let [near, far] = self.lobes_db;
         (-12.0 * q).max(near + (far - near) * (off / 0.5).min(1.0))
+    }
+    /// Difference pattern divided by the sum pattern, for an angle `x` from the axis. The antenna
+    /// compares two Gaussian beams that point half a beam width to each side. Their difference
+    /// divided by their sum is a `tanh` curve. The unit is an angle: near the axis, the value is `x`.
+    pub fn difference(x: f64, bw: f64) -> f64 {
+        BEND * bw * (x / (BEND * bw)).tanh()
+    }
+    /// The calibration curve of the receiver: the opposite of `difference`, to one beam width.
+    pub fn angle(ratio: f64, bw: f64) -> f64 {
+        ((ratio / (BEND * bw)).clamp(-0.99, 0.99).atanh() * BEND * bw).clamp(-bw, bw)
     }
     /// Signal to noise ratio for one pulse, one square metre and 1 m of range, at the
     /// beam peak, for a pulse of `t` seconds (radar equation).

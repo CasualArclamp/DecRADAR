@@ -24,6 +24,7 @@ pub struct Patch {
     power: f64,
     /// Steady amplitude (root of the same unit). Zero: the full power fluctuates.
     fixed: C32,
+    /// Difference divided by sum, azimuth and elevation.
     daz: f32,
     del: f32,
 }
@@ -126,8 +127,8 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
             width: (2.0 * w.own_speed / hw.lambda * a.sin() * depress.cos() * da).abs(),
             power,
             fixed,
-            daz: daz.clamp(-hw.bw_az, hw.bw_az) as f32,
-            del: del.clamp(-hw.bw_el, hw.bw_el) as f32,
+            daz: Hardware::difference(daz, hw.bw_az) as f32,
+            del: Hardware::difference(del, hw.bw_el) as f32,
         });
     };
     let mut r = h.max(150.0) + 1.0;
