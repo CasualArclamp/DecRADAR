@@ -3,8 +3,8 @@
 //! pixel (see `dsp::resample`), so nothing aliases.
 
 use crate::dish3d::{self, Pose};
-use crate::dsp::{circ, resample};
-use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
+use crate::dsp::{circ, off_beam, resample, spread};
+use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, hprf_span};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -65,6 +65,8 @@ pub struct Options {
     pub lock: Option<f32>,
     /// Lock or hold this place in place of the best track.
     pub place: Option<Cmd>,
+    /// Spawn a fighter at the start: altitude in feet and distance in nautical miles.
+    pub fighter: Option<(f64, f64)>,
     pub seed: u64,
     pub size: Option<[f32; 2]>,
     /// Open the dish selection screen first.
@@ -120,6 +122,8 @@ struct App {
     mix: Mix,
     truth: bool,
     hint: bool,
+    /// The next fighter: altitude in feet and distance in nautical miles.
+    fighter: (f64, f64),
     gain: f32,
     wf_range: bool,
     view: Option<View>,
@@ -128,9 +132,11 @@ struct App {
     rows: VecDeque<WfRow>,
     pending: VecDeque<WfRow>,
     owed: f32,
-    wf_mode: (Mode, u64),
+    wf_mode: (Mode, u64, u64),
     pics: [Picture; 3],
-    rd_seen: Option<(Arc<RdMap>, usize, usize, f32)>,
+    rd_seen: Option<(Arc<RdMap>, usize, usize, f32, usize)>,
+    /// LPRF lock: the middle of the ranges on the map, nm.
+    rd_middle: Option<f64>,
     /// The mouse draws a box on the range-Doppler map: its map, beam azimuth, first corner and
     /// last corner.
     boxing: Option<(Option<Arc<RdMap>>, f64, egui::Pos2, egui::Pos2)>,
@@ -343,6 +349,7 @@ impl App {
             mix: opt.mix,
             truth: opt.truth,
             hint: opt.hint,
+            fighter: opt.fighter.unwrap_or((30_000.0, 20.0)),
             gain: 0.0,
             wf_range: false,
             view: None,
@@ -351,9 +358,10 @@ impl App {
             rows: VecDeque::new(),
             pending: VecDeque::new(),
             owed: 0.0,
-            wf_mode: (opt.controls.mode, 0),
+            wf_mode: (opt.controls.mode, 0, 0),
             pics: Default::default(),
             rd_seen: None,
+            rd_middle: None,
             boxing: None,
             select: opt.select,
             held: false,
@@ -698,7 +706,9 @@ impl App {
             slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
         }
         choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
-        slide(ui, "Tilt", &mut self.c.tilt, -15.0..=20.0, 0.5, "°");
+        // The dish on the ground can look almost straight up.
+        let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
+        slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
         if self.c.platform == Platform::Airborne {
             slide(ui, "Altitude", &mut self.c.alt, 1000.0..=45_000.0, 500.0, " ft");
             slide(ui, "Speed", &mut self.c.speed, 100.0..=900.0, 10.0, " kt");
@@ -725,6 +735,12 @@ impl App {
                 self.send(Cmd::Reset);
             }
         });
+        slide(ui, "Altitude", &mut self.fighter.0, 500.0..=60_000.0, 500.0, " ft");
+        slide(ui, "Distance", &mut self.fighter.1, 2.0..=100.0, 1.0, " nm");
+        let b = ui.button("Spawn fighter").on_hover_text("A fighter appears in the direction of the beam and flies to the radar.");
+        if b.clicked() {
+            self.send(Cmd::Fighter(self.fighter.0 * FT, self.fighter.1 * NM));
+        }
         heading(ui, "SOUND");
         let mut v = (f64::from(self.mix.volume) * 100.0).round();
         slide(ui, "Volume", &mut v, 0.0..=100.0, 1.0, " %");
@@ -938,7 +954,7 @@ impl App {
             };
             let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
-            let half = if video { 3.0 } else { (deg(v.hw.bw_az) * 0.5) as f32 / (2.0 * span) as f32 * s.plot.width() };
+            let half = if video { 3.0 } else { (deg(spread(v.hw.bw_az, q.el)) * 0.5) as f32 / (2.0 * span) as f32 * s.plot.width() };
             let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(3.0), 4.0));
             p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
         }
@@ -946,7 +962,7 @@ impl App {
             for t in &v.tracks {
                 let dt = v.time - t.last;
                 let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt - v.own[i]);
-                let place = |q: [f64; 3]| pos2(at(q[0].atan2(q[1])), ay.at(q[0].hypot(q[1]) / NM));
+                let place = |q: [f64; 3]| pos2(at(q[0].atan2(q[1])), ay.at(q[0].hypot(q[1]).hypot(q[2]) / NM));
                 let a = place(pos);
                 // Where the target goes in 30 seconds, relative to the radar.
                 let b = place(std::array::from_fn(|i| pos[i] + (t.vel[i] - v.own_vel[i]) * 30.0));
@@ -1057,7 +1073,10 @@ impl App {
             }
             let mut used = vec![];
             // The A-scope shows one direction: mark only the targets that are in the beam.
-            let near = |l: &Look| crate::dsp::wrap(l.az - v.az).abs() < v.hw.bw_az && (l.el - v.el).abs() < v.hw.bw_el;
+            let near = |l: &Look| {
+                let (across, up) = off_beam((v.az, v.el), l.az, l.el);
+                across.abs() < v.hw.bw_az && up.abs() < v.hw.bw_el
+            };
             for t in v.truth.iter().filter(|t| self.hint && t.look.visible && near(&t.look)) {
                 hint(&s.painter(), s.plot, pos2(ax.at(t.look.range / NM), ay.at(50.0)), &format!("T{}", t.id), &mut used);
             }
@@ -1069,33 +1088,64 @@ impl App {
             return;
         };
         let w = rd.wave;
-        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}folded nm / kHz · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, rd.gates, rd.bins));
+        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}{} · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, if rd.gates > 200 { "nm / folded kHz" } else { "folded nm / kHz" }, rd.gates, rd.bins));
         // Low PRF: only the gates of the range scale.
         let gates = if rd.gates > 200 { ((self.c.scale * NM / w.gate_m()) as usize).min(rd.gates) } else { rd.gates };
-        let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g)| Arc::ptr_eq(m, &rd) && (*a, *b, *g) == (s.w, s.h, self.gain));
+        // LPRF lock: 10 nm around the target. The window moves when the target is 2 nm from its
+        // middle, and it stands still while the mouse draws a box.
+        let low = rd.gates > 200;
+        if self.boxing.is_none() {
+            let r = v.stt.filter(|_| low).map(|t| t.range / NM);
+            let far = |r: f64| self.rd_middle.is_none_or(|m| (m - r).abs() > 2.0);
+            self.rd_middle = r.map(|r| if far(r) { r.round() } else { self.rd_middle.unwrap_or(r) });
+        }
+        let (first, gates) = match self.rd_middle.filter(|_| low) {
+            Some(m) => {
+                let gate = |nm: f64| (nm * NM / w.gate_m()).round().max(0.0) as usize;
+                let wide = gate(10.0).min(gates);
+                let a = gate(m - 5.0).min(gates - wide);
+                (a, a + wide)
+            }
+            None => (0, gates),
+        };
+        // HPRF: a wide PRF and slow targets, so show only the speeds that a target can have.
+        let few = rd.gates < 40;
+        let bin = w.prf() / w.pulses as f64;
+        let half = if few { (hprf_span(v.hw.lambda) / 2.0).min(w.prf() / 2.0) } else { w.prf() / 2.0 };
+        let cut = rd.bins / 2 - ((half / bin).round() as usize).clamp(8, rd.bins / 2);
+        let half = (rd.bins / 2 - cut) as f64 * bin / 1e3;
+        let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g, f)| Arc::ptr_eq(m, &rd) && (*a, *b, *g, *f) == (s.w, s.h, self.gain, first));
         if !old {
-            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).map(|r| resample(r, s.w)).collect();
+            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).skip(first).map(|r| resample(&r[cut..rd.bins - cut], s.w)).collect();
             let mut px = vec![SCOPE; s.w * s.h];
-            let mut col = vec![0f32; gates];
+            let mut col = vec![0f32; gates - first];
             for x in 0..s.w {
                 for (c, l) in col.iter_mut().zip(&lines) {
                     *c = l[x];
                 }
-                for (y, d) in resample(&col, s.h).into_iter().enumerate() {
+                // The few HPRF gates are blocks, because there is nothing between them.
+                let rows = if few { (0..s.h).map(|y| col[y * gates / s.h]).collect() } else { resample(&col, s.h) };
+                for (y, d) in rows.into_iter().enumerate() {
                     px[(s.h - 1 - y) * s.w + x] = self.colour(d, 0.0, 48.0);
                 }
             }
             self.pics[1].set(ui, "rd", s.w, s.h, px);
-            self.rd_seen = Some((rd.clone(), s.w, s.h, self.gain));
+            self.rd_seen = Some((rd.clone(), s.w, s.h, self.gain, first));
         }
         self.pics[1].draw(&s.painter(), s.plot);
-        let half = w.prf() / 2e3;
-        let bin = w.prf() / w.pulses as f64;
-        let top = gates as f64 * w.gate_m() / NM;
-        let (ax, ay) = (s.x(-half, half), s.y(0.0, top));
+        let (bottom, top) = (first as f64 * w.gate_m() / NM, gates as f64 * w.gate_m() / NM);
+        let (ax, ay) = (s.x(-half, half), s.y(bottom, top));
         s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
-        s.y_ticks(ay, &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
+        s.y_ticks(ay, &even(bottom, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
         let p = s.painter();
+        if few {
+            for g in 1..gates {
+                p.hline(s.plot.x_range(), ay.at(g as f64 * w.gate_m() / NM), Stroke::new(1.0, GRID));
+            }
+            // The receiver is off during the pulse.
+            let y = ay.at(w.tx as f64 / 2.0 * w.gate_m() / NM);
+            p.text(pos2(s.plot.min.x + 8.0, y), Align2::LEFT_CENTER, "transmitter on", font(10.5), MUTED);
+        }
         let spot = |range: f64, rel: f64| {
             // The picture shows gate and filter n from n to n + 1.
             let f = (circ(2.0 * rel / v.hw.lambda, w.prf()) + bin / 2.0) / 1e3;
@@ -1136,9 +1186,13 @@ impl App {
         // Where the radar believes that the beam is.
         let (az, el) = if ground { (v.dish.0.count, v.dish.1.count) } else { (v.az, v.el) };
         let deg = f64::to_degrees;
-        let s = Scope::new(ui, rect, "HEIGHT", &format!("thousand ft / range nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
+        let s = Scope::new(ui, rect, "HEIGHT", &format!("thousand ft / distance nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
         let scale = self.c.scale;
         let top = if scale <= 20.0 { 20.0 } else if scale <= 40.0 { 30.0 } else if scale <= 80.0 { 40.0 } else { 50.0 };
+        // A high target or a steep beam needs a taller display.
+        let tall = |h: f64| h / FT / 1000.0 > top;
+        let steep = el > 30f64.to_radians() || v.tracks.iter().any(|t| tall(t.pos[2])) || v.stt.is_some_and(|t| tall(v.own[2] + t.range * t.el.sin()));
+        let top = if steep { 70.0 } else { top };
         let (ax, ay) = (s.x(0.0, scale), s.y(-0.03 * top, top));
         s.x_ticks(ax, &even(0.0, scale, 4, |v| format!("{v:.0}")), true);
         s.y_ticks(ay, &even(0.0, top, (top / 10.0) as usize, |v| format!("{v:.0}")), true);
@@ -1151,7 +1205,7 @@ impl App {
         let mut beam = egui::Mesh::default();
         for i in 0..=n {
             for e in [el - half, el + half] {
-                beam.colored_vertex(pos2(ax.at(range(i) / NM), ay.at(high(range(i), e))), TRACE.gamma_multiply(0.22));
+                beam.colored_vertex(pos2(ax.at(range(i) * e.cos() / NM), ay.at(high(range(i), e))), TRACE.gamma_multiply(0.22));
             }
         }
         for i in 0..n as u32 {
@@ -1159,7 +1213,7 @@ impl App {
             beam.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
         }
         p.add(egui::Shape::mesh(beam));
-        let centre = (0..=n).map(|i| pos2(ax.at(range(i) / NM), ay.at(high(range(i), el)))).collect();
+        let centre = (0..=n).map(|i| pos2(ax.at(range(i) * el.cos() / NM), ay.at(high(range(i), el)))).collect();
         p.add(egui::Shape::line(centre, Stroke::new(1.0, TRACE)));
         // The ground in the direction of the beam, one column for each pixel.
         let px = s.plot.width() / s.w as f32;
@@ -1176,7 +1230,7 @@ impl App {
             for q in &v.plots {
                 if let Some(r) = q.range {
                     let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
-                    p.circle_filled(pos2(ax.at(r / NM), ay.at(high(r, q.el))), 2.0, OK.gamma_multiply((1.0 - age).clamp(0.08, 1.0)));
+                    p.circle_filled(pos2(ax.at(r * q.el.cos() / NM), ay.at(high(r, q.el))), 2.0, OK.gamma_multiply((1.0 - age).clamp(0.08, 1.0)));
                 }
             }
         }
@@ -1185,7 +1239,7 @@ impl App {
             let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt);
             let (x, y) = (pos[0] - v.own[0], pos[1] - v.own[1]);
             // A track that is not in the direction of the beam is grey.
-            let here = crate::dsp::wrap(x.atan2(y) - az).abs() < v.hw.bw_az;
+            let here = crate::dsp::wrap(x.atan2(y) - az).abs() < spread(v.hw.bw_az, el);
             let c = if here { Color32::WHITE } else { MUTED };
             let kft = pos[2] / FT / 1000.0;
             let at = pos2(ax.at(x.hypot(y) / NM), ay.at(kft));
@@ -1196,7 +1250,7 @@ impl App {
         }
         if let Some(t) = &v.stt {
             let kft = high(t.range, t.el);
-            let at = pos2(ax.at(t.range / NM), ay.at(kft));
+            let at = pos2(ax.at(t.range * t.el.cos() / NM), ay.at(kft));
             let c = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
             p.vline(at.x, s.plot.y_range(), Stroke::new(1.0, c.gamma_multiply(0.35)));
             p.circle_stroke(at, 9.0, Stroke::new(1.5, c));
@@ -1204,7 +1258,7 @@ impl App {
         }
         let mut used = vec![];
         for t in v.truth.iter().filter(|t| t.look.visible) {
-            let at = pos2(ax.at(t.look.range / NM), ay.at(high(t.look.range, t.look.el)));
+            let at = pos2(ax.at(t.look.range * t.look.el.cos() / NM), ay.at(high(t.look.range, t.look.el)));
             if self.truth {
                 cross(&p, at.x, at.y, FAULT);
             }
@@ -1367,7 +1421,9 @@ impl eframe::App for App {
             self.view = Some(v);
             self.video.copy_from_slice(&self.sh.video.lock().unwrap());
         }
-        let key = (self.shown(), self.c.scale.to_bits());
+        // The HPRF axis changes with the band also.
+        let span = self.view.as_ref().map_or(0.0, |v| v.wf_span);
+        let key = (self.shown(), self.c.scale.to_bits(), span.to_bits());
         if key != self.wf_mode {
             // The axis changes: start the waterfall again.
             self.wf_mode = key;
@@ -1376,6 +1432,11 @@ impl eframe::App for App {
             self.sh.rows.lock().unwrap().clear();
         }
         self.pending.extend(self.sh.rows.lock().unwrap().drain(..));
+        if self.view.is_some()
+            && let Some((ft, nm)) = self.opt.fighter.take()
+        {
+            self.send(Cmd::Fighter(ft * FT, nm * NM));
+        }
         if let Some(t) = self.opt.lock
             && !self.locked
             && self.started.elapsed().as_secs_f32() > t

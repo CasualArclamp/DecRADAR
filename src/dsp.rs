@@ -105,3 +105,28 @@ pub fn wrap(a: f64) -> f64 {
 pub fn circ(d: f64, m: f64) -> f64 {
     (d + m / 2.0).rem_euclid(m) - m / 2.0
 }
+
+/// Angles from the beam axis to a direction, in azimuth (across) and elevation. High up, one
+/// degree of azimuth is much less than one degree across the beam.
+pub fn off_beam(beam: (f64, f64), az: f64, el: f64) -> (f64, f64) {
+    let (sd, cd) = wrap(az - beam.0).sin_cos();
+    let ((se, ce), (sb, cb)) = (el.sin_cos(), beam.1.sin_cos());
+    let (x, y, z) = (ce * sd, se * cb - ce * sb * cd, se * sb + ce * cb * cd);
+    let h = x.hypot(y);
+    let k = if h < 1e-12 { 1.0 } else { h.atan2(z) / h };
+    (x * k, y * k)
+}
+
+/// The opposite of `off_beam`: azimuth and elevation of a direction near the beam axis.
+pub fn on_beam(beam: (f64, f64), across: f64, up: f64) -> (f64, f64) {
+    let h = across.hypot(up);
+    let k = if h < 1e-12 { 1.0 } else { h.sin() / h };
+    let (x, y, z) = (across * k, up * k, h.cos());
+    let (sb, cb) = beam.1.sin_cos();
+    (wrap(beam.0 + x.atan2(z * cb - y * sb)), (y * cb + z * sb).clamp(-1.0, 1.0).asin())
+}
+
+/// Azimuth that an angle across the beam covers at this elevation.
+pub fn spread(across: f64, el: f64) -> f64 {
+    (across / el.cos().max(0.03)).min(std::f64::consts::PI)
+}

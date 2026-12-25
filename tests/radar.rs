@@ -546,7 +546,7 @@ fn box_corrects_a_lock_on_a_blade_line() {
         run(&mut e, 10.0);
         let l = e.world.look(&e.world.targets[0]);
         e.command(Cmd::Lock(l.az, l.range));
-        run(&mut e, 3.0);
+        run(&mut e, 8.0);
         let error = |e: &Engine| {
             let (s, l) = (e.stt.expect("lock"), e.world.look(&e.world.targets[0]));
             (s.closure - l.closure, s.range - l.range)
@@ -555,7 +555,8 @@ fn box_corrects_a_lock_on_a_blade_line() {
         if error(&e).0.abs() < 3.0 {
             e.stt.as_mut().unwrap().closure += lines * jem * e.hw.lambda / 2.0;
         }
-        run(&mut e, 3.0);
+        // Before the radar corrects it by itself.
+        run(&mut e, 0.05);
         let wrong = error(&e);
         let (b, _) = box_on(&e, 0).unwrap();
         e.command(Cmd::Pick(b));
@@ -700,4 +701,156 @@ fn scan_centre() {
         let from = decradar::dsp::wrap(e.view(0.0).az - middle.to_radians()).to_degrees();
         assert!(from.abs() < scan + 4.0);
     }
+}
+
+/// The radar finds a lock on a blade line and moves it to the body line. A correct lock stays.
+#[test]
+fn lock_finds_the_body_line() {
+    let g = Platform::Ground;
+    let sets = [(Mode::Hprf, Band::S, 6.0, 1.0), (Mode::Hprf, Band::C, 2.5, -1.0), (Mode::Mprf, Band::S, 6.0, 1.0), (Mode::Mprf, Band::C, 2.5, 2.0), (Mode::Mprf, Band::X, 1.8, 1.0), (Mode::Hprf, Band::X, 1.8, 0.0), (Mode::Mprf, Band::C, 2.5, 0.0)];
+    std::thread::scope(|s| {
+        for (i, (mode, band, size, lines)) in sets.into_iter().enumerate() {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: g, antenna: Antenna::new(g, band, size), scan: 20.0, bars: 1, tilt: 6.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, i as u64);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
+                (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
+                let jem = t.jem;
+                run(&mut e, 10.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                run(&mut e, 5.0);
+                let error = |e: &Engine| e.stt.expect("lock").closure - e.world.look(&e.world.targets[0]).closure;
+                let start = error(&e);
+                e.stt.as_mut().unwrap().closure += lines * jem * e.hw.lambda / 2.0;
+                let (from, mut wrong) = (e.world.time, 0.0f64);
+                while e.world.time < from + 10.0 {
+                    e.step();
+                    if error(&e).abs() > 5.0 {
+                        wrong = e.world.time - from;
+                    }
+                }
+                println!("{mode:?} {band:?} line {lines}: start {start:.1} m/s, wrong for {wrong:.1} s, end {:.1} m/s", error(&e));
+                assert!(start.abs() < 3.0 && error(&e).abs() < 3.0 && wrong < 4.0);
+                assert!(lines != 0.0 || wrong == 0.0);
+            });
+        }
+    });
+}
+
+/// Strong ground near the radar makes no plots in the Doppler modes.
+#[test]
+fn near_ground_makes_no_plots() {
+    use decradar::world::Feed;
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (mode, band, size) in [(Mode::Mprf, Band::S, 6.0), (Mode::Lprf, Band::S, 6.0), (Mode::Mprf, Band::C, 2.5), (Mode::Hprf, Band::S, 6.0)] {
+            s.spawn(move || {
+                let antenna = Antenna { feed: Feed::Pencil, ..Antenna::new(g, band, size) };
+                let mut c = Controls { mode, platform: g, antenna, scan: 60.0, bars: 1, tilt: 4.5, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, 3);
+                run(&mut e, 20.0);
+                let v = e.view(0.0);
+                let near = v.plots.iter().filter(|p| p.range.is_some_and(|r| r < 4.0 * NM)).count();
+                println!("{mode:?} {band:?}: {near} of {} plots are near, {} tracks", v.plots.len(), v.tracks.len());
+                assert!(near <= 3);
+            });
+        }
+    });
+}
+
+/// LPRF measures the speed from the Doppler, also when it repeats each 15 kt. The PRF does not jump.
+#[test]
+fn lprf_measures_the_speed() {
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (band, size, seed) in [(Band::Ka, 2.0, 3), (Band::Ka, 2.0, 4), (Band::X, 1.8, 5), (Band::C, 2.5, 6), (Band::S, 6.0, 7)] {
+            s.spawn(move || {
+                let mut c = Controls { mode: Mode::Lprf, platform: g, antenna: Antenna::new(g, band, size), scenario: Scenario::LookDown, scale: 40.0, scan: 20.0, centre: 10.0, bars: 2, tilt: 1.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, seed);
+                run(&mut e, 12.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                let from = e.world.time;
+                let (mut wrong, mut changes, mut last) = (0.0, 0, None);
+                while e.world.time < from + 14.0 {
+                    e.step();
+                    let now = e.world.time - from;
+                    let s = e.stt.unwrap_or_else(|| panic!("{band:?}: lost after {now:.1} s"));
+                    let l = e.world.look(&e.world.targets[0]);
+                    if (s.closure - l.closure).abs() > 1.0 || !s.locked() {
+                        wrong = now;
+                    }
+                    let gates = e.view(0.0).wave.gates;
+                    changes += usize::from(now > 7.0 && last.is_some_and(|g| g != gates));
+                    last = Some(gates);
+                }
+                let (s, l) = (e.stt.unwrap(), e.world.look(&e.world.targets[0]));
+                println!("{band:?} {size} m: speed correct after {wrong:.1} s, then {changes} PRF changes, range error {:.0} m", s.range - l.range);
+                assert!(wrong < 7.0 && changes <= 1 && (s.range - l.range).abs() < 60.0);
+            });
+        }
+    });
+}
+
+/// The angles from the beam axis and back are exact, also near the zenith.
+#[test]
+fn beam_angles_near_the_zenith() {
+    use decradar::dsp::{off_beam, on_beam};
+    for el in [0.0f64, 3.0, 45.0, 85.0, 88.0] {
+        let beam = (2.9, el.to_radians());
+        for (x, y) in [(0.0, 0.0), (0.02, -0.01), (-0.05, 0.03), (0.06, 0.06)] {
+            let (a, e) = on_beam(beam, x, y);
+            let (p, q) = off_beam(beam, a, e);
+            assert!((p - x).abs() < 1e-9 && (q - y).abs() < 1e-9, "{el}: {x} {y} -> {p} {q}");
+        }
+    }
+}
+
+/// The ground dish finds a high fighter in a scan and holds a lock on it.
+#[test]
+fn dish_tracks_a_high_fighter() {
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (seed, (mode, feet, nm)) in (5..8).flat_map(|n| [(Mode::Pulse, 40e3, 4.0), (Mode::Mprf, 40e3, 4.0), (Mode::Lprf, 40e3, 4.0), (Mode::Mprf, 60e3, 2.0), (Mode::Lprf, 50e3, 3.0), (Mode::Pulse, 30e3, 3.0), (Mode::Lprf, 30e3, 8.0)].map(|x| (n, x))) {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: g, antenna: Antenna::of(g), scale: 20.0, scan: 20.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, seed);
+                e.world.targets.clear();
+                e.command(Cmd::Fighter(feet * decradar::world::FT, nm * NM));
+                let id = e.world.targets[0].id;
+                let find = |e: &Engine| e.world.look(e.world.targets.iter().find(|t| t.id == id).unwrap());
+                // The user follows the fighter with the Tilt control.
+                while e.world.time < 5.0 {
+                    e.ctl.tilt = find(&e).el.to_degrees().min(85.0);
+                    e.step();
+                }
+                let l = find(&e);
+                let seen = e.view(0.0).plots.iter().filter(|p| p.range.is_some_and(|r| (r - l.range).abs() < 1500.0)).count();
+                e.command(Cmd::Lock(l.az, l.range));
+                let from = e.world.time;
+                let (mut top, mut worst, mut held) = (0f64, 0f64, 0.0);
+                while e.world.time < from + 25.0 {
+                    let dt = e.world.time;
+                    e.step();
+                    let (l, dt) = (find(&e), e.world.time - dt);
+                    if let Some(s) = e.stt.filter(|s| s.locked()) {
+                        held += dt;
+                        top = top.max(l.el);
+                        if e.world.time > from + 3.0 {
+                            worst = worst.max((s.range - l.range).abs());
+                        }
+                    }
+                }
+                println!("{mode:?} {feet:.0} ft {nm} nm: tilt {:.0}, {seen} plots, held {held:.1} of 25 s, highest {:.1} deg, range error {worst:.0} m, {}", e.ctl.tilt, top.to_degrees(), e.view(0.0).message);
+                assert!(seen > 0 && held > 20.0);
+            });
+        }
+    });
 }

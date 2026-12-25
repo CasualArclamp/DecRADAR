@@ -120,6 +120,8 @@ pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: O
             let mut w = dwell(mode, scale_nm, 0)[0];
             w.pulses = 32;
             if mode == Mode::Lprf {
+                // More pulses make narrow lines and a narrow notch.
+                w.pulses = if scale_nm > 80.0 { 32 } else { 64 };
                 let mut alt = w;
                 alt.gates = w.gates + w.gates / 9;
                 let cur = now.filter(|n| n.gates == alt.gates || n.gates == w.gates).unwrap_or(w);
