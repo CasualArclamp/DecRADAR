@@ -5,12 +5,15 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 
 ![The DecRADAR window](docs/window.png)
 
+![A SAR strip map](docs/sar.png)
+
 ![The dish selection screen](docs/select.png)
 
 ## What it does
 
-- It has four modes: Pulse, PD HPRF, PD MPRF and PD LPRF.
-- It shows a B-scope, a range-Doppler map, a height display and a waterfall.
+- It has four track modes: Pulse, PD HPRF, PD MPRF and PD LPRF.
+- It has a SAR mode for the airborne radar: strip map, spotlight and Doppler beam sharpening.
+- It shows a B-scope, a range-Doppler map, a map or height display, and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.
 - You select the antennas at the start: frequency, diameter and type. They set the beam, the gain and

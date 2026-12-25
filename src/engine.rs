@@ -7,6 +7,7 @@
 
 use crate::clutter::{self, Patch};
 use crate::dsp::{C32, Plans, Rng, circ, db, off_beam, on_beam, resample, spread, wrap};
+use crate::sar::{self, Sar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
@@ -47,12 +48,18 @@ pub struct Controls {
     pub alt: f64,
     pub speed: f64,
     pub clutter: bool,
+    /// The ground map modes, airborne radar only.
+    pub sar: sar::Setup,
     /// Stepper drives of the dish, ground radar only.
     pub drive: Drive,
     pub paused: bool,
 }
 
 impl Controls {
+    /// The radar makes a map of the ground, and does not look for aircraft.
+    pub fn mapping(&self) -> bool {
+        self.sar.on && self.platform == Platform::Airborne
+    }
     /// The hardware in search and in a lock.
     pub fn beams(&self) -> [Hardware; 2] {
         let track = self.track.unwrap_or(self.antenna);
@@ -106,6 +113,7 @@ impl Default for Controls {
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
+            sar: sar::Setup::default(),
             drive: Drive::default(),
             paused: false,
         }
@@ -386,6 +394,8 @@ pub struct View {
     pub stt: Option<Stt>,
     pub frame_s: f64,
     pub cursor: (f64, f64),
+    /// Ground map: direction of the antenna, and the part of the aperture that is complete.
+    pub sar: Option<(f64, f32)>,
     pub message: String,
     pub dets: usize,
     pub load: f32,
@@ -558,6 +568,7 @@ pub struct Engine {
     pub dish: (Axis, Axis),
     pub clicks: Vec<Click>,
     errors: VecDeque<[f32; 2]>,
+    pub sar: Sar,
 }
 
 struct Cpi {
@@ -612,6 +623,7 @@ impl Engine {
             dish: Default::default(),
             clicks: vec![],
             errors: VecDeque::new(),
+            sar: Sar::new(seed),
         };
         e.fly();
         e
@@ -650,6 +662,13 @@ impl Engine {
             self.world.load(c.scenario);
             self.clear();
         }
+        if old.mapping() != c.mapping() {
+            // A map needs all pulses: there is no search and no lock.
+            self.sar.stop();
+            self.stt = None;
+            self.row = None;
+            self.clear();
+        }
         self.fly();
         if old.mode != c.mode && self.picked.is_none() {
             self.stt = self.stt.map(|s| s.changed(old.mode, c.mode));
@@ -686,6 +705,9 @@ impl Engine {
     }
 
     pub fn command(&mut self, c: Cmd) {
+        if self.ctl.mapping() && matches!(c, Cmd::Lock(..) | Cmd::Hold(..) | Cmd::LockBest | Cmd::Pick(_) | Cmd::Cursor(..)) {
+            return;
+        }
         match c {
             Cmd::Lock(az, range) => {
                 self.cursor = (az, range);
@@ -1172,8 +1194,42 @@ impl Engine {
         }
     }
 
+    /// Waterfall rows for the time until now.
+    fn add_rows(&mut self) {
+        while self.world.time >= self.row_time {
+            self.row_time = (self.row_time + 1.0 / ROWS_PER_S).max(self.world.time - 0.5);
+            if let Some(r) = &self.row {
+                self.rows.push_back(r.clone());
+            }
+        }
+    }
+
+    /// Fly and map the ground for a short time.
+    fn map_ground(&mut self) {
+        self.hw = self.beams[0];
+        self.clicks.clear();
+        let dt = self.sar.step(&self.world, &self.hw, self.ctl.sar);
+        self.world.step(dt, &mut self.rng);
+        self.echo = self.sar.echo.take();
+        self.tone = self.sar.tone;
+        if let Some((d, r)) = self.sar.spectrum.take() {
+            self.row = Some(WfRow { doppler: Arc::new(resample(&d, ROW)), range: Arc::new(resample(&r, ROW)) });
+        }
+        self.add_rows();
+        if let Some(m) = self.sar.message
+            && (self.message.0 != m || self.world.time > self.message.1 + 1.0)
+        {
+            self.say(m);
+        } else if self.sar.message.is_none() {
+            self.message.0.clear();
+        }
+    }
+
     /// Run one CPI.
     pub fn step(&mut self) {
+        if self.ctl.mapping() {
+            return self.map_ground();
+        }
         self.pick();
         self.hw = self.beams[usize::from(self.stt.is_some_and(|s| s.narrow))];
         let (wave, az, el, index) = match self.stt {
@@ -1296,12 +1352,7 @@ impl Engine {
             }
         }
         // Waterfall rows at a fixed rate.
-        while self.world.time >= self.row_time {
-            self.row_time = (self.row_time + 1.0 / ROWS_PER_S).max(self.world.time - 0.5);
-            if let Some(r) = &self.row {
-                self.rows.push_back(r.clone());
-            }
-        }
+        self.add_rows();
         while self.rows.len() > 240 {
             self.rows.pop_front();
         }
@@ -2284,10 +2335,11 @@ impl Engine {
             stt: self.stt,
             frame_s: self.frame_s,
             cursor: self.cursor,
+            sar: self.ctl.mapping().then_some((self.sar.az, self.sar.fill)),
             message: if self.world.time - self.message.1 < 4.0 { self.message.0.clone() } else { String::new() },
             dets: self.dets,
             load,
-            wf_span: span(self.mode(), self.ctl.scale, self.hw.lambda),
+            wf_span: if self.ctl.mapping() { self.sar.span } else { span(self.mode(), self.ctl.scale, self.hw.lambda) },
             own: self.world.own,
             own_vel: [0.0, self.world.own_speed, 0.0],
             dish: self.dish,

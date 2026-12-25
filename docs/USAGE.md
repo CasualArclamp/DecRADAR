@@ -22,13 +22,27 @@ dish shows the antenna in use.
 immediately. `Select a dish` in the window opens this screen again. A new dish starts the scenario
 again, and the first targets are nearer for a radar with a short range.
 
+## Window
+
+The bar at the top has the modes and the switches that you use most. `Keys` shows the list of keys. The
+column at the left has these tabs:
+
+| Tab | Contents |
+|---|---|
+| `Radar` | Scan or ground map settings, the aircraft and the antenna |
+| `Dish` | The stepper motors, ground dish only |
+| `Target` | The scenario, orders for the target, and `Spawn fighter` |
+| `Sound` | The volume and the level of each sound |
+| `View` | Marks, clutter, waterfall type, gain and the signal chain |
+
 ## Displays
 
 | Display | Contents |
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
 | RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. Pulse mode shows an A-scope here. |
-| HEIGHT | Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
+| MAP | The ground, the beam and the tracks. North is up. Click a track to lock it. |
+| HEIGHT | Click `HEIGHT` in the title to show it in place of the map. Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
 
 On the B-scope, a bar is a detection and a square is a track. The line from a square shows the
@@ -70,15 +84,39 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | Right click | Move the cursor. The echo sound uses its range in search |
 | Arrow keys | Move the cursor, slowly with `Shift`. A held dish follows it |
 | `Enter` | Lock at the cursor. `Shift` + `Enter` holds the place |
-| `1` to `4` | Pulse, HPRF, MPRF, LPRF |
+| `Ctrl` + arrow keys | Move the scan centre and the tilt. SAR: up and down change the range |
+| `1` to `5` | Pulse, HPRF, MPRF, LPRF, SAR |
+| `N` | Map or height display |
+| `F1` | Show the keys |
 | `L` | Lock the best track |
-| `Esc` or `Unlock` | Release the lock or the hold, and scan again |
+| `Esc` or `Unlock` | Release the lock or the hold, and scan again. SAR spotlight: back to the strip map |
 | `Space` | Pause |
 | `I` | MTI on or off, Pulse mode |
 | `P` | Auto PRF on or off |
 | `H` | Hint on or off |
 | `T` | Truth on or off |
 | `M` | Mute |
+
+## SAR
+
+SAR makes a picture of the ground while the aircraft flies. Only the airborne radar has it: `SAR` changes a
+ground dish to the airborne radar.
+
+| Type | Image |
+|---|---|
+| `Strip` | The antenna looks to the side, and the image grows with the flight. Detail 10, 3 or 1 m |
+| `Spotlight` | The antenna stays on one place. The image becomes sharp in some seconds. Detail 3, 1 or 0.3 m |
+| `DBS` | A fast and coarse map in front of the aircraft, ±60°. It has no fine detail at the nose |
+
+- Click a place on the image or on the map to make a spotlight image of it. `Strip` or `Esc` goes back.
+- `Next place` selects the next airfield, town, depot or lake in front of the aircraft.
+- `Look` selects the land at the right or the sea at the left. The flight is always to the north.
+- `Looks` averages some images. More looks make less grain.
+- `Gain` in the `View` tab makes the image brighter.
+- `Hint` marks objects that move. The square is their place in the image, and the red cross is their true place.
+
+An object that moves to or from the radar shows at a wrong place, as in a real SAR image. Vehicles thus
+show beside their road. An object that moves along the flight is not sharp.
 
 ## Select a signal with a box
 
@@ -146,6 +184,7 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
    steps and the bearings become wrong. Push `Home` to correct the step count.
 6. Select Pulse, and lock the ground. Then lock a target that flies low over a hill.
 7. Select the `Millimetre` dish. Its beam is 0.75° wide, but the air takes much of its power.
+8. Select SAR with 3 m, and wait for an airfield. Click it to make a spotlight image, and select 0.3 m.
 
 ## Sounds
 
@@ -160,4 +199,5 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
 `--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
+`--sar strip`, `spot` or `dbs` starts a ground map, with `--res`, `--range`, `--looks` and `--left`.
 The selection screen opens only when there are no radar options.

@@ -138,3 +138,23 @@ the beam from the ground when the echo is weak.
 
 The ground straight down also hides echoes. The width of this zone in Hz is larger in the high bands, and
 the PRF selection in a lock uses that width.
+
+## SAR
+
+The engine makes I/Q samples for each range gate and each pulse, after the radar adds groups of pulses
+(presum). It starts with a scene: a reflection value and a height for each cell of the ground. The scene
+gives the brightness, the shadows and the random phase.
+
+- Strip map: each ground line goes into the samples with its phase history and its change of range. The
+  processor corrects the change of range and compresses the azimuth with a matched filter.
+- Spotlight: an FFT in two directions makes the image. The resolution improves as the aperture grows.
+- Beam sharpening: an FFT of 64 pulses divides the beam into narrow parts. Near the nose, all parts have
+  the same Doppler, so the radar shows the beam with no division.
+
+Objects that move go into the samples pulse by pulse, with their true range. Their wrong place in the image
+comes from their Doppler, and the program does not draw it. Noise comes from the radar equation, so a small
+antenna, a high band or a long range makes a darker and noisier image. The finest strip detail is half of
+the antenna length.
+
+The scene is only for SAR and the map. The clutter of the other modes uses the patches in "Clutter".
+The aircraft flies exactly straight, so there is no motion error and no autofocus.

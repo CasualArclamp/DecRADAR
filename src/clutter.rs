@@ -28,7 +28,7 @@ pub struct Patch {
     del: f32,
 }
 
-fn hash(x: i64, y: i64) -> f64 {
+pub fn hash(x: i64, y: i64) -> f64 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 29;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -46,7 +46,7 @@ fn fixed_cn(x: i64, y: i64) -> C32 {
 }
 
 /// Smooth noise, 0 to 1.
-fn noise(x: f64, y: f64) -> f64 {
+pub fn noise(x: f64, y: f64) -> f64 {
     let (ix, iy) = (x.floor(), y.floor());
     let s = |t: f64| t * t * (3.0 - 2.0 * t);
     let (fx, fy) = (s(x - ix), s(y - iy));

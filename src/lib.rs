@@ -5,6 +5,8 @@ pub mod dish3d;
 pub mod dsp;
 pub mod engine;
 pub mod gui;
+pub mod sar;
+pub mod scene;
 pub mod servo;
 pub mod sim;
 pub mod sound;
