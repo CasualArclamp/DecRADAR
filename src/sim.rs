@@ -14,20 +14,24 @@ pub struct Mix {
     pub echo: f32,
     pub tone: f32,
     pub motor: f32,
+    /// Master volume, 0 to 1.
+    pub volume: f32,
     pub mute: bool,
 }
 
 impl Default for Mix {
     fn default() -> Self {
-        Self { echo: 0.6, tone: 0.25, motor: 0.4, mute: false }
+        Self { echo: 0.6, tone: 0.25, motor: 0.4, volume: 1.0, mute: false }
     }
 }
 
 impl Mix {
-    pub fn apply(&self, s: [f32; 3]) -> f32 {
-        if self.mute {
-            return 0.0;
-        }
+    /// Gain of the master volume. The square gives an even change to the ear.
+    pub fn gain(&self) -> f32 {
+        if self.mute { 0.0 } else { self.volume * self.volume }
+    }
+    /// The three sounds together, before the master volume.
+    pub fn blend(&self, s: [f32; 3]) -> f32 {
         (s[0] * self.echo + s[1] * self.tone + s[2] * self.motor).clamp(-0.95, 0.95)
     }
 }
@@ -74,6 +78,7 @@ pub fn run(sh: Arc<Shared>, seed: u64) {
     let (mut clock, mut load) = (Instant::now(), 0f32);
     let (mut taken, mut moved) = (0, Instant::now());
     let mut published = Instant::now() - Duration::from_secs(1);
+    let mut gain = 0f32;
     // Simulated time that runs in front of the clock.
     let mut ahead = 0f64;
     while !sh.quit.load(Ordering::Relaxed) {
@@ -113,7 +118,12 @@ pub fn run(sh: Arc<Shared>, seed: u64) {
             let mix = *sh.mix.lock().unwrap();
             if live || (out.is_some() && t0 < 1.0) {
                 let mut q = queue.samples.lock().unwrap();
-                q.extend(buf.iter().map(|s| mix.apply(*s)));
+                // The gain moves slowly (5 ms), so that the slider and Mute make no clicks.
+                let k = 1.0 - (-1.0 / (0.005 * rate as f32)).exp();
+                q.extend(buf.iter().map(|s| {
+                    gain += k * (mix.gain() - gain);
+                    mix.blend(*s) * gain
+                }));
                 let extra = q.len().saturating_sub(rate as usize / 2);
                 q.drain(..extra);
             }

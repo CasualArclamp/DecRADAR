@@ -27,6 +27,7 @@ Options:
   --mute             no sound
   --seed N           start value of the noise
   --secs N           length of the file for --render (default 30)
+  --volume N         master volume, 0 to 100 (default 100)
   --echo N, --tone N, --motor N    sound levels, 0 to 1
   --shot FILE.png    save a picture after --after seconds, then exit
   --size WxH         window size
@@ -77,6 +78,7 @@ fn parse() -> Result<Args, String> {
             "--mute" => a.opt.mix.mute = true,
             "--seed" => a.opt.seed = num(val()?)?,
             "--secs" => a.secs = num(val()?)?,
+            "--volume" => a.opt.mix.volume = num::<f32>(val()?)?.clamp(0.0, 100.0) / 100.0,
             "--echo" => a.opt.mix.echo = num(val()?)?,
             "--tone" => a.opt.mix.tone = num(val()?)?,
             "--motor" => a.opt.mix.motor = num(val()?)?,
@@ -118,7 +120,7 @@ fn render(path: &str, a: &Args) -> Result<(), String> {
             s.render(x, t, &e.clicks, &mut buf);
         }
         for v in &buf {
-            w.write_sample((a.opt.mix.apply(*v) * 32767.0) as i16).map_err(|e| e.to_string())?;
+            w.write_sample((a.opt.mix.blend(*v) * a.opt.mix.gain() * 32767.0) as i16).map_err(|e| e.to_string())?;
         }
     }
     println!("{path}: {:.1} s, lock: {}", e.world.time, e.stt.is_some());

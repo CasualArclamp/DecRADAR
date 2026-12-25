@@ -358,6 +358,9 @@ impl App {
             }
         });
         heading(ui, "SOUND");
+        let mut v = (f64::from(self.mix.volume) * 100.0).round();
+        slide(ui, "Volume", &mut v, 0.0..=100.0, 1.0, " %");
+        self.mix.volume = v as f32 / 100.0;
         level(ui, "Echo", &mut self.mix.echo);
         level(ui, "PRF tone", &mut self.mix.tone);
         if self.c.platform == Platform::Ground {

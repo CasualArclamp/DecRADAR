@@ -36,6 +36,7 @@ target positions in red, or in white on the blind zone chart.
 
 ## Sounds
 
+- `Volume`: the level of all sounds together.
 - `Echo`: the I/Q signal of the tracked range gate. The pitch goes up with the closure.
 - `PRF tone`: the pulse rate that a warning receiver in the target hears. The program divides the
   PRF by 8 in MPRF and by 64 in HPRF, because those rates are too high for a tone.
