@@ -39,6 +39,14 @@ target positions in red.
 elevation. An arrow at the edge shows a target that is not on the scope: change `Scale nm`, `Scan`
 or `Tilt`. On the A-SCOPE, a mark appears only when the target is in the beam.
 
+`Centre` moves the middle of a ±20° or ±60° scan away from boresight, and the B-scope moves with it. A
+ground dish can look in all directions. The airborne antenna turns to 70° only, so its limit is 50°
+with ±20° and 10° with ±60°.
+
+In a lock, the beam stays on the target, so the B-scope shows live echoes in that direction only. In
+the Doppler modes, the older echoes go dark in some seconds. In HPRF and MPRF the range is folded, so
+the B-scope shows only the interval around the target.
+
 The strip at the top shows the azimuth, the elevation and the height in large digits. In a scan, the
 height is that of the beam centre at the range of the cursor. In a lock, it is the height of the target.
 
@@ -50,6 +58,7 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | Key | Action |
 |---|---|
 | Left click | Lock the track or plot at this place. Pulse mode: the strongest echo there |
+| Drag on RANGE-DOPPLER | Lock the strongest signal in the box |
 | Shift + click | Hold this place. The dish stays there and tracks nothing |
 | Right click | Move the cursor. The echo sound uses its range in search |
 | Arrow keys | Move the cursor, slowly with `Shift`. A held dish follows it |
@@ -63,6 +72,16 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | `H` | Hint on or off |
 | `T` | Truth on or off |
 | `M` | Mute |
+
+## Select a signal with a box
+
+A strong target has a body line and weaker lines from its engine blades. A lock can go to a blade
+line. Then the speed is wrong, and the green box on RANGE-DOPPLER is not on the brightest line. Drag
+a box over the correct line, and the lock moves to it. A click makes a small box.
+
+- In a lock or a hold, the lock moves to the strongest echo in the box. The ground line does not count.
+- In a scan, the radar locks the track or plot in the box. Push `Space` first, because the map changes fast.
+- In Pulse mode, drag the box on the A-SCOPE.
 
 ## Auto PRF
 

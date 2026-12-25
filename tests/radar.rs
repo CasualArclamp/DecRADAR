@@ -1,5 +1,5 @@
 //! Each mode must find, resolve and track targets from the samples alone.
-use decradar::engine::{Cmd, Controls, Engine};
+use decradar::engine::{Box2, Cmd, Controls, Engine};
 use decradar::wave::Mode;
 use decradar::world::{Antenna, Band, Kind, NM, Platform, Scenario, Turn};
 
@@ -518,4 +518,186 @@ fn cursor_steers_a_held_dish() {
     assert!(e.stt.is_some_and(|s| s.hold));
     assert!((e.dish.0.dish - 1.1).abs().to_degrees() < 0.05);
     assert_eq!(e.dish.0.lost, 0);
+}
+
+/// The place of a target on the range-Doppler map, as a box around it.
+fn box_on(e: &Engine, i: usize) -> Option<(Box2, f32)> {
+    let v = e.view(0.0);
+    let (rd, t) = (v.rd?, v.truth[i]);
+    let w = rd.wave;
+    let f = decradar::dsp::circ(2.0 * t.clutter_rel / v.hw.lambda, w.prf());
+    let g = w.fold(t.look.range);
+    let k = ((f / w.prf() + 0.5) * rd.bins as f64).round() as usize % rd.bins;
+    let level = rd.db[(g.round() as usize).min(rd.gates - 1) * rd.bins + k];
+    Some((Box2 { wave: w, az: v.az, gates: (g - 4.0, g + 4.0), doppler: (f - 500.0, f + 500.0) }, level))
+}
+
+/// A lock on an engine blade line moves to the body line in the box, with the correct speed.
+#[test]
+fn box_corrects_a_lock_on_a_blade_line() {
+    let mut moved = 0;
+    for (mode, seed, lines) in [(Mode::Mprf, 3, 1.0), (Mode::Mprf, 5, 2.0), (Mode::Mprf, 7, -1.0), (Mode::Hprf, 3, 1.0)] {
+        let mut e = Engine::new(Controls { mode, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 20.0, bars: 1, tilt: 6.0, ..Default::default() }, seed);
+        e.world.targets.truncate(1);
+        let t = &mut e.world.targets[0];
+        let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
+        (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
+        let jem = t.jem;
+        run(&mut e, 10.0);
+        let l = e.world.look(&e.world.targets[0]);
+        e.command(Cmd::Lock(l.az, l.range));
+        run(&mut e, 3.0);
+        let error = |e: &Engine| {
+            let (s, l) = (e.stt.expect("lock"), e.world.look(&e.world.targets[0]));
+            (s.closure - l.closure, s.range - l.range)
+        };
+        // Put the lock on a blade line, if it is not there already.
+        if error(&e).0.abs() < 3.0 {
+            e.stt.as_mut().unwrap().closure += lines * jem * e.hw.lambda / 2.0;
+        }
+        run(&mut e, 3.0);
+        let wrong = error(&e);
+        let (b, _) = box_on(&e, 0).unwrap();
+        e.command(Cmd::Pick(b));
+        run(&mut e, 0.3);
+        let soon = error(&e);
+        run(&mut e, 8.0);
+        let late = error(&e);
+        println!("{mode:?} line {lines}: before {wrong:.1?}, after 0.3 s {soon:.1?}, after 8 s {late:.1?}");
+        moved += usize::from(wrong.0.abs() > 40.0);
+        assert!(soon.0.abs() < 3.0 && late.0.abs() < 3.0 && late.1.abs() < 60.0);
+    }
+    assert!(moved >= 3, "the lock was on a wrong line {moved} times");
+}
+
+/// A box starts a lock from a hold and from a scan. An empty box changes nothing.
+#[test]
+fn box_starts_a_lock() {
+    for hold in [true, false] {
+        let mut e = Engine::new(Controls { platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 20.0, bars: 1, tilt: 6.0, ..Default::default() }, 4);
+        e.world.targets.truncate(1);
+        let t = &mut e.world.targets[0];
+        let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
+        (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
+        run(&mut e, 10.0);
+        if hold {
+            let l = e.world.look(&e.world.targets[0]);
+            e.command(Cmd::Hold(l.az, l.range));
+            run(&mut e, 2.0);
+        }
+        let end = e.world.time + 10.0;
+        let b = loop {
+            e.step();
+            assert!(e.world.time < end, "the target is not on the map");
+            if let Some((b, level)) = box_on(&e, 0).filter(|b| b.1 > 15.0) {
+                println!("hold {hold}: {level:.0} dB on the map");
+                break b;
+            }
+        };
+        e.command(Cmd::Pick(Box2 { doppler: (b.doppler.0 + 1700.0, b.doppler.0 + 1750.0), gates: (b.gates.0 + 20.0, b.gates.0 + 21.0), ..b }));
+        run(&mut e, 0.3);
+        assert!(e.stt.is_none_or(|s| s.hold));
+        // The box of the earlier map is still correct, because the target moved very little.
+        e.command(Cmd::Pick(b));
+        run(&mut e, 4.0);
+        let (s, l) = (e.stt.expect("lock"), e.world.look(&e.world.targets[0]));
+        println!("hold {hold}: errors {:.1} m, {:.1} m/s", s.range - l.range, s.closure - l.closure);
+        assert!(s.locked() && !s.hold && (s.range - l.range).abs() < 60.0 && (s.closure - l.closure).abs() < 3.0);
+    }
+}
+
+/// In Pulse mode the box is on the A-scope.
+#[test]
+fn box_in_pulse_mode() {
+    let mut e = Engine::new(Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 20.0, bars: 1, tilt: 5.0, ..Default::default() }, 4);
+    run(&mut e, 6.0);
+    // Hold a place, then take the strongest echo between 4 and 8 nm.
+    e.command(Cmd::Hold(0.1, 20.0 * NM));
+    run(&mut e, 1.0);
+    let v = e.view(0.0);
+    let g = |nm: f64| nm * NM / v.wave.gate_m();
+    e.command(Cmd::Pick(Box2 { wave: v.wave, az: v.az, gates: (g(4.0), g(8.0)), doppler: (0.0, 0.0) }));
+    run(&mut e, 2.0);
+    let s = e.stt.expect("lock");
+    println!("pulse: {:.2} nm, locked {}", s.range / NM, s.locked());
+    assert!(!s.hold && s.locked() && (3.5..8.5).contains(&(s.range / NM)));
+}
+
+/// In a Doppler lock, the echo on the B-scope moves with the target, and the old echo goes dark.
+#[test]
+fn b_scope_follows_the_lock() {
+    use decradar::engine::{VIDEO_AZ, VIDEO_R};
+    // Search mode, Auto PRF, middle of the scan.
+    for (mode, auto_prf, centre) in [(Mode::Lprf, true, 0.0), (Mode::Mprf, false, 0.0), (Mode::Hprf, false, 0.0), (Mode::Lprf, false, 30.0)] {
+        let p = Platform::Ground;
+        let c = Controls { mode, auto_prf, centre, platform: p, antenna: Antenna::of(p), scale: 40.0, scan: 60.0, bars: 1, tilt: 6.0, ..Default::default() };
+        let mut e = Engine::new(c, 4);
+        e.world.targets.truncate(1);
+        let t = &mut e.world.targets[0];
+        let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
+        (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
+        run(&mut e, 12.0);
+        let l = e.world.look(&e.world.targets[0]);
+        e.command(Cmd::Lock(l.az, l.range));
+        run(&mut e, 1.0);
+        // The strongest cell in the direction of the target, and the level at a range.
+        let column = |e: &Engine, l: &decradar::world::Look| {
+            let c = ((e.ctl.from_middle(l.az).to_degrees() + 60.0) / 120.0 * VIDEO_AZ as f64) as usize;
+            e.video[c * VIDEO_R..(c + 1) * VIDEO_R].to_vec()
+        };
+        let cell = |r: f64| (r / (40.0 * NM) * VIDEO_R as f64) as usize;
+        let first = e.world.look(&e.world.targets[0]);
+        run(&mut e, 15.0);
+        let l = e.world.look(&e.world.targets[0]);
+        assert!(e.stt.is_some_and(|s| s.locked()), "{mode:?}");
+        let v = column(&e, &l);
+        // Near the target, not the ground close to the radar.
+        let far = cell(8.0 * NM);
+        let top = (far..VIDEO_R).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+        let old = e.video.chunks(VIDEO_R).map(|c| c[cell(first.range)]).fold(0.0, f32::max);
+        println!("{mode:?} auto {auto_prf} in {:?}: echo {:.0} dB in cell {top}, target in {}, start in {} now {old:.0} dB", e.mode(), v[top], cell(l.range), cell(first.range));
+        assert!(top.abs_diff(cell(l.range)) <= 1 && v[top] > 12.0);
+        assert!(cell(first.range) > cell(l.range) + 5 && old < v[top] / 2.0);
+    }
+}
+
+/// The scan goes from side to side of its middle, also behind the radar. It finds a target there.
+#[test]
+fn scan_centre() {
+    let (g, a) = (Platform::Ground, Platform::Airborne);
+    for (p, scan, centre, middle) in [(g, 20.0, 90.0, 90.0), (g, 20.0, 175.0, 175.0), (g, 60.0, -120.0, -120.0), (a, 20.0, 40.0, 40.0), (a, 20.0, -90.0, -50.0)] {
+        let tilt = if p == g { 6.0 } else { 0.5 };
+        let c = Controls { platform: p, antenna: Antenna::of(p), scan, bars: 1, tilt, ..Default::default() };
+        let mut e = Engine::new(c, 4);
+        e.world.targets.truncate(1);
+        let t = &mut e.world.targets[0];
+        let r = (if p == g { 24.0 } else { 30.0 }) * NM;
+        let az = f64::to_radians(middle + 6.0);
+        (t.pos[0], t.pos[1]) = (e.world.own[0] + r * az.sin(), e.world.own[1] + r * az.cos());
+        if p == g {
+            t.pos[2] = 4500.0;
+        }
+        run(&mut e, 1.0);
+        e.control(Controls { centre, ..c });
+        // The dish turns to the new sector first.
+        run(&mut e, 6.0);
+        let (mut low, mut high) = (0.0f64, 0.0f64);
+        let end = e.world.time + 10.0;
+        while e.world.time < end {
+            e.step();
+            let from = decradar::dsp::wrap(e.view(0.0).az - middle.to_radians()).to_degrees();
+            (low, high) = (low.min(from), high.max(from));
+        }
+        println!("{p:?} {scan} at {centre}: {low:.1} to {high:.1} deg from {middle}, {} tracks", e.view(0.0).tracks.len());
+        let near = |x: f64| x > scan - 4.0 && x < scan + 4.0;
+        assert!(near(high) && near(-low));
+        let l = e.world.look(&e.world.targets[0]);
+        e.command(Cmd::Lock(l.az, l.range));
+        run(&mut e, 2.0);
+        assert!(e.stt.is_some_and(|s| s.locked()), "no lock");
+        e.command(Cmd::Unlock);
+        run(&mut e, 4.0);
+        let from = decradar::dsp::wrap(e.view(0.0).az - middle.to_radians()).to_degrees();
+        assert!(from.abs() < scan + 4.0);
+    }
 }

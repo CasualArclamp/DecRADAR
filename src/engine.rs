@@ -32,6 +32,8 @@ pub struct Controls {
     pub scale: f64,
     /// Half of the scan width, degrees. 180 is a full rotation.
     pub scan: f64,
+    /// Middle of a scan that is not a full turn, degrees from boresight.
+    pub centre: f64,
     pub bars: usize,
     /// Elevation of the scan centre, degrees.
     pub tilt: f64,
@@ -62,6 +64,29 @@ impl Controls {
     }
 }
 
+impl Controls {
+    /// How far the middle of the scan can move, degrees. An airborne antenna turns to 70 degrees.
+    pub fn centre_limit(&self) -> f64 {
+        if self.scan >= 180.0 {
+            0.0
+        } else if self.platform == Platform::Airborne {
+            (70.0 - self.scan).max(0.0)
+        } else {
+            180.0
+        }
+    }
+
+    /// Middle of the scan, degrees.
+    pub fn middle(&self) -> f64 {
+        self.centre.clamp(-self.centre_limit(), self.centre_limit())
+    }
+
+    /// An azimuth relative to the middle of the scan, radians.
+    pub fn from_middle(&self, az: f64) -> f64 {
+        wrap(az - self.middle().to_radians())
+    }
+}
+
 impl Default for Controls {
     fn default() -> Self {
         Self {
@@ -72,6 +97,7 @@ impl Default for Controls {
             scenario: Scenario::Pair,
             scale: 80.0,
             scan: 60.0,
+            centre: 0.0,
             bars: 2,
             tilt: 0.0,
             velocity: false,
@@ -95,6 +121,8 @@ pub enum Cmd {
     Hold(f64, f64),
     /// Lock the best track.
     LockBest,
+    /// Move the lock to the strongest echo in a box on the range-Doppler map or the A-scope.
+    Pick(Box2),
     Unlock,
     Cursor(f64, f64),
     /// Order the locked target (or all targets) to turn.
@@ -103,6 +131,17 @@ pub enum Cmd {
     /// Send the dish to its home switches: the step counts are correct again.
     Home,
     Reset,
+}
+
+/// A box on the range-Doppler map: folded gates and Doppler of one waveform.
+#[derive(Clone, Copy, Debug)]
+pub struct Box2 {
+    pub wave: Wave,
+    /// Azimuth of the beam when the map was made.
+    pub az: f64,
+    pub gates: (f64, f64),
+    /// Hz, relative to the ground in the beam.
+    pub doppler: (f64, f64),
 }
 
 /// A detection after range and velocity resolution.
@@ -163,6 +202,10 @@ pub struct Stt {
     find: Option<Find>,
     /// MPRF: sum and number of the last range errors.
     lag: (f64, u32),
+    /// Closure minus the rate of the measured range, m/s. It is not zero on a wrong line.
+    slip: f64,
+    /// Move the lock to the echo in this box. The number counts the CPIs without an echo.
+    pick: Option<(Box2, u32)>,
 }
 
 /// Range errors in some CPIs, in gates. Each PRF folds them in a different way.
@@ -194,7 +237,7 @@ impl Stt {
     /// The same track after a change of the mode.
     fn changed(self, from: Mode, to: Mode) -> Self {
         let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
-        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), ..self }
+        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, ..self }
     }
     pub fn locked(&self) -> bool {
         self.good >= 5
@@ -484,8 +527,12 @@ impl Engine {
                 self.tracks.clear();
             }
         }
-        if old.scan != c.scan || old.bars != c.bars {
+        if old.scan != c.scan || old.bars != c.bars || old.middle() != c.middle() {
             self.video.fill(0.0);
+            // Keep the cursor on the scope.
+            if c.from_middle(self.cursor.0).abs() > c.scan.to_radians() {
+                self.cursor.0 = c.middle().to_radians();
+            }
             self.bar = self.bar.min(c.bars - 1);
         }
     }
@@ -556,6 +603,37 @@ impl Engine {
                 match best.map(|t| self.stt_from_track(t)) {
                     Some(s) => self.start_stt(s),
                     None => self.say("NO TRACK TO LOCK"),
+                }
+            }
+            Cmd::Pick(b) => {
+                if let Some(s) = self.stt.as_mut() {
+                    s.pick = Some((b, 0));
+                    s.find = None;
+                    return;
+                }
+                let w = b.wave;
+                if self.mode() == Mode::Pulse {
+                    // The A-scope shows the true range.
+                    self.command(Cmd::Lock(b.az, (b.gates.0 + b.gates.1) / 2.0 * w.gate_m()));
+                    return;
+                }
+                // In a scan: a track or plot that folds into the box.
+                let bin = w.prf() / w.pulses as f64;
+                let inside = |s: &Stt| {
+                    let vm = clutter::main_lobe_speed(&self.world, s.az, s.el);
+                    let f = circ(2.0 * (s.closure - vm) / self.hw.lambda, w.prf());
+                    let g = w.fold(s.range);
+                    wrap(s.az - b.az).abs() < 2.0 * self.hw.bw_az && g > b.gates.0 - 2.0 && g < b.gates.1 + 2.0 && f > b.doppler.0 - 2.0 * bin && f < b.doppler.1 + 2.0 * bin
+                };
+                let tracks = self.tracks.iter().filter(|t| t.firm()).map(|t| (t.snr_db + 100.0, self.stt_from_track(t)));
+                let plots = self.plots.iter().filter_map(|p| {
+                    let (r, vc, dt) = (p.range?, p.closure?, self.world.time - p.time);
+                    (dt < 1.2 * self.frame_s).then(|| (p.snr_db, self.stt_new(r - vc * dt, vc, p.az, p.el)))
+                });
+                let best = tracks.chain(plots).filter(|(_, s)| inside(s)).max_by(|a, b| a.0.total_cmp(&b.0));
+                match best {
+                    Some((_, s)) => self.start_stt(s),
+                    None => self.say("NO TARGET IN THE BOX"),
                 }
             }
             Cmd::Unlock => {
@@ -641,6 +719,8 @@ impl Engine {
             fm: ([0.0; 9], 0),
             find: None,
             lag: (0.0, 0),
+            slip: 0.0,
+            pick: None,
         }
     }
 
@@ -655,6 +735,10 @@ impl Engine {
         self.stt = Some(s);
         self.errors.clear();
         self.dwell = None;
+        if !matches!(self.ctl.mode, Mode::Pulse | Mode::Lprf) {
+            // The video of an earlier lock.
+            self.video.fill(0.0);
+        }
         self.say("ACQUIRE");
     }
 
@@ -916,7 +1000,7 @@ impl Engine {
             return;
         };
         let t = self.world.time;
-        if s.good < 30 || self.picked.is_some_and(|p| t - p.1 < 2.0) {
+        if s.good < 30 || s.pick.is_some() || self.picked.is_some_and(|p| t - p.1 < 2.0) {
             return;
         }
         let now = self.mode();
@@ -942,7 +1026,10 @@ impl Engine {
                 let base = wave::dwell(self.mode(), self.ctl.scale, 0)[0];
                 let notch = self.notch(s.az, &base) - 4.0 * base.prf() / base.pulses as f64;
                 let w = wave::track(self.mode(), self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave);
-                if let Some(f) = s.find.filter(|_| self.mode() == Mode::Mprf) {
+                if let Some((b, _)) = s.pick {
+                    // The box is correct only for the PRF of its map.
+                    (b.wave, wrap(s.az), s.el, 0)
+                } else if let Some(f) = s.find.filter(|_| self.mode() == Mode::Mprf) {
                     let gates = wave::MPRF_GATES[f.n % 8];
                     (Wave { gates, tg: 1e-6, tx: 7, pulses: 128, ramp: 0.0 }, wrap(s.az), s.el, 0)
                 } else if self.mode() == Mode::Hprf && s.turns >= 6 && s.good > 5 {
@@ -1083,7 +1170,13 @@ impl Engine {
             power.chunks_exact(n).map(|r| db(open.iter().map(|&k| r[k]).fold(0.0, f32::max))).collect()
         };
         let low = matches!(self.mode(), Mode::Pulse | Mode::Lprf);
-        if low {
+        let locked = self.stt.map(|s| s.range);
+        if locked.is_some() && !pulse {
+            // The beam does not come back to the other directions, so their old video goes dark.
+            let k = (-w.duration() / 1.5).exp() as f32;
+            self.video.iter_mut().for_each(|v| *v *= k);
+        }
+        if low || locked.is_some() && index == 0 {
             // The video of one beam position, for the B-scope.
             let cells = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng);
             let mut v = if pulse && self.ctl.mti {
@@ -1096,6 +1189,19 @@ impl Engine {
                     p - self.map.before(az, r, still, now, self.frame_s, age).map_or(0.0, |m| db(m).max(0.0))
                 };
                 resample(&profile[..cells].iter().enumerate().map(new).collect::<Vec<_>>(), VIDEO_R)
+            } else if let (false, Some(range)) = (low, locked) {
+                // The range is folded. The lock shows which interval is the correct one.
+                let cell = self.ctl.scale * NM / VIDEO_R as f64;
+                (0..VIDEO_R)
+                    .map(|i| {
+                        let (a, b) = (i as f64 * cell, (i + 1) as f64 * cell);
+                        if ((a + b) / 2.0 - range).abs() > w.ru() / 2.0 {
+                            return 0.0;
+                        }
+                        let (a, b) = ((a / w.gate_m()).round() as usize, (b / w.gate_m()).round() as usize);
+                        (a..=b.max(a + 1) - 1).map(|g| profile[g % ng]).fold(0.0, f32::max)
+                    })
+                    .collect()
             } else {
                 resample(&profile[..cells], VIDEO_R)
             };
@@ -1106,6 +1212,8 @@ impl Engine {
             let span = self.ctl.scan.to_radians();
             let col = |a: f64| ((a + span) / (2.0 * span) * VIDEO_AZ as f64).floor() as i64;
             let half = 0.4 * self.hw.bw_az;
+            // Columns count from the left side of the scan.
+            let az = if self.ctl.scan >= 180.0 { az } else { self.ctl.from_middle(az) };
             for c in col(az - half)..=col(az + half) {
                 let c = if self.ctl.scan >= 180.0 { c.rem_euclid(VIDEO_AZ as i64) } else { c };
                 if (0..VIDEO_AZ as i64).contains(&c) {
@@ -1389,7 +1497,7 @@ impl Engine {
                 let goal = if self.ctl.scan >= 180.0 {
                     a.count + 1.0
                 } else {
-                    a.count + wrap(self.dir * (self.ctl.scan.to_radians() + 0.01) - a.count)
+                    a.count + self.dir * (self.ctl.scan.to_radians() + 0.01) - self.ctl.from_middle(a.count)
                 };
                 a.run(&d, goal, 0.0, rate, dur, &mut clicks);
                 e.run(&d, el, 0.0, 9.0, dur, &mut clicks);
@@ -1403,7 +1511,7 @@ impl Engine {
         let span = self.ctl.scan.to_radians();
         if self.ctl.platform == Platform::Ground {
             let az = wrap(self.dish.0.count);
-            let end = if self.ctl.scan >= 180.0 { az < self.az - 3.0 } else { az * self.dir >= span };
+            let end = if self.ctl.scan >= 180.0 { az < self.az - 3.0 } else { self.ctl.from_middle(az) * self.dir >= span };
             self.az = az;
             if end {
                 self.dir = if self.ctl.scan >= 180.0 { 1.0 } else { -self.dir };
@@ -1414,7 +1522,13 @@ impl Engine {
         let step = 0.7 * self.hw.bw_az;
         self.az += self.dir * step;
         let full = self.ctl.scan >= 180.0;
-        let end = if full { self.az > span } else { self.az * self.dir > span };
+        let mid = self.ctl.middle().to_radians();
+        let from = self.ctl.from_middle(self.az) * self.dir;
+        if !full && from < -span - step {
+            // The scan has a new middle: start at its near side.
+            self.az = mid - self.dir * span;
+        }
+        let end = if full { self.az > span } else { from > span };
         if !end {
             return;
         }
@@ -1422,7 +1536,7 @@ impl Engine {
             self.az -= 2.0 * span;
             self.dir = 1.0;
         } else {
-            self.az = self.dir * span;
+            self.az = mid + self.dir * span;
             self.dir = -self.dir;
         }
         self.end_bar();
@@ -1440,6 +1554,63 @@ impl Engine {
         }
     }
 
+    /// Move the lock to the strongest echo in the box.
+    #[allow(clippy::too_many_arguments)]
+    fn take(&mut self, mut s: Stt, b: Box2, tries: u32, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, beam: (f64, f64)) -> Stt {
+        let w = cpi.wave;
+        let (ng, n) = (w.gates, w.pulses);
+        let mode = self.mode();
+        let pulse = mode == Mode::Pulse;
+        let bin = w.prf() / n as f64;
+        let mut best: Option<Det> = None;
+        for g in (b.gates.0.round().max(w.tx as f64) as usize)..=(b.gates.1.round().clamp(0.0, ng as f64 - 1.0) as usize) {
+            for k in 0..if pulse { 1 } else { n } {
+                let f = circ(k as f64 * bin, w.prf());
+                let p = power[if pulse { g } else { g * n + k }];
+                let least = if pulse { 1.8 } else { 11.0 };
+                if p < least || best.is_some_and(|d| p <= d.p) || !pulse && (f.abs() < notch || f < b.doppler.0 || f > b.doppler.1) {
+                    continue;
+                }
+                let d = if pulse { Det { g: g as f64, f: 0.0, p, daz: 0.0, del: 0.0 } } else { Det { p, ..self.measure(&w, sp, power, g, k) } };
+                if (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.9 {
+                    best = Some(d);
+                }
+            }
+        }
+        let gates = best.map_or(0.0, |d| circ(d.g - w.fold(s.range), ng as f64));
+        if !s.hold {
+            let dt = w.duration();
+            s.range -= s.closure * dt;
+            s.az = wrap(s.az + s.az_rate * dt);
+            s.el += s.el_rate * dt;
+        }
+        let Some(d) = best else {
+            s.pick = (tries < 4).then_some((b, tries + 1));
+            if s.pick.is_none() {
+                self.say("NO ECHO IN THE BOX");
+            }
+            return s;
+        };
+        // Another line of the same target, or another target.
+        let same = gates.abs() < 3.0 && s.locked() && !s.hold;
+        let range = s.range + gates * w.gate_m();
+        let mut closure = s.closure;
+        if matches!(mode, Mode::Hprf | Mode::Mprf) {
+            // The Doppler is folded. The rate of the measured range shows which fold is correct,
+            // also when the lock was on a wrong line.
+            let fold = w.prf() * self.hw.lambda / 2.0;
+            let near = if same { s.closure - s.slip } else { s.closure };
+            closure = d.f * self.hw.lambda / 2.0 + cpi.vm;
+            closure += ((near - closure) / fold).round() * fold;
+        }
+        let (az, el) = if same || pulse { (s.az, s.el) } else { (wrap(beam.0 + d.daz), beam.1 + d.del) };
+        let (az_rate, el_rate) = if same { (s.az_rate, s.el_rate) } else { (0.0, 0.0) };
+        // The place on the map is exact, so the gates are small from the start.
+        let good = if matches!(mode, Mode::Hprf | Mode::Mprf) { 5 } else { 0 };
+        self.say("LOCK ON THE BOX");
+        Stt { az_rate, el_rate, narrow: s.narrow, snr_db: db(d.p), good, fresh: good, wave: Some(w), ..self.stt_new(range, closure, az, el) }
+    }
+
     /// Single target track: range gate, Doppler filter and monopulse angles.
     fn follow(&mut self, mut s: Stt, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, beam: (f64, f64)) -> Option<Stt> {
         let w = cpi.wave;
@@ -1447,6 +1618,9 @@ impl Engine {
         let dt = w.duration();
         let mode = self.mode();
         s.wave = Some(w);
+        if let Some((b, tries)) = s.pick {
+            return Some(self.take(s, b, tries, cpi, sp, power, notch, beam));
+        }
         if s.hold {
             // The antenna stays, and the Tilt control moves it up and down.
             s.el = self.scan_el();
@@ -1594,6 +1768,9 @@ impl Engine {
             } else {
                 let f = fp + circ(d.f - fp, w.prf());
                 s.closure += gain(0.04) * (f * self.hw.lambda / 2.0 + cpi.vm - s.closure);
+                if !acquiring {
+                    s.slip += gain(0.4) * (a * e / dt - s.slip);
+                }
             }
             // A wrong speed makes a constant range error. MPRF folds the speed, so correct it by
             // complete folds.
@@ -1601,7 +1778,9 @@ impl Engine {
                 s.lag = (s.lag.0 + e, s.lag.1 + 1);
                 if s.lag.1 == 100 {
                     let fold = w.prf() * self.hw.lambda / 2.0;
-                    s.closure -= (s.lag.0 / 100.0 * a / dt / fold).round() * fold;
+                    let wrong = (s.lag.0 / 100.0 * a / dt / fold).round() * fold;
+                    s.closure -= wrong;
+                    s.slip -= wrong;
                     s.lag = (0.0, 0);
                 }
             } else {
