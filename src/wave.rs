@@ -99,8 +99,9 @@ pub fn dwell(mode: Mode, scale_nm: f64, turn: usize) -> Vec<Wave> {
 }
 
 /// The CPI for a track on one target: select the PRF that keeps the echo clear of the
-/// transmitter pulse and of the clutter line.
-pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: Option<(f64, f64)>, now: Option<Wave>) -> Wave {
+/// transmitter pulse and of the clutter line. With `fixed`, the PRF `now` stays, good or bad.
+#[allow(clippy::too_many_arguments)]
+pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: Option<(f64, f64)>, now: Option<Wave>, fixed: bool) -> Wave {
     let good = |w: &Wave| {
         let g = w.fold(range);
         let f = crate::dsp::circ(fd, w.prf()).abs();
@@ -123,7 +124,7 @@ pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: O
                 let mut alt = w;
                 alt.gates = w.gates + w.gates / 9;
                 let cur = now.filter(|n| n.gates == alt.gates || n.gates == w.gates).unwrap_or(w);
-                if good(&cur) > 1.0 {
+                if fixed || good(&cur) > 1.0 {
                     return cur;
                 }
                 return if good(&alt) > good(&w) { alt } else { w };
@@ -133,14 +134,14 @@ pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: O
         Mode::Mprf => {
             let make = |gates| Wave { gates, tg: 1e-6, tx: 7, pulses: 128, ramp: 0.0 };
             if let Some(n) = now.filter(|n| MPRF_GATES.contains(&n.gates) && n.pulses == 128)
-                && good(&n) > 1.0
+                && (fixed || good(&n) > 1.0)
             {
                 return n;
             }
             MPRF_GATES.iter().map(|&g| make(g)).max_by(|a, b| good(a).total_cmp(&good(b))).unwrap()
         }
         Mode::Hprf => {
-            if let Some(n) = now.filter(|n| n.gates == 5 && (1.9..3.6).contains(&n.fold(range))) {
+            if let Some(n) = now.filter(|n| n.gates == 5 && (fixed || (1.9..3.6).contains(&n.fold(range)))) {
                 return Wave { ramp: 0.0, ..n };
             }
             // Put the echo late in the receive time: a closing target moves to the start.

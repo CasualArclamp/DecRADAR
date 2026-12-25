@@ -48,13 +48,18 @@ changes to the pencil beam when the angle is good. The nose antenna has half of 
 | HPRF | 187 to 215 kHz | 3 × 2048 pulses | FM ranging | Direct |
 
 On the 160 nm scale, Pulse has 16 pulses and LPRF has 32. In a lock the engine selects a PRF that
-keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
+keeps the echo clear of the transmitter pulse, the clutter and the altitude return. With `Auto PRF`
+off, the PRF at the start of the lock stays.
+
+`MTI` in Pulse mode subtracts the level of the last scan, in dB, from the level of this scan. It
+uses the highest level of the near cells, so that the wind and small beam errors leave no edges.
 
 ## Dish
 
 Each axis has a 1.8° motor, a gear and microsteps. The dish is a mass on an elastic gear with a
 resonance at 9 Hz for 2.5 m. A larger dish has a lower resonance and more inertia. The controller
-counts its steps and has no encoder. A motor loses steps when the friction and the acceleration need more torque than it has at that speed.
+counts its steps and has no encoder. A motor loses steps when the friction and
+the acceleration need more torque than it has at that speed.
 
 ## Limits
 

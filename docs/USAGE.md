@@ -20,12 +20,19 @@ again, and the first targets are nearer for a radar with a short range.
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
 | RANGE-DOPPLER | The folded map of one CPI. Pulse mode shows an A-scope here. |
-| PRF BLIND ZONES | Blue: PRFs that can see a target at this range and closure. Red: too few. |
+| HEIGHT | Height against range. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
 
 On the B-scope, a bar is a detection and a square is a track. The line from a square shows the
 movement in 30 seconds. The number is the altitude in thousands of feet. `Truth` shows the true
-target positions in red, or in white on the blind zone chart.
+target positions in red.
+
+`Hint` marks where the targets are, so that you can find them. The mark shows the range and the
+elevation. An arrow at the edge shows a target that is not on the scope: change `Scale nm`, `Scan`
+or `Tilt`. On the A-SCOPE, a mark appears only when the target is in the beam.
+
+On the HEIGHT display, a track in the direction of the beam is white, and the other tracks are grey.
+Pulse mode shows no single echoes there, because most of them are the ground.
 
 ## Keys
 
@@ -36,8 +43,11 @@ target positions in red, or in white on the blind zone chart.
 | Right click | Move the cursor. The echo sound uses its range in search |
 | `1` to `4` | Pulse, HPRF, MPRF, LPRF |
 | `L` | Lock the best track |
-| `Esc` | Release the lock |
+| `Esc` or `Unlock` | Release the lock or the hold, and scan again |
 | `Space` | Pause |
+| `I` | MTI on or off, Pulse mode |
+| `P` | Auto PRF on or off |
+| `H` | Hint on or off |
 | `T` | Truth on or off |
 | `M` | Mute |
 
@@ -49,7 +59,12 @@ echo near it. `STATIONARY ECHO` appears when the echo has no speed. With `Hold`,
 moves the dish up and down.
 
 A clutter map keeps the level of the last scan. An echo that does not become much stronger makes no
-track, so the B-scope shows only targets that move.
+track, so only targets that move get a track.
+
+`MTI` subtracts the last scan from the B-scope. The ground becomes dark, and a target that moves
+stays bright. The first scan shows all echoes, because there is no scan before it. A target above
+strong ground stays hidden when its echo is weaker than the ground. If you see no target, set `Tilt`
+to the elevation that `Hint` shows.
 
 ## Small dish
 
@@ -58,13 +73,15 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 
 ## Things to try
 
-1. Select `Beam turns` and MPRF, and lock the target. The lock breaks when the target flies across.
-2. Select `Low intruder` with a tilt of -6°. Compare Pulse with MPRF.
-3. Select `Tail chase` and HPRF. The target is in the sidelobe clutter.
-4. Select the `Tracking` dish, and set `Max speed` to 150°/s and `Accel` to 600°/s². The motors lose
+1. Lock a target in MPRF, and set `Auto PRF` to off. The PRF of the lock stays. The echo fades when
+   the target comes to a blind range. Set `Auto PRF` to on, and the radar selects a clear PRF.
+2. Select `Beam turns` and MPRF, and lock the target. The lock breaks when the target flies across.
+3. Select `Low intruder` with a tilt of -6°. Compare Pulse with MPRF.
+4. Select `Tail chase` and HPRF. The target is in the sidelobe clutter.
+5. Select the `Tracking` dish, and set `Max speed` to 150°/s and `Accel` to 600°/s². The motors lose
    steps and the bearings become wrong. Push `Home` to correct the step count.
-5. Select Pulse, and lock the ground. Then lock a target that flies low over a hill.
-6. Select the `Millimetre` dish. Its beam is 0.75° wide, but the air takes much of its power.
+6. Select Pulse, and lock the ground. Then lock a target that flies low over a hill.
+7. Select the `Millimetre` dish. Its beam is 0.75° wide, but the air takes much of its power.
 
 ## Sounds
 

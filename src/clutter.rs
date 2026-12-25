@@ -63,7 +63,7 @@ fn texture(x: f64, y: f64) -> f64 {
 }
 
 /// Hill height for the ground site, metres.
-fn hill(x: f64, y: f64) -> f64 {
+pub fn hill(x: f64, y: f64) -> f64 {
     let n = 0.7 * noise(x / 14_000.0 + 7.3, y / 14_000.0 + 2.1) + 0.3 * noise(x / 3500.0, y / 3500.0 + 40.0);
     900.0 * ((n - 0.58) * 2.5).max(0.0)
 }
