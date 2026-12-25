@@ -797,3 +797,60 @@ fn lprf_measures_the_speed() {
         }
     });
 }
+
+/// The angles from the beam axis and back are exact, also near the zenith.
+#[test]
+fn beam_angles_near_the_zenith() {
+    use decradar::dsp::{off_beam, on_beam};
+    for el in [0.0f64, 3.0, 45.0, 85.0, 88.0] {
+        let beam = (2.9, el.to_radians());
+        for (x, y) in [(0.0, 0.0), (0.02, -0.01), (-0.05, 0.03), (0.06, 0.06)] {
+            let (a, e) = on_beam(beam, x, y);
+            let (p, q) = off_beam(beam, a, e);
+            assert!((p - x).abs() < 1e-9 && (q - y).abs() < 1e-9, "{el}: {x} {y} -> {p} {q}");
+        }
+    }
+}
+
+/// The ground dish finds a high fighter in a scan and holds a lock on it.
+#[test]
+fn dish_tracks_a_high_fighter() {
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (seed, (mode, feet, nm)) in (5..8).flat_map(|n| [(Mode::Pulse, 40e3, 4.0), (Mode::Mprf, 40e3, 4.0), (Mode::Lprf, 40e3, 4.0), (Mode::Mprf, 60e3, 2.0), (Mode::Lprf, 50e3, 3.0), (Mode::Pulse, 30e3, 3.0), (Mode::Lprf, 30e3, 8.0)].map(|x| (n, x))) {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: g, antenna: Antenna::of(g), scale: 20.0, scan: 20.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, seed);
+                e.world.targets.clear();
+                e.command(Cmd::Fighter(feet * decradar::world::FT, nm * NM));
+                let id = e.world.targets[0].id;
+                let find = |e: &Engine| e.world.look(e.world.targets.iter().find(|t| t.id == id).unwrap());
+                // The user follows the fighter with the Tilt control.
+                while e.world.time < 5.0 {
+                    e.ctl.tilt = find(&e).el.to_degrees().min(85.0);
+                    e.step();
+                }
+                let l = find(&e);
+                let seen = e.view(0.0).plots.iter().filter(|p| p.range.is_some_and(|r| (r - l.range).abs() < 1500.0)).count();
+                e.command(Cmd::Lock(l.az, l.range));
+                let from = e.world.time;
+                let (mut top, mut worst, mut held) = (0f64, 0f64, 0.0);
+                while e.world.time < from + 25.0 {
+                    let dt = e.world.time;
+                    e.step();
+                    let (l, dt) = (find(&e), e.world.time - dt);
+                    if let Some(s) = e.stt.filter(|s| s.locked()) {
+                        held += dt;
+                        top = top.max(l.el);
+                        if e.world.time > from + 3.0 {
+                            worst = worst.max((s.range - l.range).abs());
+                        }
+                    }
+                }
+                println!("{mode:?} {feet:.0} ft {nm} nm: tilt {:.0}, {seen} plots, held {held:.1} of 25 s, highest {:.1} deg, range error {worst:.0} m, {}", e.ctl.tilt, top.to_degrees(), e.view(0.0).message);
+                assert!(seen > 0 && held > 20.0);
+            });
+        }
+    });
+}

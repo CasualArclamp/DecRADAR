@@ -28,7 +28,7 @@ again, and the first targets are nearer for a radar with a short range.
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
 | RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. Pulse mode shows an A-scope here. |
-| HEIGHT | Height against range. Blue: the beam. Brown: the ground in the direction of the beam. |
+| HEIGHT | Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
 
 On the B-scope, a bar is a detection and a square is a track. The line from a square shows the
@@ -49,6 +49,13 @@ the B-scope shows only the interval around the target.
 
 The strip at the top shows the azimuth, the elevation and the height in large digits. In a scan, the
 height is that of the beam centre at the range of the cursor. In a lock, it is the height of the target.
+
+The dish on the ground can look up to 85° with `Tilt`. High up, the beam covers much more azimuth, so a
+scan needs fewer beam positions.
+
+`Spawn fighter` puts a fighter in the direction of the beam, at the `Altitude` and `Distance` of the two
+sliders. The distance is over the ground. The fighter flies to the radar and stays at its altitude. To
+see it, set `Tilt` to the elevation that `Hint` shows.
 
 On the HEIGHT display, a track in the direction of the beam is white, and the other tracks are grey.
 Pulse mode shows no single echoes there, because most of them are the ground.

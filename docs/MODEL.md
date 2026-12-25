@@ -100,3 +100,14 @@ In LPRF, the Doppler repeats many times, for example each 15.6 kt in Ka band at 
 the range shows which repetition is correct, and the Doppler gives the exact speed in it. A line fit
 through the ranges checks this each 3 seconds. The radar needs a correct speed to select a PRF that
 keeps the echo out of the ground.
+
+## High elevation
+
+The beam pattern and the monopulse angles are angles from the beam axis, not differences of azimuth.
+At 85°, one degree across the beam is 11° of azimuth. The dish then needs a fast azimuth motor to follow
+a target that passes overhead, as a real dish does.
+
+Straight overhead, the closure is near zero, so the ground filter removes the body line. The lock then
+predicts a straight flight for some seconds. In a scan, only the engine lines remain there, and they
+can make extra tracks. In other directions, the radar removes the engine lines at the place of a
+stronger echo.

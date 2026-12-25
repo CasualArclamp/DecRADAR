@@ -35,6 +35,7 @@ Options:
   --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
   --hint             mark where the targets are
+  --fighter FT,NM    spawn a fighter: altitude and distance
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --hold-at AZ,NM    with --lock: hold this place
@@ -130,6 +131,11 @@ fn parse() -> Result<Args, String> {
                 let (az, r) = (num::<f64>(az.into())?.to_radians(), num::<f64>(nm.into())? * NM);
                 a.opt.place = Some(if arg == "--lock-at" { Cmd::Lock(az, r) } else { Cmd::Hold(az, r) });
             }
+            "--fighter" => {
+                let s = val()?;
+                let (ft, nm) = s.split_once(',').ok_or("--fighter needs FT,NM")?;
+                a.opt.fighter = Some((num::<f64>(ft.into())?.clamp(500.0, 60_000.0), num::<f64>(nm.into())?.clamp(2.0, 100.0)));
+            }
             "--mute" => a.opt.mix.mute = true,
             "--seed" => a.opt.seed = num(val()?)?,
             "--secs" => a.secs = num(val()?)?,
@@ -149,7 +155,7 @@ fn parse() -> Result<Args, String> {
         }
     }
     if let Some(t) = tilt {
-        c.tilt = t;
+        c.tilt = if c.platform == Platform::Ground { f64::clamp(t, -2.0, 85.0) } else { t };
     }
     if !any {
         // The selection screen starts with the tracking dish.
@@ -173,6 +179,9 @@ fn render(path: &str, a: &Args) -> Result<(), String> {
     let mut s = Synth::new(48_000.0);
     let mut buf = vec![];
     let mut locked = false;
+    if let Some((ft, nm)) = a.opt.fighter {
+        e.command(Cmd::Fighter(ft * decradar::world::FT, nm * NM));
+    }
     while e.world.time < a.secs {
         if let Some(t) = a.opt.lock
             && !locked
