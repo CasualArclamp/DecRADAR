@@ -189,6 +189,13 @@ pub struct Stt {
     pub since: f64,
     /// The predicted Doppler is in the clutter notch.
     pub notched: bool,
+    /// The echo went into the ground clutter: the lock runs on the last good path.
+    pub memory: bool,
+    /// Usual strength of the echo, dB, and the usual angle rates. The memory uses them.
+    level: f64,
+    usual: (f64, f64),
+    /// An echo that can end the memory: closure, distance from the gate (m), and how often.
+    again: (f64, f64, u32),
     /// Not a track: the antenna stays at one place.
     pub hold: bool,
     /// The pencil beam is on.
@@ -789,6 +796,10 @@ impl Engine {
             coast: 0.0,
             since: self.world.time,
             notched: false,
+            memory: false,
+            level: 0.0,
+            usual: (0.0, 0.0),
+            again: (0.0, 0.0, 0),
             hold: false,
             narrow: false,
             good: 0,
@@ -931,8 +942,10 @@ impl Engine {
     }
 
     /// Range and Doppler of the ground return from straight down.
-    fn altitude(&self, vm: f64) -> Option<(f64, f64)> {
-        (self.ctl.platform == Platform::Airborne).then_some((self.world.own[2], -2.0 * vm / self.hw.lambda))
+    /// Range, Doppler and half width (Hz) of the ground echo from straight down.
+    fn altitude(&self, vm: f64) -> Option<(f64, f64, f64)> {
+        let width = 600.0 + 1200.0 * (0.03 / self.hw.lambda).max(1.0);
+        (self.ctl.platform == Platform::Airborne).then_some((self.world.own[2], -2.0 * vm / self.hw.lambda, width))
     }
 
     fn altitude_line(&self, w: &Wave, vm: f64, g: f64, f: f64) -> bool {
@@ -1753,7 +1766,7 @@ impl Engine {
         } else if mode == Mode::Lprf && s.good == 0 {
             // The dish also needs time to turn to an old plot.
             10.0 + (s.blur + if s.blur > 0.0 { 350.0 * (self.world.time - s.since) } else { 0.0 }) / w.gate_m()
-        } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else { 1.6 + 2.0 * s.coast };
+        } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else if s.memory { 1.6 + 0.3 * s.coast } else { 1.6 + 2.0 * s.coast };
         // Pointing error of the dish: the monopulse angle is relative to the beam.
         let miss = off_beam(beam, s.az, s.el);
         let mut hit: Option<Det> = None;
@@ -1782,6 +1795,19 @@ impl Engine {
             }
         } else {
             s.notched = circ(fp, w.prf()).abs() < notch;
+            // In a good lock, take only an echo that can be the target:
+            // the ground is weaker, and it pulls the beam down.
+            // A beam that looks up has no ground in it.
+            let low = s.el < 0.8;
+            let close = low && (2.0 * (s.closure - cpi.vm) / self.hw.lambda).abs() < notch + 2.0 * 20.0 / self.hw.lambda;
+            // A target that comes out of the clutter gets faster: that is no reason for the memory.
+            let inward = (s.closure - cpi.vm).abs() < (s.slow - cpi.vm).abs() + 1.0;
+            s.memory = if s.coast > 0.05 { s.memory || close && inward && s.coast < 0.3 && s.good > 40 } else { false };
+            let strict = low && s.good > 40;
+            let wide = if s.memory { (0.35 + 0.04 * s.coast).min(0.7) } else { (0.35 + 0.4 * s.coast).min(0.8) };
+            // The wide feed has less gain than the pencil beam, on transmit and on receive.
+            let less = 2.0 * (self.beams[1].gain_db - self.hw.gain_db).max(0.0);
+            let usual = if strict { 10f64.powf((s.level - less - 15.0) / 10.0) as f32 } else { 0.0 };
             let window = match mode {
                 Mode::Lprf => w.prf(),
                 _ if ranging => 5.0 * bin + 400.0,
@@ -1789,10 +1815,11 @@ impl Engine {
                 // LPRF gives a poor speed, so the gate is wide after a change also.
                 _ if acquiring || s.fresh < 5 => 5.0 * bin + 2.0 * 25.0 / self.hw.lambda,
                 // A coasting target can turn: open the gate with time.
-                _ => 2.0 * bin + 2.0 * (2.0 + 25.0 * s.coast) / self.hw.lambda,
+                _ => 2.0 * bin + 2.0 * (2.0 + 60.0 * s.coast) / self.hw.lambda,
             };
             let mut top = 0.0;
             let least = if s.good == 0 && mode == Mode::Lprf { 16.0 } else if acquiring || mode == Mode::Lprf { 11.0 } else { 18.0 };
+            let least = usual.max(least);
             for gi in w.tx..ng {
                 if circ(gi as f64 - g, ng as f64).abs() > reach {
                     continue;
@@ -1815,6 +1842,11 @@ impl Engine {
                         continue;
                     }
                     let d = self.measure(&w, sp, power, gi, k);
+                    // Distance from the predicted direction, in beam widths.
+                    let off = ((d.daz + miss.0) / self.hw.bw_az).hypot((d.del + miss.1) / self.hw.bw_el);
+                    if strict && off > wide {
+                        continue;
+                    }
                     if (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8 {
                         top = p;
                         hit = Some(d);
@@ -1826,7 +1858,27 @@ impl Engine {
         let hit = hit.filter(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.9);
         // While the dish turns to the target, the echoes are from other directions.
         let there = (miss.0 / self.hw.bw_az).hypot(miss.1 / self.hw.bw_el) < 1.0;
-        let hit = hit.filter(|_| there);
+        let mut hit = hit.filter(|_| there);
+        if s.memory {
+            // Ground echoes are different in each CPI. The target is steady.
+            match hit {
+                Some(d) => {
+                    let v = s.closure + circ(d.f - fp, w.prf()) * self.hw.lambda / 2.0;
+                    let r = circ(d.g - g, ng as f64) * w.gate_m();
+                    let same = (v - s.again.0).abs() < 8.0 && (r - s.again.1).abs() < 150.0;
+                    s.again = (v, r, if same { s.again.2 + 1 } else { 1 });
+                }
+                None => s.again.2 = s.again.2.saturating_sub(1),
+            }
+            // Then go directly to the place of the echo: the memory is not exact.
+            if let Some(d) = hit.filter(|_| s.again.2 >= 5) {
+                (s.memory, s.coast, s.closure) = (false, 0.0, s.again.0);
+                (s.az, s.el) = on_beam(beam, d.daz, d.del);
+                s.range += s.again.1;
+                (s.fresh, s.slip, s.votes, s.slow, s.fit) = (0, 0.0, 0, s.closure, Fit::default());
+            }
+            hit = None;
+        }
         // Move the prediction to the end of the CPI, then correct it.
         s.range -= s.closure * dt;
         // Until the Doppler is in use, the line shows the full speed.
@@ -1976,6 +2028,11 @@ impl Engine {
             s.az_rate += a * a * 0.2 * da / dt;
             s.el_rate += a * a * 0.2 * de / dt;
             s.snr_db += gain(0.2) as f32 * (db(d.p) - s.snr_db);
+            s.level += gain(if s.good < 40 { 0.1 } else { 1.0 }) * (f64::from(db(d.p)) - s.level);
+            if d.p > 100.0 && s.good > 40 && s.coast == 0.0 {
+                s.usual.0 += gain(1.0) * (s.az_rate - s.usual.0);
+                s.usual.1 += gain(1.0) * (s.el_rate - s.usual.1);
+            }
             s.good += 1;
             s.fresh += 1;
             // One noise peak does not end a coast: only a continuous echo does.
@@ -1997,12 +2054,16 @@ impl Engine {
             // Search for the lost echo with the wide feed.
             s.narrow &= s.coast < 0.7;
             // Do not follow a noisy rate when there is no echo. Overhead, the flight goes on.
-            let k = if s.el > 1.2 { 1.0 } else { (-dt / 0.4).exp() };
-            s.az_rate *= k;
-            s.el_rate *= k;
+            let k = if s.el > 0.8 { 1.0 } else { (-dt / 0.4).exp() };
+            s.az_rate = s.usual.0 + (s.az_rate - s.usual.0) * k;
+            s.el_rate = s.usual.1 + (s.el_rate - s.usual.1) * k;
+            if s.memory {
+                // The target is where the ground hides it: its speed is that of the ground here.
+                s.closure += gain(0.5) * (cpi.vm - s.closure);
+            }
         }
         // Overhead, the dish must turn by 180 degrees: give it time.
-        let limit = if s.good < 5 { 2.0 } else if s.el > 1.2 { 8.0 } else { 3.0 };
+        let limit = if s.good < 5 { 2.0 } else if s.el > 1.2 { 8.0 } else if s.memory { 25.0 } else { 3.0 };
         if s.coast > limit || s.range < 300.0 || s.range > 1.3 * self.ctl.scale * NM {
             let why = if s.good < 5 { "NO LOCK" } else if s.notched { "LOCK LOST IN NOTCH" } else { "LOCK LOST" };
             self.say(why);
