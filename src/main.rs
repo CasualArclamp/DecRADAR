@@ -27,7 +27,10 @@ Options:
   --scan N           half of the scan width in degrees; 180 is a full turn
   --tilt N           antenna elevation in degrees
   --velocity         HPRF velocity search
+  --mti              Pulse mode: subtract the last scan from the B-scope
+  --fixed-prf        keep the PRF of the lock
   --truth            show the true target positions
+  --hint             mark where the targets are
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --hold-at AZ,NM    with --lock: hold this place
@@ -95,7 +98,10 @@ fn parse() -> Result<Args, String> {
             "--scan" => scan = Some(num::<f64>(val()?)?.clamp(5.0, 180.0)),
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,
+            "--mti" => c.mti = true,
+            "--fixed-prf" => c.auto_prf = false,
             "--truth" => a.opt.truth = true,
+            "--hint" => a.opt.hint = true,
             "--lock" => a.opt.lock = Some(num(val()?)?),
             "--lock-at" | "--hold-at" => {
                 let s = val()?;

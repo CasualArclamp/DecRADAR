@@ -10,7 +10,7 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 ## What it does
 
 - It has four modes: Pulse, PD HPRF, PD MPRF and PD LPRF.
-- It shows a B-scope, a range-Doppler map, the PRF blind zones and a waterfall.
+- It shows a B-scope, a range-Doppler map, a height display and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.
 - You select the dish at the start: band, diameter and feed. They set the beam, the gain and the

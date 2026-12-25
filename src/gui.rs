@@ -1,4 +1,4 @@
-//! The window: settings, lock strip, B-scope, range-Doppler map, PRF blind zones and
+//! The window: settings, lock strip, B-scope, range-Doppler map, height display and
 //! waterfall. The look is the DecSAT look. Each picture has one texel for one physical
 //! pixel (see `dsp::resample`), so nothing aliases.
 
@@ -7,8 +7,8 @@ use crate::dsp::{circ, resample};
 use crate::engine::{Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
-use crate::wave::{MPRF_NEED, Mode};
-use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, NM, Platform, Scenario, Turn, World};
+use crate::wave::Mode;
+use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Look, NM, Platform, RE, Scenario, Turn, World};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke,
     StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -34,7 +34,7 @@ const OK: Color32 = Color32::from_rgb(0x6e, 0xdc, 0x82);
 const OK_BG: Color32 = Color32::from_rgb(0x2f, 0x4a, 0x33);
 const FAULT: Color32 = Color32::from_rgb(0xff, 0x52, 0x52);
 const GRID: Color32 = Color32::from_rgb(0x26, 0x31, 0x3a);
-/// Velocity axis of the B-scope (velocity search) and of the blind zone chart, m/s.
+/// Velocity axis of the B-scope in the velocity search, m/s.
 const V_AXIS: (f64, f64) = (-300.0, 800.0);
 
 /// The DecSAT waterfall colours (inferno). (From DecSAT `waterfall.rs`.)
@@ -58,6 +58,7 @@ pub struct Options {
     pub controls: Controls,
     pub mix: Mix,
     pub truth: bool,
+    pub hint: bool,
     pub shot: Option<PathBuf>,
     pub after: f32,
     /// Lock the best track after this time, seconds.
@@ -118,6 +119,7 @@ struct App {
     c: Controls,
     mix: Mix,
     truth: bool,
+    hint: bool,
     gain: f32,
     wf_range: bool,
     view: Option<View>,
@@ -127,7 +129,7 @@ struct App {
     pending: VecDeque<WfRow>,
     owed: f32,
     wf_mode: (Mode, u64),
-    pics: [Picture; 4],
+    pics: [Picture; 3],
     rd_seen: Option<(Arc<RdMap>, usize, usize, f32)>,
     opt: Options,
     started: Instant,
@@ -289,6 +291,42 @@ fn cross(p: &Painter, x: f32, y: f32, c: Color32) {
     p.line_segment([pos2(x - 4.0, y + 4.0), pos2(x + 4.0, y - 4.0)], s);
 }
 
+/// A mark that shows where a target is. A target that is not on the scope gets an arrow at
+/// the edge. `used` holds the places of the labels, so that they do not cover each other.
+fn hint(p: &Painter, plot: Rect, at: egui::Pos2, text: &str, used: &mut Vec<Rect>) {
+    const R: f32 = 13.0;
+    let inner = plot.shrink(R + 3.0);
+    let c = inner.clamp(at);
+    let back = SCOPE.gamma_multiply(0.85);
+    // A dark line below the bright one: the mark stays clear on bright ground.
+    for (w, col) in [(4.0, back), (2.0, OK)] {
+        if inner.contains(at) {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let k = c + vec2(x * R, y * R);
+                p.line(vec![k - vec2(x * 8.0, 0.0), k, k - vec2(0.0, y * 8.0)], Stroke::new(w, col));
+            }
+        } else {
+            let d = (at - c).normalized();
+            let side = d.rot90() * 6.0;
+            let tip = c + d * R;
+            p.line(vec![tip - d * 10.0 + side, tip, tip - d * 10.0 - side], Stroke::new(w, col));
+            p.line_segment([c - d * 8.0, tip], Stroke::new(w, col));
+        }
+    }
+    // The text goes to the side that has space.
+    let right = c.x < plot.center().x;
+    let (x, align) = if right { (R + 6.0, Align2::LEFT_CENTER) } else { (-R - 6.0, Align2::RIGHT_CENTER) };
+    let g = p.layout_no_wrap(text.into(), font(11.0), OK);
+    let mut r = align.anchor_size(c + vec2(x, 0.0), g.size()).expand2(vec2(3.0, 1.0));
+    while let Some(u) = used.iter().find(|u| u.intersects(r)) {
+        r = r.translate(vec2(0.0, u.max.y - r.min.y + 1.0));
+    }
+    used.push(r);
+    p.rect_filled(r, 2.0, back);
+    let r = r.shrink2(vec2(3.0, 1.0));
+    p.galley(r.min, g, OK);
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext, opt: Options) -> Self {
         style(&cc.egui_ctx);
@@ -299,6 +337,7 @@ impl App {
             c: opt.controls,
             mix: opt.mix,
             truth: opt.truth,
+            hint: opt.hint,
             gain: 0.0,
             wf_range: false,
             view: None,
@@ -525,6 +564,33 @@ impl App {
         if self.c.mode == Mode::Hprf {
             choice(ui, "Search", &mut self.c.velocity, &[(false, "Range (FM)"), (true, "Velocity")]);
         }
+        if self.c.mode == Mode::Pulse {
+            ui.horizontal(|ui| {
+                let on = self.c.mti;
+                let t = RichText::new("MTI").color(if on { Color32::WHITE } else { TEXT });
+                let b = ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR }));
+                if b.on_hover_text("Moving target indicator: subtract the last scan from the B-scope.").clicked() {
+                    self.c.mti = !on;
+                }
+                ui.label(RichText::new(if on { "last scan subtracted" } else { "full video" }).color(MUTED));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let on = self.c.auto_prf;
+                let t = RichText::new("Auto PRF").color(if on { Color32::WHITE } else { TEXT });
+                let b = ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR }));
+                if b.on_hover_text("On: the radar changes its PRF in a lock, so that the echo stays clear. Off: the PRF of the lock stays.").clicked() {
+                    self.c.auto_prf = !on;
+                }
+                if let Some(v) = &self.view
+                    && let Some(s) = v.stt.as_ref().filter(|s| !s.hold)
+                {
+                    let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
+                    let (text, c) = if blind { ("blind range", AMBER) } else if s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
+                    ui.label(RichText::new(format!("{:.2} kHz · {text}", v.wave.prf() / 1e3)).color(c));
+                }
+            });
+        }
         heading(ui, "RADAR");
         let mut p = self.c.platform;
         ui.horizontal(|ui| {
@@ -596,6 +662,7 @@ impl App {
         }
         heading(ui, "DISPLAY");
         ui.horizontal(|ui| {
+            ui.checkbox(&mut self.hint, "Hint");
             ui.checkbox(&mut self.truth, "Truth");
             ui.checkbox(&mut self.c.clutter, "Clutter");
             ui.checkbox(&mut self.mix.mute, "Mute");
@@ -713,20 +780,31 @@ impl App {
         // An echo that moves with the ground is probably the ground.
         let still = v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
         let text = if v.message.is_empty() && still { "STATIONARY ECHO" } else { &v.message };
-        p.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, text, font(13.0), AMBER);
+        let mut right = rect.max.x - 10.0;
+        if v.stt.is_some() {
+            let place = Rect::from_min_max(pos2(right - 70.0, rect.min.y + 10.0), pos2(right, rect.max.y - 10.0));
+            right = place.min.x - 14.0;
+            let b = egui::Button::new(RichText::new("Unlock").color(Color32::WHITE)).fill(SELECT);
+            // A child, so that the button does not move the displays below.
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
+            if child.put(place, b).on_hover_text("Release the lock and scan again (Esc)").clicked() {
+                self.send(Cmd::Unlock);
+            }
+        }
+        ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, text, font(13.0), AMBER);
     }
 
     fn b_scope(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(v) = self.view.clone() else { return };
         let vs = self.c.mode == Mode::Hprf && self.c.velocity;
         let video = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
-        let note = if vs { "closure / azimuth" } else if video { "video + plots" } else { "plots + tracks" };
+        let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { "video - last scan" } else if video { "video + plots" } else { "plots + tracks" };
         let s = Scope::new(ui, rect, "B-SCOPE", note);
         let span = self.c.scan;
         let ax = s.x(-span, span);
         let ay = if vs { s.y(V_AXIS.0 / KT, V_AXIS.1 / KT) } else { s.y(0.0, self.c.scale) };
         if video {
-            let top = if self.c.mode == Mode::Pulse { 62.0 } else { 34.0 };
+            let top = if self.c.mode == Mode::Pulse && self.c.mti { 10.0 } else if self.c.mode == Mode::Pulse { 62.0 } else { 34.0 };
             // Azimuth columns, then range, both to whole pixels.
             let cols: Vec<Vec<f32>> = self.video.as_chunks::<VIDEO_R>().0.iter().map(|c| resample(c, s.h)).collect();
             let mut px = Vec::with_capacity(s.w * s.h);
@@ -777,6 +855,15 @@ impl App {
             for t in v.truth.iter().filter(|t| t.look.visible) {
                 let y = if vs { t.look.closure / KT } else { t.look.range / NM };
                 cross(&p, ax.at(deg(t.look.az)), ay.at(y), FAULT);
+            }
+        }
+        if self.hint {
+            let mut used = vec![];
+            for t in &v.truth {
+                let l = t.look;
+                let y = if vs { l.closure / KT } else { l.range / NM };
+                let place = if l.visible { format!("el {:+.1}°", deg(l.el)) } else { "below horizon".into() };
+                hint(&p, s.plot, pos2(ax.at(deg(l.az)), ay.at(y)), &format!("T{} {:.0} nm {place}", t.id, l.range / NM), &mut used);
             }
         }
         p.vline(ax.at(deg(v.az)), s.plot.y_range(), Stroke::new(1.0, TRACE));
@@ -830,6 +917,12 @@ impl App {
             if let Some(t) = &v.stt {
                 s.painter().vline(ax.at(t.range / NM), s.plot.y_range(), Stroke::new(1.0, OK));
             }
+            let mut used = vec![];
+            // The A-scope shows one direction: mark only the targets that are in the beam.
+            let near = |l: &Look| crate::dsp::wrap(l.az - v.az).abs() < v.hw.bw_az && (l.el - v.el).abs() < v.hw.bw_el;
+            for t in v.truth.iter().filter(|t| self.hint && t.look.visible && near(&t.look)) {
+                hint(&s.painter(), s.plot, pos2(ax.at(t.look.range / NM), ay.at(50.0)), &format!("T{}", t.id), &mut used);
+            }
             s.border();
             return;
         };
@@ -870,6 +963,12 @@ impl App {
                 p.circle_stroke(c, 6.0, Stroke::new(1.0, FAULT));
             }
         }
+        if self.hint {
+            let mut used = vec![];
+            for t in v.truth.iter().filter(|t| t.look.visible) {
+                hint(&p, s.plot, spot(t.look.range, t.clutter_rel), &format!("T{}", t.id), &mut used);
+            }
+        }
         if let Some(t) = &v.stt {
             let r = Rect::from_center_size(spot(t.range, t.closure - v.vm), vec2(16.0, 12.0));
             p.rect_stroke(r, 0.0, Stroke::new(1.0, OK), StrokeKind::Middle);
@@ -880,64 +979,88 @@ impl App {
         s.border();
     }
 
-    fn blind(&mut self, ui: &mut Ui, rect: Rect) {
-        let Some(v) = &self.view else { return };
-        let need = if v.waves.len() >= 8 { MPRF_NEED } else { 1 };
-        let note = if v.stt.is_some() { "PRF of the track".into() } else { format!("{} PRFs, {need} needed", v.waves.len()) };
-        let s = Scope::new(ui, rect, "PRF BLIND ZONES", &format!("closure kt / range nm · {note}"));
-        let (ax, ay) = (s.x(0.0, self.c.scale), s.y(V_AXIS.0 / KT, V_AXIS.1 / KT));
-        let pulse = self.c.mode == Mode::Pulse;
-        // Range and Doppler are separate conditions: calculate each one time only. Four
-        // samples in a pixel, because HPRF zones are smaller than a pixel.
-        const SUB: usize = 4;
-        let mut sum = vec![[0f32; 2]; s.w * s.h];
-        for w in &v.waves {
-            let r: Vec<f32> = (0..s.w)
-                .map(|x| {
-                    let ok = |k| {
-                        let nm = (x as f64 + (k as f64 + 0.5) / SUB as f64) / s.w as f64 * self.c.scale;
-                        w.clear(w.fold(nm * NM)) > 0.5
-                    };
-                    (0..SUB).filter(|k| ok(*k)).count() as f32 / SUB as f32
-                })
-                .collect();
-            for y in 0..s.h {
-                let vc = V_AXIS.1 - (y as f64 + 0.5) / s.h as f64 * (V_AXIS.1 - V_AXIS.0);
-                let f = circ(2.0 * (vc - v.vm) / v.hw.lambda, w.prf()).abs();
-                if pulse || f > v.notch {
-                    for (o, r) in sum[y * s.w..(y + 1) * s.w].iter_mut().zip(&r) {
-                        o[0] += r;
-                        o[1] += 1.0;
-                    }
+    /// Height against range: the beam, the hills below it, and the targets.
+    fn height(&mut self, ui: &mut Ui, rect: Rect) {
+        let Some(v) = self.view.clone() else { return };
+        let ground = self.c.platform == Platform::Ground;
+        // Where the radar believes that the beam is.
+        let (az, el) = if ground { (v.dish.0.count, v.dish.1.count) } else { (v.az, v.el) };
+        let deg = f64::to_degrees;
+        let s = Scope::new(ui, rect, "HEIGHT", &format!("thousand ft / range nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
+        let scale = self.c.scale;
+        let top = if scale <= 20.0 { 20.0 } else if scale <= 40.0 { 30.0 } else if scale <= 80.0 { 40.0 } else { 50.0 };
+        let (ax, ay) = (s.x(0.0, scale), s.y(-0.03 * top, top));
+        s.x_ticks(ax, &even(0.0, scale, 4, |v| format!("{v:.0}")), true);
+        s.y_ticks(ay, &even(0.0, top, (top / 10.0) as usize, |v| format!("{v:.0}")), true);
+        let p = s.painter();
+        // Height over the curved ground at a slant range and an elevation, thousand feet.
+        let high = |r: f64, el: f64| (v.own[2] + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE)) / FT / 1000.0;
+        let n = 64;
+        let range = |i: usize| scale * NM * i as f64 / n as f64;
+        let half = v.hw.bw_el / 2.0;
+        let mut beam = egui::Mesh::default();
+        for i in 0..=n {
+            for e in [el - half, el + half] {
+                beam.colored_vertex(pos2(ax.at(range(i) / NM), ay.at(high(range(i), e))), TRACE.gamma_multiply(0.22));
+            }
+        }
+        for i in 0..n as u32 {
+            beam.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
+            beam.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
+        }
+        p.add(egui::Shape::mesh(beam));
+        let centre = (0..=n).map(|i| pos2(ax.at(range(i) / NM), ay.at(high(range(i), el)))).collect();
+        p.add(egui::Shape::line(centre, Stroke::new(1.0, TRACE)));
+        // The ground in the direction of the beam, one column for each pixel.
+        let px = s.plot.width() / s.w as f32;
+        for i in 0..s.w {
+            let x = s.plot.min.x + (i as f32 + 0.5) * px;
+            let r = ax.inv(x) * NM;
+            let h = if ground { crate::clutter::hill(v.own[0] + r * az.sin(), v.own[1] + r * az.cos()) / FT / 1000.0 } else { 0.0 };
+            let y = ay.at(h);
+            p.vline(x, y..=s.plot.max.y, Stroke::new(px, Color32::from_rgb(0x3a, 0x33, 0x22)));
+            p.vline(x, y..=y + 1.5, Stroke::new(px, AMBER));
+        }
+        // Echoes of the last scan.
+        if self.c.mode != Mode::Pulse {
+            for q in &v.plots {
+                if let Some(r) = q.range {
+                    let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
+                    p.circle_filled(pos2(ax.at(r / NM), ay.at(high(r, q.el))), 2.0, OK.gamma_multiply((1.0 - age).clamp(0.08, 1.0)));
                 }
             }
         }
-        let n = v.waves.len() as f32;
-        let px = sum
-            .iter()
-            .map(|c| {
-                let f = c[0] / n;
-                if c[0] < need as f32 * if n < 4.0 { 0.25 } else { 1.0 } {
-                    Color32::from_rgb(0x5a, 0x1c, 0x1c)
-                } else {
-                    let m = |a: f32, b: f32| (a + (b - a) * f) as u8;
-                    Color32::from_rgb(m(16.0, 70.0), m(20.0, 125.0), m(24.0, 190.0))
-                }
-            })
-            .collect();
-        let v = v.clone();
-        self.pics[2].set(ui, "blind", s.w, s.h, px);
-        self.pics[2].draw(&s.painter(), s.plot);
-        s.x_ticks(ax, &even(0.0, self.c.scale, 4, |v| format!("{v:.0}")), false);
-        s.y_ticks(ay, &[(-500.0, "-500".into()), (0.0, "0".into()), (500.0, "500".into()), (1000.0, "1000".into()), (1500.0, "1500".into())], false);
-        let p = s.painter();
-        if self.truth {
-            for t in v.truth.iter().filter(|t| t.look.visible) {
-                cross(&p, ax.at(t.look.range / NM), ay.at(t.look.closure / KT), Color32::WHITE);
+        for t in &v.tracks {
+            let dt = v.time - t.last;
+            let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt);
+            let (x, y) = (pos[0] - v.own[0], pos[1] - v.own[1]);
+            // A track that is not in the direction of the beam is grey.
+            let here = crate::dsp::wrap(x.atan2(y) - az).abs() < v.hw.bw_az;
+            let c = if here { Color32::WHITE } else { MUTED };
+            let kft = pos[2] / FT / 1000.0;
+            let at = pos2(ax.at(x.hypot(y) / NM), ay.at(kft));
+            p.rect_stroke(Rect::from_center_size(at, vec2(12.0, 12.0)), 0.0, Stroke::new(1.0, c), StrokeKind::Middle);
+            if v.tracks.len() < 30 && v.stt.is_none() {
+                p.text(at + vec2(10.0, -9.0), Align2::LEFT_CENTER, format!("{kft:.1}"), font(10.5), c);
             }
         }
         if let Some(t) = &v.stt {
-            p.circle_stroke(pos2(ax.at(t.range / NM), ay.at(t.closure / KT)), 7.0, Stroke::new(1.5, OK));
+            let kft = high(t.range, t.el);
+            let at = pos2(ax.at(t.range / NM), ay.at(kft));
+            let c = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
+            p.vline(at.x, s.plot.y_range(), Stroke::new(1.0, c.gamma_multiply(0.35)));
+            p.circle_stroke(at, 9.0, Stroke::new(1.5, c));
+            p.text(at + vec2(13.0, -10.0), Align2::LEFT_CENTER, format!("{:.0} ft", (kft * 10.0).round() * 100.0 + 0.0), font(11.0), Color32::WHITE);
+        }
+        let mut used = vec![];
+        for t in v.truth.iter().filter(|t| t.look.visible) {
+            let at = pos2(ax.at(t.look.range / NM), ay.at(high(t.look.range, t.look.el)));
+            if self.truth {
+                cross(&p, at.x, at.y, FAULT);
+            }
+            if self.hint {
+                hint(&p, s.plot, at, &format!("T{}", t.id), &mut used);
+            }
         }
         s.border();
     }
@@ -978,8 +1101,8 @@ impl App {
             px.extend(resample(d, s.w).into_iter().map(|d| self.colour(d, 3.0, top)));
         }
         px.resize(s.w * s.h, self.pal[0]);
-        self.pics[3].set(ui, "wf", s.w, s.h, px);
-        self.pics[3].draw(&s.painter(), s.plot);
+        self.pics[2].set(ui, "wf", s.w, s.h, px);
+        self.pics[2].draw(&s.painter(), s.plot);
         if range {
             let top = if low { self.c.scale } else { v.wave.ru() / NM };
             s.x_ticks(s.x(0.0, top), &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.0}") }), false);
@@ -1016,6 +1139,15 @@ impl App {
         }
         if hit(Key::T) {
             self.truth = !self.truth;
+        }
+        if hit(Key::I) {
+            self.c.mti = !self.c.mti;
+        }
+        if hit(Key::P) {
+            self.c.auto_prf = !self.c.auto_prf;
+        }
+        if hit(Key::H) {
+            self.hint = !self.hint;
         }
     }
 
@@ -1079,7 +1211,7 @@ impl eframe::App for App {
                 ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
                 ui.add_space(12.0);
-                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Right click: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · T: truth · M: mute").color(MUTED));
+                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Right click: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · I: MTI · P: auto PRF · H: hint · T: truth · M: mute").color(MUTED));
             });
         });
         if self.select {
@@ -1101,7 +1233,7 @@ impl eframe::App for App {
             let gap = 2.0;
             self.b_scope(ui, Rect::from_min_max(r.min, c - vec2(gap, gap)));
             self.range_doppler(ui, Rect::from_min_max(pos2(c.x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
-            self.blind(ui, Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y)));
+            self.height(ui, Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y)));
             self.waterfall(ui, Rect::from_min_max(c + vec2(gap, gap), r.max), dt);
         });
         *self.sh.controls.lock().unwrap() = self.c;

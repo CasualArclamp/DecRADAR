@@ -326,3 +326,72 @@ fn fast_movement_keeps_the_picture_sharp() {
     println!("mean difference {error:.1} dB in {n} cells");
     assert!(error < 5.0);
 }
+
+/// With Auto PRF the radar changes its PRF and keeps the echo. Without it the PRF stays, and
+/// the echo goes through blind ranges.
+#[test]
+fn auto_prf_keeps_the_echo_clear() {
+    for mode in [Mode::Hprf, Mode::Mprf] {
+        let mut blind = [0; 2];
+        for auto in [true, false] {
+            let mut e = Engine::new(Controls { mode, auto_prf: auto, ..Default::default() }, 3);
+            run(&mut e, 14.0);
+            e.command(Cmd::LockBest);
+            let (mut first, mut changes) = (None, 0);
+            let end = e.world.time + 25.0;
+            while e.world.time < end {
+                e.step();
+                let v = e.view(0.0);
+                let Some(s) = v.stt.filter(|s| s.locked()) else { continue };
+                let prf = v.wave.prf();
+                if first.is_some_and(|f: f64| (f - prf).abs() > 1.0) {
+                    changes += 1;
+                }
+                first = Some(prf);
+                blind[usize::from(auto)] += usize::from(v.wave.clear(v.wave.fold(s.range)) < 0.5);
+            }
+            println!("{mode:?} auto {auto}: {changes} PRF changes, {} blind CPIs", blind[usize::from(auto)]);
+            assert!(first.is_some());
+            assert_eq!(changes > 0, auto);
+        }
+        assert!(blind[1] * 5 < blind[0]);
+    }
+}
+
+/// MTI makes the ground dark and keeps the target that moves.
+#[test]
+fn mti_removes_the_ground() {
+    use decradar::engine::{VIDEO_AZ, VIDEO_R};
+    let c = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scale: 40.0, scan: 180.0, bars: 1, tilt: 3.0, ..Default::default() };
+    let run_one = move |seed: u64, mti: bool| {
+        let mut e = Engine::new(Controls { mti, ..c }, seed);
+        for t in &mut e.world.targets {
+            t.pos = t.pos.map(|v| v * 0.3);
+        }
+        run(&mut e, 8.0);
+        // The highest video near the target while the beam passes it. The picture is one CPI
+        // behind the dish.
+        let mut top = 0.0f32;
+        let end = e.world.time + 8.0;
+        while e.world.time < end {
+            e.step();
+            let l = e.world.look(&e.world.targets[0]);
+            if decradar::dsp::wrap(e.dish.0.dish - l.az).abs() < 1.5 * e.hw.bw_az {
+                let col = ((l.az.to_degrees() + 180.0) / 360.0 * VIDEO_AZ as f64) as usize % VIDEO_AZ;
+                let row = (l.range / (40.0 * NM) * VIDEO_R as f64) as usize;
+                top = (row - 3..=row + 3).map(|r| e.video[col * VIDEO_R + r]).fold(top, f32::max);
+            }
+        }
+        let ground = e.video.iter().filter(|v| **v > 5.0).count();
+        println!("seed {seed} mti {mti}: {ground} bright cells, target {top:.0} dB");
+        (ground, top)
+    };
+    let jobs: Vec<_> = (1..5).map(|s| [false, true].map(|mti| std::thread::spawn(move || run_one(s, mti)))).collect();
+    let mut seen = 0;
+    for pair in jobs {
+        let [off, on] = pair.map(|j| j.join().unwrap());
+        assert!(on.0 * 20 < off.0);
+        seen += usize::from(on.1 > 5.0);
+    }
+    assert!(seen >= 3, "{seen}");
+}

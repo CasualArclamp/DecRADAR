@@ -35,6 +35,10 @@ pub struct Controls {
     pub tilt: f64,
     /// HPRF velocity search: no FM ranging, the B-scope shows velocity.
     pub velocity: bool,
+    /// In a lock, change the PRF when the echo comes near a blind range or the clutter.
+    pub auto_prf: bool,
+    /// Pulse mode: subtract the last scan from the video of the B-scope.
+    pub mti: bool,
     /// Platform altitude (ft) and speed (kt), airborne only.
     pub alt: f64,
     pub speed: f64,
@@ -56,6 +60,8 @@ impl Default for Controls {
             bars: 2,
             tilt: 0.0,
             velocity: false,
+            auto_prf: true,
+            mti: false,
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
@@ -183,7 +189,6 @@ pub struct View {
     pub el: f64,
     pub bar: usize,
     pub wave: Wave,
-    pub waves: Vec<Wave>,
     pub vm: f64,
     pub notch: f64,
     pub hw: Hardware,
@@ -231,15 +236,16 @@ impl Map {
         (r >= 0.0 && r < self.dr * Self::RANGE as f64).then(|| (j as usize % self.az) * Self::RANGE + (r / self.dr) as usize)
     }
 
-    /// The highest level near this place in the last scan. None: no scan before this one.
+    /// The highest level near this place in the last scan. None: no scan in the last `age`
+    /// seconds.
     /// `v` is the closing speed of the ground: its echoes were farther away.
-    fn before(&self, az: f64, r: f64, v: f64, now: f64, frame: f64) -> Option<f32> {
+    fn before(&self, az: f64, r: f64, v: f64, now: f64, frame: f64, age: f64) -> Option<f32> {
         let da = TAU / self.az as f64;
         let mut top: Option<f32> = None;
         for i in -2..=2 {
             let cell = |r: f64| self.index(az + f64::from(i) * da, r).map(|k| self.cells[k]);
             let pick = |c: Cell| if now - c.now.0 > 0.4 * frame { c.now } else { c.old };
-            let Some(t) = cell(r).map(|c| pick(c).0).filter(|t| *t > 0.0 && now - t < 3.0 * frame) else { continue };
+            let Some(t) = cell(r).map(|c| pick(c).0).filter(|t| *t > 0.0 && now - t < age) else { continue };
             for k in -1i32..=1 {
                 if let Some(c) = cell(r + v * (now - t) + f64::from(k) * self.dr) {
                     top = Some(top.unwrap_or(0.0).max(pick(c).1));
@@ -303,6 +309,8 @@ pub struct Engine {
     map: Map,
     cursor: (f64, f64),
     pub video: Vec<f32>,
+    /// Time of the last paint of each video column.
+    painted: Vec<f64>,
     pub rows: VecDeque<WfRow>,
     row: Option<WfRow>,
     row_time: f64,
@@ -353,6 +361,7 @@ impl Engine {
             map: Map::default(),
             cursor: (0.0, 20.0 * NM),
             video: vec![0.0; VIDEO_AZ * VIDEO_R],
+            painted: vec![-1.0; VIDEO_AZ],
             rows: VecDeque::new(),
             row: None,
             row_time: 0.0,
@@ -794,7 +803,7 @@ impl Engine {
                 let fd = 2.0 * (s.closure - vm) / self.hw.lambda;
                 let base = wave::dwell(self.ctl.mode, self.ctl.scale, 0)[0];
                 let notch = self.notch(s.az, &base) - 4.0 * base.prf() / base.pulses as f64;
-                let w = wave::track(self.ctl.mode, self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave);
+                let w = wave::track(self.ctl.mode, self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave, !self.ctl.auto_prf && s.locked());
                 if self.ctl.mode == Mode::Hprf && s.turns >= 6 && s.good > 5 {
                     // Every seventh CPI has the FM slope: it shows the ambiguity number.
                     (Wave { ramp: wave::RAMP, ..w }, wrap(s.az), s.el, 1)
@@ -936,7 +945,19 @@ impl Engine {
         if low {
             // The video of one beam position, for the B-scope.
             let cells = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng);
-            let mut v = resample(&profile[..cells], VIDEO_R);
+            let mut v = if pulse && self.ctl.mti {
+                // Subtract the logarithmic video of the last scan. The ground of a fixed radar
+                // stays the same for all time, also when the dish stopped for a lock.
+                let age = if self.ctl.platform == Platform::Ground { f64::INFINITY } else { 3.0 * self.frame_s };
+                let (still, now) = (self.still(az), self.world.time);
+                let new = |(g, &p): (usize, &f32)| {
+                    let r = (g as f64 + 0.5) * w.gate_m();
+                    p - self.map.before(az, r, still, now, self.frame_s, age).map_or(0.0, |m| db(m).max(0.0))
+                };
+                resample(&profile[..cells].iter().enumerate().map(new).collect::<Vec<_>>(), VIDEO_R)
+            } else {
+                resample(&profile[..cells], VIDEO_R)
+            };
             // The largest of 64 noise values is higher than their mean.
             if !pulse {
                 v.iter_mut().for_each(|x| *x = (*x - 6.0).max(0.0));
@@ -948,7 +969,15 @@ impl Engine {
                 let c = if self.ctl.scan >= 180.0 { c.rem_euclid(VIDEO_AZ as i64) } else { c };
                 if (0..VIDEO_AZ as i64).contains(&c) {
                     let o = c as usize * VIDEO_R;
-                    self.video[o..o + VIDEO_R].copy_from_slice(&v);
+                    let column = &mut self.video[o..o + VIDEO_R];
+                    // Some beam positions of one pass share a column: the strongest stays.
+                    let now = self.world.time;
+                    if self.stt.is_none() && now - self.painted[c as usize] < 4.0 * w.duration() {
+                        column.iter_mut().zip(&v).for_each(|(a, b)| *a = a.max(*b));
+                    } else {
+                        column.copy_from_slice(&v);
+                    }
+                    self.painted[c as usize] = now;
                 }
             }
         }
@@ -1116,14 +1145,23 @@ impl Engine {
                 self.plots.pop_front();
             }
             // Nearer than one mile there is only clutter from the edge of the pulse.
-            let Some(r) = p.range.filter(|r| *r > NM) else { continue };
+            let Some(r) = p.range.filter(|r| *r > NM) else {
+                if self.ctl.mode == Mode::Pulse && self.ctl.mti {
+                    self.plots.pop_back();
+                }
+                continue;
+            };
             let pos = self.world.place(r, p.az, p.el);
             let dir: [f64; 3] = std::array::from_fn(|i| (pos[i] - self.world.own[i]) / r);
             // Not much stronger than the last scan at this place: the ground, and no track.
             if self.ctl.mode == Mode::Pulse {
                 // The mean noise is 1, and its peaks in the map are about 1.5.
                 let level = 10f32.powf(p.snr_db / 10.0);
-                if self.map.before(p.az, r, self.still(p.az), now, self.frame_s).is_none_or(|m| level - 1.0 < 10.0 * (m - 1.35)) {
+                let last = self.map.before(p.az, r, self.still(p.az), now, self.frame_s, 3.0 * self.frame_s);
+                if last.is_none_or(|m| level - 1.0 < 10.0 * (m - 1.35)) {
+                    if last.is_some() && self.ctl.mti {
+                        self.plots.pop_back();
+                    }
                     continue;
                 }
             }
@@ -1442,16 +1480,6 @@ impl Engine {
             None => (self.az, self.scan_el()),
         };
         let vm = clutter::main_lobe_speed(&self.world, az, el);
-        let mut waves = wave::dwell(self.ctl.mode, self.ctl.scale, 0);
-        if matches!(self.ctl.mode, Mode::Pulse | Mode::Lprf) {
-            waves.extend(wave::dwell(self.ctl.mode, self.ctl.scale, 1));
-        }
-        if self.ctl.mode == Mode::Hprf {
-            waves = (0..3).map(|i| wave::dwell(Mode::Hprf, self.ctl.scale, i)[0]).collect();
-        }
-        if self.stt.is_some() {
-            waves = vec![self.last_wave];
-        }
         View {
             time: self.world.time,
             az,
@@ -1459,7 +1487,6 @@ impl Engine {
             bar: self.bar,
             wave: self.last_wave,
             notch: self.notch(az, &self.last_wave),
-            waves,
             vm,
             hw: self.hw,
             rd: self.rd.clone(),
