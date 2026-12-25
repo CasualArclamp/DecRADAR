@@ -13,7 +13,7 @@ pub const MOTOR_STEP: f64 = 1.8;
 const CORNER: f64 = 1200.0;
 /// Friction, as a part of the holding torque.
 const FRICTION: f64 = 0.2;
-/// Resonance of the dish on its gear, Hz, and its damping ratio.
+/// Resonance of a dish of 2.5 m on its gear, Hz, and its damping ratio.
 const RESONANCE: f64 = 9.0;
 const DAMPING: f64 = 0.10;
 const DT: f64 = 1.0 / 8000.0;
@@ -27,15 +27,28 @@ pub struct Drive {
     /// Limits at the dish, deg/s and deg/s2.
     pub speed: f64,
     pub accel: f64,
+    /// Dish diameter, metres: a large dish is heavy and shakes slowly.
+    pub size: f64,
 }
 
 impl Default for Drive {
     fn default() -> Self {
-        Self { gear: 36.0, micro: 2.0, speed: 60.0, accel: 150.0 }
+        Self { gear: 36.0, micro: 2.0, speed: 60.0, accel: 150.0, size: 2.5 }
     }
 }
 
 impl Drive {
+    /// Good limits for a dish of this diameter.
+    pub fn of(size: f64) -> Self {
+        let k = 2.5 / size;
+        let tens = |v: f64| (v / 10.0).round() * 10.0;
+        Self { speed: (60.0 * k.powf(0.75)).round().clamp(10.0, 100.0), accel: tens(150.0 * k.powf(1.5)).clamp(20.0, 400.0), size, ..Self::default() }
+    }
+    /// Acceleration that uses the full motor torque at a gear of 36, deg/s2. A large dish
+    /// has a larger motor, but its inertia grows more.
+    fn strength(&self) -> f64 {
+        600.0 * (2.5 / self.size).powf(1.5)
+    }
     /// Dish angle of one ordered step, radians.
     pub fn step(&self) -> f64 {
         (MOTOR_STEP / self.gear / self.micro).to_radians()
@@ -75,7 +88,7 @@ impl Axis {
         let step = d.step();
         let vmax = d.speed.to_radians().min(limit);
         let acc = d.accel.to_radians();
-        let w = TAU * RESONANCE;
+        let w = TAU * (RESONANCE * (2.5 / d.size).powf(0.8)).min(25.0);
         let steps = (dur / DT).round().max(1.0) as usize;
         for i in 0..steps {
             let goal = cmd + feed * i as f64 * DT;
@@ -92,7 +105,7 @@ impl Axis {
                 self.count += s * step;
                 // Torque: friction plus inertia, against the pull-out curve.
                 let full = self.rate.abs().to_degrees() / (MOTOR_STEP / d.gear);
-                let inertia = ((self.rate - before) / DT).abs().to_degrees() / (600.0 * d.gear / 36.0);
+                let inertia = ((self.rate - before) / DT).abs().to_degrees() / (d.strength() * d.gear / 36.0);
                 let need = FRICTION + inertia;
                 let have = 1.0 / (1.0 + full / CORNER);
                 self.stall = if need > have { self.stall + 1.0 } else { 0.0 };
@@ -138,6 +151,20 @@ mod tests {
         assert!(worst > 0.2 * d.step(), "no ringing");
         a.run(&d, goal, 0.0, 9.0, 2.0, &mut c);
         assert!((a.dish - a.motor).abs() < 0.05 * d.step());
+    }
+
+    #[test]
+    fn good_limits_lose_no_steps() {
+        for size in [0.3, 0.6, 1.0, 2.5, 4.2, 6.0, 9.0] {
+            let mut a = Axis::default();
+            a.run(&Drive::of(size), 3.0, 0.0, 9.0, 12.0, &mut vec![]);
+            assert_eq!(a.lost, 0, "{size} m");
+            assert!((a.count - 3.0).abs() < 0.001, "{size} m");
+        }
+        // The same limits are too much for a large dish.
+        let mut a = Axis::default();
+        a.run(&Drive { size: 6.0, ..Default::default() }, 3.0, 0.0, 9.0, 4.0, &mut vec![]);
+        assert!(a.lost > 0);
     }
 
     #[test]

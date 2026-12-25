@@ -10,7 +10,7 @@ use crate::dsp::{C32, Plans, Rng, circ, db, resample, wrap};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
-use crate::world::{C, Hardware, Look, NM, Platform, Scenario, Target, Turn, World};
+use crate::world::{Antenna, C, Hardware, Look, NM, Platform, Scenario, Target, Turn, World};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ pub const ROWS_PER_S: f64 = 60.0;
 pub struct Controls {
     pub mode: Mode,
     pub platform: Platform,
+    pub antenna: Antenna,
     pub scenario: Scenario,
     /// Range scale, nautical miles.
     pub scale: f64,
@@ -48,6 +49,7 @@ impl Default for Controls {
         Self {
             mode: Mode::Mprf,
             platform: Platform::Airborne,
+            antenna: Antenna::of(Platform::Airborne),
             scenario: Scenario::Pair,
             scale: 80.0,
             scan: 60.0,
@@ -65,8 +67,11 @@ impl Default for Controls {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
-    /// Lock the target nearest to this place on the B-scope (azimuth, range).
+    /// Lock the target nearest to this place on the B-scope (azimuth, range). In Pulse mode:
+    /// the strongest echo at this place, also when it is the ground.
     Lock(f64, f64),
+    /// Point the antenna and the range gate at this place, and stay there.
+    Hold(f64, f64),
     /// Lock the best track.
     LockBest,
     Unlock,
@@ -122,6 +127,10 @@ pub struct Stt {
     pub since: f64,
     /// The predicted Doppler is in the clutter notch.
     pub notched: bool,
+    /// Not a track: the antenna stays at one place.
+    pub hold: bool,
+    /// The pencil beam is on.
+    pub narrow: bool,
     good: u32,
     wave: Option<Wave>,
     /// HPRF: CPIs since the last FM ranging, and its last range errors.
@@ -198,6 +207,67 @@ pub struct View {
     pub errors: Vec<[f32; 2]>,
 }
 
+/// One cell of the clutter map: the echo level in this scan and in the scan before.
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    now: (f64, f32),
+    old: (f64, f32),
+}
+
+/// Clutter map of the pulse mode. An echo that was there in the last scan is the ground.
+#[derive(Default)]
+struct Map {
+    cells: Vec<Cell>,
+    az: usize,
+    /// Range cell, metres.
+    dr: f64,
+}
+
+impl Map {
+    const RANGE: usize = 1024;
+
+    fn index(&self, az: f64, r: f64) -> Option<usize> {
+        let j = (az / TAU).rem_euclid(1.0) * self.az as f64;
+        (r >= 0.0 && r < self.dr * Self::RANGE as f64).then(|| (j as usize % self.az) * Self::RANGE + (r / self.dr) as usize)
+    }
+
+    /// The highest level near this place in the last scan. None: no scan before this one.
+    /// `v` is the closing speed of the ground: its echoes were farther away.
+    fn before(&self, az: f64, r: f64, v: f64, now: f64, frame: f64) -> Option<f32> {
+        let da = TAU / self.az as f64;
+        let mut top: Option<f32> = None;
+        for i in -2..=2 {
+            let cell = |r: f64| self.index(az + f64::from(i) * da, r).map(|k| self.cells[k]);
+            let pick = |c: Cell| if now - c.now.0 > 0.4 * frame { c.now } else { c.old };
+            let Some(t) = cell(r).map(|c| pick(c).0).filter(|t| *t > 0.0 && now - t < 3.0 * frame) else { continue };
+            for k in -1i32..=1 {
+                if let Some(c) = cell(r + v * (now - t) + f64::from(k) * self.dr) {
+                    top = Some(top.unwrap_or(0.0).max(pick(c).1));
+                }
+            }
+        }
+        top
+    }
+
+    /// Write the levels of one beam position.
+    fn write(&mut self, az: f64, bw: f64, power: &[f32], gate: f64, now: f64, frame: f64) {
+        let da = TAU / self.az as f64;
+        let half = (0.35 * bw / da).ceil() as i64;
+        for i in -half..=half {
+            for (g, p) in power.iter().enumerate() {
+                let Some(k) = self.index(az + i as f64 * da, (g as f64 + 0.5) * gate) else { break };
+                let c = &mut self.cells[k];
+                if now - c.now.0 > 0.4 * frame {
+                    c.old = c.now;
+                    c.now = (now, *p);
+                } else {
+                    c.now = (now, p.max(c.now.1));
+                }
+            }
+        }
+    }
+}
+
 struct Dwell {
     waves: Vec<Wave>,
     next: usize,
@@ -207,7 +277,9 @@ struct Dwell {
 pub struct Engine {
     pub ctl: Controls,
     pub world: World,
+    /// The beam in use: `beams[0]` for search and `beams[1]` for a track.
     pub hw: Hardware,
+    beams: [Hardware; 2],
     rng: Rng,
     plans: Plans,
     patches: Vec<Patch>,
@@ -226,6 +298,7 @@ pub struct Engine {
     pub tracks: Vec<Track>,
     next_track: u32,
     pub plots: VecDeque<Plot>,
+    map: Map,
     cursor: (f64, f64),
     pub video: Vec<f32>,
     pub rows: VecDeque<WfRow>,
@@ -251,10 +324,12 @@ struct Cpi {
 
 impl Engine {
     pub fn new(ctl: Controls, seed: u64) -> Self {
+        let beams = [false, true].map(|t| Hardware::new(ctl.platform, &ctl.antenna, t));
         let mut e = Self {
             ctl,
-            world: World::new(ctl.platform, ctl.scenario),
-            hw: ctl.platform.hardware(),
+            world: World::new(ctl.platform, ctl.scenario, beams[0].reach(), 0.0),
+            hw: beams[0],
+            beams,
             rng: Rng::new(seed),
             plans: Plans::default(),
             patches: vec![],
@@ -272,6 +347,7 @@ impl Engine {
             tracks: vec![],
             next_track: 1,
             plots: VecDeque::new(),
+            map: Map::default(),
             cursor: (0.0, 20.0 * NM),
             video: vec![0.0; VIDEO_AZ * VIDEO_R],
             rows: VecDeque::new(),
@@ -302,9 +378,13 @@ impl Engine {
     pub fn control(&mut self, c: Controls) {
         let old = std::mem::replace(&mut self.ctl, c);
         if old.platform != c.platform {
-            self.world = World::new(c.platform, c.scenario);
-            self.hw = c.platform.hardware();
             self.dish = (Axis::at(self.az), Axis::at(0.0));
+        }
+        if old.platform != c.platform || old.antenna != c.antenna {
+            self.beams = [false, true].map(|t| Hardware::new(c.platform, &c.antenna, t));
+            self.hw = self.beams[0];
+            self.patch_time = -1.0;
+            self.world = World::new(c.platform, c.scenario, self.hw.reach(), self.world.time);
             self.clear();
         } else if old.scenario != c.scenario {
             self.world.load(c.scenario);
@@ -330,6 +410,7 @@ impl Engine {
         self.dwell = None;
         self.tracks.clear();
         self.plots.clear();
+        self.map = Map::default();
         self.video.fill(0.0);
     }
 
@@ -341,6 +422,7 @@ impl Engine {
         match c {
             Cmd::Lock(az, range) => {
                 self.cursor = (az, range);
+                let pulse = self.ctl.mode == Mode::Pulse;
                 // Distance on the scope: one beam width is equal to one mile.
                 let d = |a: f64, r: f64| (wrap(a - az) / self.hw.bw_az).hypot((r - range) / NM);
                 let mut best: Option<(f64, Stt)> = None;
@@ -359,14 +441,31 @@ impl Engine {
                         best = Some((q, self.stt_new(r - vc * (self.world.time - p.time), vc, p.az, p.el)));
                     }
                 }
+                if pulse && best.as_ref().is_none_or(|b| b.0 > 1.0) {
+                    // No plot here: open the gate at the click and take what is in it.
+                    best = Some((0.0, self.stt_new(range, self.still(az), az, self.scan_el())));
+                }
                 match best {
                     Some((q, s)) if q < 4.0 => self.start_stt(s),
                     _ => self.say("NO TARGET AT CURSOR"),
                 }
             }
+            Cmd::Hold(az, range) => {
+                self.cursor = (az, range);
+                let s = self.stt_new(range, self.still(az), az, self.scan_el());
+                self.start_stt(Stt { hold: true, ..s });
+                self.say("HOLD");
+            }
             Cmd::LockBest => {
+                let own = self.world.own;
+                // The pulse mode also makes tracks on the ground: take a target that moves.
+                let moves = |t: &Track| {
+                    let d: [f64; 3] = std::array::from_fn(|i| t.pos[i] - own[i]);
+                    let r = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    self.ctl.mode != Mode::Pulse || (0..3).map(|i| t.vel[i] * d[i] / r).sum::<f64>().abs() > 60.0
+                };
                 let best = self.tracks.iter().filter(|t| t.firm()).max_by(|a, b| {
-                    let k = |t: &Track| (t.hits.min(8), (t.snr_db * 10.0) as i64);
+                    let k = |t: &Track| (moves(t), t.hits.min(8), (t.snr_db * 10.0) as i64);
                     k(a).cmp(&k(b))
                 });
                 match best.map(|t| self.stt_from_track(t)) {
@@ -402,7 +501,7 @@ impl Engine {
                 self.say("DISH HOMED");
             }
             Cmd::Reset => {
-                self.world = World::new(self.ctl.platform, self.ctl.scenario);
+                self.world = World::new(self.ctl.platform, self.ctl.scenario, self.hw.reach(), self.world.time);
                 self.fly();
                 self.clear();
             }
@@ -418,6 +517,17 @@ impl Engine {
         self.world.targets.iter().min_by(|a, b| q(a).total_cmp(&q(b))).filter(|t| q(t) < 3000.0)
     }
 
+    /// Elevation of the present scan bar.
+    fn scan_el(&self) -> f64 {
+        let c = (self.ctl.bars as f64 - 1.0) / 2.0;
+        self.ctl.tilt.to_radians() + (self.bar as f64 - c) * 0.7 * self.beams[0].bw_el
+    }
+
+    /// Closing speed of the ground in this direction.
+    fn still(&self, az: f64) -> f64 {
+        clutter::main_lobe_speed(&self.world, az, 0.0)
+    }
+
     fn stt_new(&self, range: f64, closure: f64, az: f64, el: f64) -> Stt {
         Stt {
             range,
@@ -430,6 +540,8 @@ impl Engine {
             coast: 0.0,
             since: self.world.time,
             notched: false,
+            hold: false,
+            narrow: false,
             good: 0,
             wave: None,
             turns: 0,
@@ -489,6 +601,7 @@ impl Engine {
             let clear = wave.clear(gate);
             // The side of an aircraft reflects more than the nose.
             let rcs = t.rcs * (1.0 + 4.0 * l.aspect.sin().powi(8));
+            let g2 = g2 * self.hw.air(self.world.own[2], t.pos[2], l.range);
             let amp = (snr1 * g2 * rcs / l.range.powi(4)).sqrt() * clear;
             if amp < 1e-3 {
                 continue;
@@ -561,7 +674,7 @@ impl Engine {
         if self.ctl.platform == Platform::Ground {
             return false;
         }
-        let near = circ(f + 2.0 * vm / self.hw.lambda, w.prf()).abs() < 3.0 * w.prf() / w.pulses as f64 + 1200.0;
+        let near = circ(f + 2.0 * vm / self.hw.lambda, w.prf()).abs() < 3.0 * w.prf() / w.pulses as f64 + 1200.0 * (0.03 / self.hw.lambda).max(1.0);
         near && (w.gates < 10 || circ(g - w.fold(self.world.own[2]) - 3.0, w.gates as f64).abs() < 6.0)
     }
 
@@ -671,6 +784,7 @@ impl Engine {
 
     /// Run one CPI.
     pub fn step(&mut self) {
+        self.hw = self.beams[usize::from(self.stt.is_some_and(|s| s.narrow))];
         let (wave, az, el, index) = match self.stt {
             Some(s) => {
                 let vm = clutter::main_lobe_speed(&self.world, s.az, s.el);
@@ -695,9 +809,7 @@ impl Engine {
                     self.dwell = Some(Dwell { waves, next: 0, dets: vec![] });
                 }
                 let d = self.dwell.as_ref().unwrap();
-                let bars = self.ctl.bars as f64;
-                let el = self.ctl.tilt.to_radians() + (self.bar as f64 - (bars - 1.0) / 2.0) * 0.7 * self.hw.bw_el;
-                (d.waves[d.next], self.az, el, d.next)
+                (d.waves[d.next], self.az, self.scan_el(), d.next)
             }
         };
         // The angle that the radar believes (az, el), and where the beam is (true_az, true_el).
@@ -730,16 +842,23 @@ impl Engine {
         self.pictures(&wave, &power, notch, az, index);
         match self.stt.take() {
             Some(s) => {
-                if let Some(l) = self.nearest(&s).map(|t| self.world.look(t)) {
-                    let e = [wrap(true_az - l.az), true_el - l.el].map(|v| v.to_degrees() as f32);
-                    self.errors.push_back(e);
-                    while self.errors.len() > 400 {
-                        self.errors.pop_front();
-                    }
+                // The error to the true target, or to the ordered angle for a ground echo.
+                let l = self.nearest(&s).filter(|_| !s.hold).map(|t| self.world.look(t)).map_or((s.az, s.el), |l| (l.az, l.el));
+                self.errors.push_back([wrap(true_az - l.0), true_el - l.1].map(|v| v.to_degrees() as f32));
+                while self.errors.len() > 400 {
+                    self.errors.pop_front();
                 }
                 self.stt = self.follow(s, &cpi, &sp, &power, notch, (az, el));
             }
             None => {
+                if self.ctl.mode == Mode::Pulse {
+                    let dr = (self.ctl.scale * NM / Map::RANGE as f64).max(wave.gate_m());
+                    if self.map.dr != dr {
+                        let az = (TAU / self.hw.bw_az * 2.0).ceil() as usize;
+                        self.map = Map { cells: vec![Cell::default(); az * Map::RANGE], az, dr };
+                    }
+                    self.map.write(az, self.hw.bw_az, &power, wave.gate_m(), self.world.time, self.frame_s);
+                }
                 let dets = self.detect(&cpi, &sp, &power, notch);
                 self.dets = dets.len();
                 let d = self.dwell.as_mut().unwrap();
@@ -991,6 +1110,14 @@ impl Engine {
             let Some(r) = p.range.filter(|r| *r > NM) else { continue };
             let pos = self.world.place(r, p.az, p.el);
             let dir: [f64; 3] = std::array::from_fn(|i| (pos[i] - self.world.own[i]) / r);
+            // Not much stronger than the last scan at this place: the ground, and no track.
+            if self.ctl.mode == Mode::Pulse {
+                // The mean noise is 1, and its peaks in the map are about 1.5.
+                let level = 10f32.powf(p.snr_db / 10.0);
+                if self.map.before(p.az, r, self.still(p.az), now, self.frame_s).is_none_or(|m| level - 1.0 < 10.0 * (m - 1.35)) {
+                    continue;
+                }
+            }
             let own = self.world.own_speed * dir[1];
             // Radial speed over the ground, away from the radar.
             let radial = p.closure.map(|c| own - c);
@@ -1057,7 +1184,7 @@ impl Engine {
 
     /// Drive the dish for the time of one CPI: scan, or follow the locked target.
     fn order(&mut self, el: f64, dur: f64) {
-        let d = self.ctl.drive;
+        let d = Drive { size: self.ctl.antenna.size, ..self.ctl.drive };
         let el = el.clamp(-2f64.to_radians(), 88f64.to_radians());
         let (a, e) = &mut self.dish;
         let mut clicks = std::mem::take(&mut self.clicks);
@@ -1120,7 +1247,7 @@ impl Engine {
             self.bar = next as usize;
         } else {
             self.bar_dir = -self.bar_dir;
-            self.frame_s = (self.world.time - self.frame_start).clamp(0.5, 60.0);
+            self.frame_s = (self.world.time - self.frame_start).clamp(0.5, 120.0);
             self.frame_start = self.world.time;
         }
     }
@@ -1132,6 +1259,14 @@ impl Engine {
         let dt = w.duration();
         let mode = self.ctl.mode;
         s.wave = Some(w);
+        if s.hold {
+            // The antenna stays, and the Tilt control moves it up and down.
+            s.el = self.scan_el();
+            let g = (w.fold(s.range).round() as usize).clamp(w.tx, ng - 1);
+            let line = if mode == Mode::Pulse { &power[g..=g] } else { &power[g * n..(g + 1) * n] };
+            s.snr_db += (1.0 - (-dt / 0.2).exp()) as f32 * (db(line.iter().copied().fold(0.0, f32::max)) - s.snr_db);
+            return Some(s);
+        }
         // The gate at the start of the CPI and the filter for its centre.
         let g = w.fold(s.range);
         let fp = 2.0 * (s.closure - cpi.vm) / self.hw.lambda + w.ramp * 2.0 * s.range / C;
@@ -1139,7 +1274,12 @@ impl Engine {
         let bin = w.prf() / n as f64;
         let hprf = ng < 40;
         let acquiring = s.good < 5;
-        let reach = if hprf { 2.0 } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else { 1.6 + 2.0 * s.coast };
+        let reach = if hprf {
+            2.0
+        } else if mode == Mode::Pulse && acquiring {
+            // Wide for the first echo only, or the gate walks along the ground to the radar.
+            if s.good == 0 { 6.0 } else { 1.6 }
+        } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else { 1.6 + 2.0 * s.coast };
         // Pointing error of the dish: the monopulse angle is relative to the beam.
         let miss = (wrap(beam.0 - s.az), beam.1 - s.el);
         let mut hit: Option<Det> = None;
@@ -1149,17 +1289,22 @@ impl Engine {
             if let Some(k) = (lo..=hi).max_by(|&a, &b| power[a].total_cmp(&power[b]))
                 && power[k] > 1.8
             {
-                let (mut a, mut e, mut sum) = (C32::default(), C32::default(), 0.0);
-                for i in k * n..(k + 1) * n {
-                    let c = cpi.ch[0][i].conj();
-                    a += cpi.ch[1][i] * c;
-                    e += cpi.ch[2][i] * c;
-                    sum += c.norm_sqr();
+                // Split gate: the centre of the echo in a soft window. The window is on the
+                // strongest gate at first, and on the predicted range in a track.
+                let mid = if s.good == 0 || s.coast > 0.1 { k as f64 } else { g };
+                let (mut a, mut e, mut sum, mut at) = (0f64, 0f64, 0f64, 0f64);
+                for j in (mid - 2.0).ceil().max(w.tx as f64) as usize..=((mid + 2.0) as usize).min(ng - 1) {
+                    let d = j as f64 - mid;
+                    let soft = (d * std::f64::consts::PI / 4.0).cos().powi(2);
+                    for i in j * n..(j + 1) * n {
+                        let c = cpi.ch[0][i].conj();
+                        a += soft * f64::from((cpi.ch[1][i] * c).re);
+                        e += soft * f64::from((cpi.ch[2][i] * c).re);
+                        sum += soft * f64::from(c.norm_sqr());
+                        at += soft * d * f64::from(c.norm_sqr());
+                    }
                 }
-                let l = power[k.saturating_sub(1)] - 1.0;
-                let r = power[(k + 1).min(ng - 1)] - 1.0;
-                let c = f64::from((r - l) / (power[k] + l.max(0.0) + r.max(0.0)));
-                hit = Some(Det { g: k as f64 + c, f: 0.0, p: power[k] * n as f32, daz: f64::from(a.re / sum), del: f64::from(e.re / sum) });
+                hit = Some(Det { g: mid + at / sum, f: 0.0, p: power[k] * n as f32, daz: a / sum, del: e / sum });
             }
         } else {
             s.notched = circ(fp, w.prf()).abs() < notch;
@@ -1231,7 +1376,12 @@ impl Engine {
             let e = circ(d.g - g, ng as f64) * w.gate_m();
             let a = gain(if hprf { 0.4 } else { 0.12 });
             s.range += a * e;
-            if matches!(mode, Mode::Pulse | Mode::Lprf) {
+            if mode == Mode::Pulse && acquiring {
+                // Go directly to the echo: the first error is not a speed.
+                if s.good == 0 {
+                    s.range += (1.0 - a) * e;
+                }
+            } else if matches!(mode, Mode::Pulse | Mode::Lprf) {
                 let a = gain(0.5);
                 s.closure -= a * a * e / dt;
             } else {
@@ -1249,6 +1399,9 @@ impl Engine {
             s.good += 1;
             // One noise peak does not end a coast: only a continuous echo does.
             s.coast = (s.coast - dt).max(0.0);
+            // When the angle is good, change from the wide feed to the pencil beam.
+            let pencil = self.beams[1].bw_el;
+            s.narrow |= s.good > 12 && de.abs() < 0.25 * pencil && miss.1.abs() < 0.25 * pencil;
             if s.good == 5 {
                 self.say("LOCK");
             }
@@ -1258,6 +1411,8 @@ impl Engine {
                 s.coast += dt;
             }
             s.snr_db += gain(0.2) as f32 * (0.0 - s.snr_db);
+            // Search for the lost echo with the wide feed.
+            s.narrow &= s.coast < 0.7;
             // Do not follow a noisy rate when there is no echo.
             let k = (-dt / 0.4).exp();
             s.az_rate *= k;
@@ -1275,10 +1430,7 @@ impl Engine {
     pub fn view(&self, load: f32) -> View {
         let (az, el) = match &self.stt {
             Some(s) => (s.az, s.el),
-            None => {
-                let c = (self.ctl.bars as f64 - 1.0) / 2.0;
-                (self.az, self.ctl.tilt.to_radians() + (self.bar as f64 - c) * 0.7 * self.hw.bw_el)
-            }
+            None => (self.az, self.scan_el()),
         };
         let vm = clutter::main_lobe_speed(&self.world, az, el);
         let mut waves = wave::dwell(self.ctl.mode, self.ctl.scale, 0);
