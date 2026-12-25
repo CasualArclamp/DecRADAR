@@ -4,7 +4,7 @@
 
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, resample};
-use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
+use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, hprf_span};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -128,7 +128,7 @@ struct App {
     rows: VecDeque<WfRow>,
     pending: VecDeque<WfRow>,
     owed: f32,
-    wf_mode: (Mode, u64),
+    wf_mode: (Mode, u64, u64),
     pics: [Picture; 3],
     rd_seen: Option<(Arc<RdMap>, usize, usize, f32)>,
     /// The mouse draws a box on the range-Doppler map: its map, beam azimuth, first corner and
@@ -351,7 +351,7 @@ impl App {
             rows: VecDeque::new(),
             pending: VecDeque::new(),
             owed: 0.0,
-            wf_mode: (opt.controls.mode, 0),
+            wf_mode: (opt.controls.mode, 0, 0),
             pics: Default::default(),
             rd_seen: None,
             boxing: None,
@@ -1072,16 +1072,24 @@ impl App {
         let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}folded nm / kHz · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, rd.gates, rd.bins));
         // Low PRF: only the gates of the range scale.
         let gates = if rd.gates > 200 { ((self.c.scale * NM / w.gate_m()) as usize).min(rd.gates) } else { rd.gates };
+        // HPRF: a wide PRF and slow targets, so show only the speeds that a target can have.
+        let few = rd.gates < 40;
+        let bin = w.prf() / w.pulses as f64;
+        let half = if few { (hprf_span(v.hw.lambda) / 2.0).min(w.prf() / 2.0) } else { w.prf() / 2.0 };
+        let cut = rd.bins / 2 - ((half / bin).round() as usize).clamp(8, rd.bins / 2);
+        let half = (rd.bins / 2 - cut) as f64 * bin / 1e3;
         let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g)| Arc::ptr_eq(m, &rd) && (*a, *b, *g) == (s.w, s.h, self.gain));
         if !old {
-            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).map(|r| resample(r, s.w)).collect();
+            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).map(|r| resample(&r[cut..rd.bins - cut], s.w)).collect();
             let mut px = vec![SCOPE; s.w * s.h];
             let mut col = vec![0f32; gates];
             for x in 0..s.w {
                 for (c, l) in col.iter_mut().zip(&lines) {
                     *c = l[x];
                 }
-                for (y, d) in resample(&col, s.h).into_iter().enumerate() {
+                // The few HPRF gates are blocks, because there is nothing between them.
+                let rows = if few { (0..s.h).map(|y| col[y * gates / s.h]).collect() } else { resample(&col, s.h) };
+                for (y, d) in rows.into_iter().enumerate() {
                     px[(s.h - 1 - y) * s.w + x] = self.colour(d, 0.0, 48.0);
                 }
             }
@@ -1089,13 +1097,19 @@ impl App {
             self.rd_seen = Some((rd.clone(), s.w, s.h, self.gain));
         }
         self.pics[1].draw(&s.painter(), s.plot);
-        let half = w.prf() / 2e3;
-        let bin = w.prf() / w.pulses as f64;
         let top = gates as f64 * w.gate_m() / NM;
         let (ax, ay) = (s.x(-half, half), s.y(0.0, top));
         s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
         s.y_ticks(ay, &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
         let p = s.painter();
+        if few {
+            for g in 1..gates {
+                p.hline(s.plot.x_range(), ay.at(g as f64 * w.gate_m() / NM), Stroke::new(1.0, GRID));
+            }
+            // The receiver is off during the pulse.
+            let y = ay.at(w.tx as f64 / 2.0 * w.gate_m() / NM);
+            p.text(pos2(s.plot.min.x + 8.0, y), Align2::LEFT_CENTER, "transmitter on", font(10.5), MUTED);
+        }
         let spot = |range: f64, rel: f64| {
             // The picture shows gate and filter n from n to n + 1.
             let f = (circ(2.0 * rel / v.hw.lambda, w.prf()) + bin / 2.0) / 1e3;
@@ -1367,7 +1381,9 @@ impl eframe::App for App {
             self.view = Some(v);
             self.video.copy_from_slice(&self.sh.video.lock().unwrap());
         }
-        let key = (self.shown(), self.c.scale.to_bits());
+        // The HPRF axis changes with the band also.
+        let span = self.view.as_ref().map_or(0.0, |v| v.wf_span);
+        let key = (self.shown(), self.c.scale.to_bits(), span.to_bits());
         if key != self.wf_mode {
             // The axis changes: start the waterfall again.
             self.wf_mode = key;

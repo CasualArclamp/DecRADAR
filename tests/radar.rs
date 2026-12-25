@@ -546,7 +546,7 @@ fn box_corrects_a_lock_on_a_blade_line() {
         run(&mut e, 10.0);
         let l = e.world.look(&e.world.targets[0]);
         e.command(Cmd::Lock(l.az, l.range));
-        run(&mut e, 3.0);
+        run(&mut e, 8.0);
         let error = |e: &Engine| {
             let (s, l) = (e.stt.expect("lock"), e.world.look(&e.world.targets[0]));
             (s.closure - l.closure, s.range - l.range)
@@ -555,7 +555,8 @@ fn box_corrects_a_lock_on_a_blade_line() {
         if error(&e).0.abs() < 3.0 {
             e.stt.as_mut().unwrap().closure += lines * jem * e.hw.lambda / 2.0;
         }
-        run(&mut e, 3.0);
+        // Before the radar corrects it by itself.
+        run(&mut e, 0.05);
         let wrong = error(&e);
         let (b, _) = box_on(&e, 0).unwrap();
         e.command(Cmd::Pick(b));
@@ -700,4 +701,64 @@ fn scan_centre() {
         let from = decradar::dsp::wrap(e.view(0.0).az - middle.to_radians()).to_degrees();
         assert!(from.abs() < scan + 4.0);
     }
+}
+
+/// The radar finds a lock on a blade line and moves it to the body line. A correct lock stays.
+#[test]
+fn lock_finds_the_body_line() {
+    let g = Platform::Ground;
+    let sets = [(Mode::Hprf, Band::S, 6.0, 1.0), (Mode::Hprf, Band::C, 2.5, -1.0), (Mode::Mprf, Band::S, 6.0, 1.0), (Mode::Mprf, Band::C, 2.5, 2.0), (Mode::Mprf, Band::X, 1.8, 1.0), (Mode::Hprf, Band::X, 1.8, 0.0), (Mode::Mprf, Band::C, 2.5, 0.0)];
+    std::thread::scope(|s| {
+        for (i, (mode, band, size, lines)) in sets.into_iter().enumerate() {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: g, antenna: Antenna::new(g, band, size), scan: 20.0, bars: 1, tilt: 6.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, i as u64);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
+                (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
+                let jem = t.jem;
+                run(&mut e, 10.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                run(&mut e, 5.0);
+                let error = |e: &Engine| e.stt.expect("lock").closure - e.world.look(&e.world.targets[0]).closure;
+                let start = error(&e);
+                e.stt.as_mut().unwrap().closure += lines * jem * e.hw.lambda / 2.0;
+                let (from, mut wrong) = (e.world.time, 0.0f64);
+                while e.world.time < from + 10.0 {
+                    e.step();
+                    if error(&e).abs() > 5.0 {
+                        wrong = e.world.time - from;
+                    }
+                }
+                println!("{mode:?} {band:?} line {lines}: start {start:.1} m/s, wrong for {wrong:.1} s, end {:.1} m/s", error(&e));
+                assert!(start.abs() < 3.0 && error(&e).abs() < 3.0 && wrong < 4.0);
+                assert!(lines != 0.0 || wrong == 0.0);
+            });
+        }
+    });
+}
+
+/// Strong ground near the radar makes no plots in the Doppler modes.
+#[test]
+fn near_ground_makes_no_plots() {
+    use decradar::world::Feed;
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (mode, band, size) in [(Mode::Mprf, Band::S, 6.0), (Mode::Lprf, Band::S, 6.0), (Mode::Mprf, Band::C, 2.5), (Mode::Hprf, Band::S, 6.0)] {
+            s.spawn(move || {
+                let antenna = Antenna { feed: Feed::Pencil, ..Antenna::new(g, band, size) };
+                let mut c = Controls { mode, platform: g, antenna, scan: 60.0, bars: 1, tilt: 4.5, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, 3);
+                run(&mut e, 20.0);
+                let v = e.view(0.0);
+                let near = v.plots.iter().filter(|p| p.range.is_some_and(|r| r < 4.0 * NM)).count();
+                println!("{mode:?} {band:?}: {near} of {} plots are near, {} tracks", v.plots.len(), v.tracks.len());
+                assert!(near <= 3);
+            });
+        }
+    });
 }

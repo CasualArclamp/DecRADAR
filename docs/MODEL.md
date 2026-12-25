@@ -84,3 +84,12 @@ the acceleration need more torque than it has at that speed.
 - For the airborne radar, the clutter samples of two CPIs are independent. Real ground clutter stays
   the same for longer. The HPRF ramps of the ground radar have this limit also.
 - Pulse mode can lose a target in front of strong clutter. This is correct for this mode.
+
+## Strong ground and engine lines
+
+The ground near the radar is up to 120 dB above the noise, and some of it leaks into all Doppler
+filters of its gate. In MPRF and LPRF, an echo must be stronger than the ground in its gate minus
+78 dB. This removes the false plots near the radar.
+
+On an engine blade line, the Doppler speed does not agree with the change of the range. The radar
+moves the lock when 12 CPIs show a line that is 7 dB stronger and agrees better with the range.

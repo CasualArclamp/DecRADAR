@@ -206,6 +206,8 @@ pub struct Stt {
     slip: f64,
     /// Move the lock to the echo in this box. The number counts the CPIs without an echo.
     pick: Option<(Box2, u32)>,
+    /// CPIs that show a stronger line of the same target at the correct speed.
+    votes: u32,
 }
 
 /// Range errors in some CPIs, in gates. Each PRF folds them in a different way.
@@ -237,7 +239,7 @@ impl Stt {
     /// The same track after a change of the mode.
     fn changed(self, from: Mode, to: Mode) -> Self {
         let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
-        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, ..self }
+        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, votes: 0, ..self }
     }
     pub fn locked(&self) -> bool {
         self.good >= 5
@@ -721,6 +723,7 @@ impl Engine {
             lag: (0.0, 0),
             slip: 0.0,
             pick: None,
+            votes: 0,
         }
     }
 
@@ -891,6 +894,9 @@ impl Engine {
         // above the clutter and farther away, so it moves up more and stays clear.
         let reach = if self.ctl.platform == Platform::Ground { 45e3 } else { 90e3 };
         let high = notch + w.ramp * 2.0 * reach / C;
+        // Very strong ground near the radar leaks into all filters of its gate. The leak is 80 to
+        // 115 dB below the ground, so an echo must be stronger. HPRF folds all ranges together.
+        let leak: Vec<f32> = power.chunks_exact(n).map(|r| if ng < 40 { 0.0 } else { LEAK * r.iter().copied().fold(0.0, f32::max) }).collect();
         for k in 0..n {
             let f = circ(k as f64 * bin, w.prf());
             if f > -notch && f < high {
@@ -899,7 +905,7 @@ impl Engine {
             let at = |g: usize, k: usize| power[(g % ng) * n + k % n];
             for g in w.tx..ng {
                 let p = power[g * n + k];
-                if p < 12.0 || p < at(g, k + 1) || p <= at(g, k + n - 1) {
+                if p < leak[g].max(12.0) || p < at(g, k + 1) || p <= at(g, k + n - 1) {
                     continue;
                 }
                 if (g > w.tx && p < at(g - 1, k)) || (g + 1 < ng && p <= at(g + 1, k)) {
@@ -1248,7 +1254,7 @@ impl Engine {
             let line: Vec<f32> =
                 (0..n).map(|k| db(gates.iter().map(|&g| power[g * n + (k + n / 2) % n]).fold(0.0, f32::max))).collect();
             // One fixed frequency axis for all PRFs of the mode.
-            let span = span(self.mode(), self.ctl.scale);
+            let span = span(self.mode(), self.ctl.scale, self.hw.lambda);
             // A wider PRF is cut at the two sides, a narrower one leaves empty sides.
             let cut = ((1.0 - span / w.prf()).max(0.0) * n as f64 / 2.0) as usize;
             let wide = ((w.prf() / span * ROW as f64) as usize).clamp(8, ROW);
@@ -1562,13 +1568,14 @@ impl Engine {
         let mode = self.mode();
         let pulse = mode == Mode::Pulse;
         let bin = w.prf() / n as f64;
+        let middle = (b.doppler.0 + b.doppler.1) / 2.0;
         let mut best: Option<Det> = None;
         for g in (b.gates.0.round().max(w.tx as f64) as usize)..=(b.gates.1.round().clamp(0.0, ng as f64 - 1.0) as usize) {
             for k in 0..if pulse { 1 } else { n } {
                 let f = circ(k as f64 * bin, w.prf());
                 let p = power[if pulse { g } else { g * n + k }];
                 let least = if pulse { 1.8 } else { 11.0 };
-                if p < least || best.is_some_and(|d| p <= d.p) || !pulse && (f.abs() < notch || f < b.doppler.0 || f > b.doppler.1) {
+                if p < least || best.is_some_and(|d| p <= d.p) || !pulse && (f.abs() < notch || circ(f - middle, w.prf()).abs() > (b.doppler.1 - b.doppler.0) / 2.0) {
                     continue;
                 }
                 let d = if pulse { Det { g: g as f64, f: 0.0, p, daz: 0.0, del: 0.0 } } else { Det { p, ..self.measure(&w, sp, power, g, k) } };
@@ -1607,7 +1614,7 @@ impl Engine {
         let (az_rate, el_rate) = if same { (s.az_rate, s.el_rate) } else { (0.0, 0.0) };
         // The place on the map is exact, so the gates are small from the start.
         let good = if matches!(mode, Mode::Hprf | Mode::Mprf) { 5 } else { 0 };
-        self.say("LOCK ON THE BOX");
+        self.say(if b.doppler.1 - b.doppler.0 < 8.5 * bin && !pulse { "LOCK ON THE BODY LINE" } else { "LOCK ON THE BOX" });
         Stt { az_rate, el_rate, narrow: s.narrow, snr_db: db(d.p), good, fresh: good, wave: Some(w), ..self.stt_new(range, closure, az, el) }
     }
 
@@ -1770,6 +1777,27 @@ impl Engine {
                 s.closure += gain(0.04) * (f * self.hw.lambda / 2.0 + cpi.vm - s.closure);
                 if !acquiring {
                     s.slip += gain(0.4) * (a * e / dt - s.slip);
+                    // On an engine blade line the Doppler does not agree with the range rate. The
+                    // body line is stronger, and it agrees. Move there after some CPIs.
+                    let rate = s.closure - s.slip;
+                    let gate = (d.g.round() as usize).clamp(w.tx, ng - 1);
+                    let line = &power[gate * n..(gate + 1) * n];
+                    let far = |k: usize| {
+                        let f = circ(k as f64 * bin, w.prf());
+                        f.abs() > notch && circ(f - d.f, w.prf()).abs() > 6.0 * bin
+                    };
+                    let body = (0..n).filter(|&k| far(k)).max_by(|&a, &b| line[a].total_cmp(&line[b])).filter(|&k| line[k] > 5.0 * d.p);
+                    let better = body.map(|k| circ(k as f64 * bin, w.prf())).filter(|f| {
+                        let fold = w.prf() * self.hw.lambda / 2.0;
+                        let miss = circ(f * self.hw.lambda / 2.0 + cpi.vm - rate, fold);
+                        s.fresh > 40 && miss.abs() < 0.5 * s.slip.abs()
+                    });
+                    s.votes = if better.is_some() { s.votes + 1 } else { s.votes.saturating_sub(1) };
+                    if let Some(f) = better.filter(|_| s.votes >= 12) {
+                        s.votes = 0;
+                        let g = gate as f64;
+                        s.pick = Some((Box2 { wave: w, az: s.az, gates: (g - 3.0, g + 3.0), doppler: (f - 4.0 * bin, f + 4.0 * bin) }, 0));
+                    }
                 }
             }
             // A wrong speed makes a constant range error. MPRF folds the speed, so correct it by
@@ -1863,7 +1891,7 @@ impl Engine {
             message: if self.world.time - self.message.1 < 4.0 { self.message.0.clone() } else { String::new() },
             dets: self.dets,
             load,
-            wf_span: span(self.mode(), self.ctl.scale),
+            wf_span: span(self.mode(), self.ctl.scale, self.hw.lambda),
             own: self.world.own,
             own_vel: [0.0, self.world.own_speed, 0.0],
             dish: self.dish,
@@ -1872,11 +1900,22 @@ impl Engine {
     }
 }
 
+/// Level of the ground that leaks into other filters: -78 dB.
+const LEAK: f32 = 1.6e-8;
+
+/// HPRF displays show the speeds to 1200 kt on each side of the ground, m/s.
+const V_SHOW: f64 = 620.0;
+
+/// Full width of the Doppler displays in HPRF, Hz.
+pub fn hprf_span(lambda: f64) -> f64 {
+    (4.0 * V_SHOW / lambda).min(186e3)
+}
+
 /// Full width of the Doppler waterfall, Hz. MPRF: the highest PRF. The other modes: the
 /// lowest one, so that the PRF changes do not show at the sides.
-pub fn span(mode: Mode, scale: f64) -> f64 {
+pub fn span(mode: Mode, scale: f64, lambda: f64) -> f64 {
     match mode {
-        Mode::Hprf => 186e3,
+        Mode::Hprf => hprf_span(lambda),
         Mode::Mprf => 1e6 / wave::MPRF_GATES[0] as f64,
         _ => wave::dwell(mode, scale, 1)[0].prf(),
     }
