@@ -102,8 +102,8 @@ fn strip_focuses_in_l_band() {
 
 #[test]
 fn spotlight_puts_reflectors_at_their_place() {
-    assert!(reflectors(Band::X, Setup { kind: Type::Spot, res: 1.0, ..Setup::default() }, 3.6) >= 2);
     let p = test_points(0.0)[2].pos;
+    assert!(reflectors(Band::X, Setup { kind: Type::Spot, res: 1.0, spot: Some((p[0], p[1])), ..Setup::default() }, 3.6) >= 2);
     assert!(reflectors(Band::Ku, Setup { kind: Type::Spot, res: 0.3, spot: Some((p[0], p[1])), ..Setup::default() }, 6.0) >= 1);
 }
 

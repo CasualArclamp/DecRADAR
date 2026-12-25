@@ -109,7 +109,8 @@ ground dish to the airborne radar.
 | `DBS` | A fast and coarse map in front of the aircraft, ±60°. It has no fine detail at the nose |
 
 - Click a place on the image or on the map to make a spotlight image of it. `Strip` or `Esc` goes back.
-- `Next place` selects the next airfield, town, depot or lake in front of the aircraft.
+- `Next place` selects the next airfield, town, depot, lake or ship at anchor in front of the aircraft.
+- Some airfields are airports with airliners, and others are air bases with bombers, fighters and helicopters.
 - `Look` selects the land at the right or the sea at the left. The flight is always to the north.
 - `Looks` averages some images. More looks make less grain.
 - `Gain` in the `View` tab makes the image brighter.
@@ -199,5 +200,5 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
 `--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
-`--sar strip`, `spot` or `dbs` starts a ground map, with `--res`, `--range`, `--looks` and `--left`.
+`--sar strip`, `spot` or `dbs` starts a ground map, with `--res`, `--range`, `--looks`, `--left` and `--place`.
 The selection screen opens only when there are no radar options.

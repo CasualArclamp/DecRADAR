@@ -35,6 +35,7 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 
 - [docs/USAGE.md](docs/USAGE.md): the window, the keys and the command line.
 - [docs/MODEL.md](docs/MODEL.md): the radar model and its limits.
+- [docs/CREDITS.md](docs/CREDITS.md): the authors of the 3D models.
 
 ## Licence
 

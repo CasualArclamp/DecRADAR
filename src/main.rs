@@ -37,6 +37,7 @@ Options:
   --range N          SAR range in nautical miles, 5 to 40
   --looks N          strip map looks, 1 to 4
   --left             SAR looks to the left (the sea)
+  --place X,Y        place of the spotlight image, metres east and north of the start
   --mti              Pulse mode: subtract the last scan from the B-scope
   --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
@@ -143,6 +144,11 @@ fn parse() -> Result<Args, String> {
             "--range" => c.sar.range = num::<f64>(val()?)?.clamp(5.0, 40.0),
             "--looks" => c.sar.looks = num::<usize>(val()?)?.clamp(1, 4),
             "--left" => c.sar.right = false,
+            "--place" => {
+                let v = val()?;
+                let (x, y) = v.split_once(',').ok_or("--place needs X,Y")?;
+                c.sar.spot = Some((num(x.into())?, num(y.into())?));
+            }
             "--tab" => {
                 let v = val()?;
                 a.opt.tab = Tab::ALL.iter().find(|t| t.1.eq_ignore_ascii_case(&v)).ok_or(format!("unknown tab '{v}'"))?.0;

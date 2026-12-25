@@ -151,6 +151,10 @@ gives the brightness, the shadows and the random phase.
 - Beam sharpening: an FFT of 64 pulses divides the beam into narrow parts. Near the nose, all parts have
   the same Doppler, so the radar shows the beam with no division.
 
+The planes, the buildings and the ships at anchor are height maps of 3D models, with cells of 0.15 to 0.4 m
+(`tools/models.py`). Smooth skin is dark, and edges and small parts are bright. A height map has no space
+below a wing, so no echo comes from there, and the shadow of a wing goes down to the ground.
+
 Objects that move go into the samples pulse by pulse, with their true range. Their wrong place in the image
 comes from their Doppler, and the program does not draw it. Noise comes from the radar equation, so a small
 antenna, a high band or a long range makes a darker and noisier image. The finest strip detail is half of
