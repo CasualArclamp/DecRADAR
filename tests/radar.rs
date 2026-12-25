@@ -762,3 +762,38 @@ fn near_ground_makes_no_plots() {
         }
     });
 }
+
+/// LPRF measures the speed from the Doppler, also when it repeats each 15 kt. The PRF does not jump.
+#[test]
+fn lprf_measures_the_speed() {
+    let g = Platform::Ground;
+    std::thread::scope(|s| {
+        for (band, size, seed) in [(Band::Ka, 2.0, 3), (Band::Ka, 2.0, 4), (Band::X, 1.8, 5), (Band::C, 2.5, 6), (Band::S, 6.0, 7)] {
+            s.spawn(move || {
+                let mut c = Controls { mode: Mode::Lprf, platform: g, antenna: Antenna::new(g, band, size), scenario: Scenario::LookDown, scale: 40.0, scan: 20.0, centre: 10.0, bars: 2, tilt: 1.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, seed);
+                run(&mut e, 12.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                let from = e.world.time;
+                let (mut wrong, mut changes, mut last) = (0.0, 0, None);
+                while e.world.time < from + 14.0 {
+                    e.step();
+                    let now = e.world.time - from;
+                    let s = e.stt.unwrap_or_else(|| panic!("{band:?}: lost after {now:.1} s"));
+                    let l = e.world.look(&e.world.targets[0]);
+                    if (s.closure - l.closure).abs() > 1.0 || !s.locked() {
+                        wrong = now;
+                    }
+                    let gates = e.view(0.0).wave.gates;
+                    changes += usize::from(now > 7.0 && last.is_some_and(|g| g != gates));
+                    last = Some(gates);
+                }
+                let (s, l) = (e.stt.unwrap(), e.world.look(&e.world.targets[0]));
+                println!("{band:?} {size} m: speed correct after {wrong:.1} s, then {changes} PRF changes, range error {:.0} m", s.range - l.range);
+                assert!(wrong < 7.0 && changes <= 1 && (s.range - l.range).abs() < 60.0);
+            });
+        }
+    });
+}

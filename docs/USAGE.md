@@ -27,7 +27,7 @@ again, and the first targets are nearer for a radar with a short range.
 | Display | Contents |
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
-| RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. Pulse mode shows an A-scope here. |
+| RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. Pulse mode shows an A-scope here. |
 | HEIGHT | Height against range. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
 

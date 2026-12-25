@@ -206,8 +206,48 @@ pub struct Stt {
     slip: f64,
     /// Move the lock to the echo in this box. The number counts the CPIs without an echo.
     pick: Option<(Box2, u32)>,
+    /// LPRF: the speed comes from the Doppler. Before that, it comes from the range.
+    doppler: bool,
+    /// LPRF: the Doppler was not at the expected place in this number of CPIs.
+    off: u32,
+    fit: Fit,
+    /// LPRF: do not change the PRF before this time.
+    keep: f64,
+    /// How far the target can be from the start range, m. An old LPRF plot has no speed.
+    blur: f64,
     /// CPIs that show a stronger line of the same target at the correct speed.
     votes: u32,
+}
+
+/// LPRF: a straight line through the measured ranges, relative to the range from the Doppler speed.
+/// Its slope shows if the Doppler is in the wrong fold.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fit {
+    /// Range from the Doppler speed only, relative to the start, m.
+    range: f64,
+    time: f64,
+    start: f64,
+    /// Sums of 1, t, y, t*t, t*y, y*y.
+    sum: [f64; 6],
+}
+
+impl Fit {
+    fn add(&mut self, measured: f64) {
+        if self.sum[0] == 0.0 {
+            (self.start, self.range, self.time) = (measured, 0.0, 0.0);
+        }
+        let (t, y) = (self.time, measured - self.start - self.range);
+        for (s, v) in self.sum.iter_mut().zip([1.0, t, y, t * t, t * y, y * y]) {
+            *s += v;
+        }
+    }
+
+    /// Slope and its standard error, m/s.
+    fn slope(&self) -> (f64, f64) {
+        let [n, t, y, tt, ty, yy] = self.sum;
+        let (vt, vy, c) = (tt - t * t / n, yy - y * y / n, ty - t * y / n);
+        (c / vt, ((vy - c * c / vt).max(0.0) / (n - 2.0) / vt).sqrt())
+    }
 }
 
 /// Range errors in some CPIs, in gates. Each PRF folds them in a different way.
@@ -239,7 +279,9 @@ impl Stt {
     /// The same track after a change of the mode.
     fn changed(self, from: Mode, to: Mode) -> Self {
         let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
-        Self { wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, votes: 0, ..self }
+        // HPRF and MPRF measure the speed well, and LPRF continues with it.
+        let doppler = matches!(from, Mode::Hprf | Mode::Mprf) && self.locked();
+        Self { doppler, off: 0, fit: Fit::default(), wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, votes: 0, ..self }
     }
     pub fn locked(&self) -> bool {
         self.good >= 5
@@ -571,8 +613,9 @@ impl Engine {
                     let (Some(r), true) = (p.range, self.world.time - p.time < 1.2 * self.frame_s) else { continue };
                     let q = d(p.az, r);
                     if best.as_ref().is_none_or(|b| q < b.0) {
-                        let vc = p.closure.unwrap_or(0.0);
-                        best = Some((q, self.stt_new(r - vc * (self.world.time - p.time), vc, p.az, p.el)));
+                        let (vc, age) = (p.closure.unwrap_or(0.0), self.world.time - p.time);
+                        let blur = if p.closure.is_some() || pulse { 0.0 } else { 350.0 * age };
+                        best = Some((q, Stt { blur, ..self.stt_new(r - vc * age, vc, p.az, p.el) }));
                     }
                 }
                 if pulse && best.as_ref().is_none_or(|b| b.0 > 1.0) {
@@ -724,6 +767,11 @@ impl Engine {
             slip: 0.0,
             pick: None,
             votes: 0,
+            doppler: false,
+            off: 0,
+            fit: Fit::default(),
+            keep: 0.0,
+            blur: 0.0,
         }
     }
 
@@ -1042,6 +1090,14 @@ impl Engine {
                     // Every seventh CPI has the FM slope: it shows the ambiguity number.
                     (Wave { ramp: wave::RAMP, ..w }, wrap(s.az), s.el, 1)
                 } else {
+                    let mut w = w;
+                    if let Some(now) = s.wave.filter(|_| self.mode() == Mode::Lprf && self.world.time < s.keep) {
+                        w = now;
+                    } else if self.mode() == Mode::Lprf && s.coast > 0.25 {
+                        // No echo: it can be in the notch of this PRF, so try the two in turn.
+                        let low = wave::dwell(Mode::Lprf, self.ctl.scale, 0)[0].gates;
+                        w.gates = [low + low / 9, low][(s.coast / 0.25) as usize % 2];
+                    }
                     (w, wrap(s.az), s.el, 0)
                 }
             }
@@ -1650,6 +1706,9 @@ impl Engine {
         } else if mode == Mode::Pulse && acquiring {
             // Wide for the first echo only, or the gate walks along the ground to the radar.
             if s.good == 0 { 6.0 } else { 1.6 }
+        } else if mode == Mode::Lprf && s.good == 0 {
+            // The dish also needs time to turn to an old plot.
+            10.0 + (s.blur + if s.blur > 0.0 { 350.0 * (self.world.time - s.since) } else { 0.0 }) / w.gate_m()
         } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else { 1.6 + 2.0 * s.coast };
         // Pointing error of the dish: the monopulse angle is relative to the beam.
         let miss = (wrap(beam.0 - s.az), beam.1 - s.el);
@@ -1689,7 +1748,7 @@ impl Engine {
                 _ => 2.0 * bin + 2.0 * (2.0 + 25.0 * s.coast) / self.hw.lambda,
             };
             let mut top = 0.0;
-            let least = if acquiring || mode == Mode::Lprf { 11.0 } else { 18.0 };
+            let least = if s.good == 0 && mode == Mode::Lprf { 16.0 } else if acquiring || mode == Mode::Lprf { 11.0 } else { 18.0 };
             for gi in w.tx..ng {
                 if circ(gi as f64 - g, ng as f64).abs() > reach {
                     continue;
@@ -1726,6 +1785,12 @@ impl Engine {
         let hit = hit.filter(|_| there);
         // Move the prediction to the end of the CPI, then correct it.
         s.range -= s.closure * dt;
+        // Until the Doppler is in use, the line shows the full speed.
+        s.fit.range -= if s.doppler { s.closure * dt } else { 0.0 };
+        s.fit.time += dt;
+        if s.coast > 0.5 {
+            s.fit = Fit::default();
+        }
         s.az = wrap(s.az + s.az_rate * dt);
         s.el += s.el_rate * dt;
         let gain = |t: f64| 1.0 - (-dt / t).exp();
@@ -1764,14 +1829,54 @@ impl Engine {
             let e = circ(d.g - g, ng as f64) * w.gate_m();
             let a = gain(if hprf { 0.4 } else { 0.12 });
             s.range += a * e;
-            if mode == Mode::Pulse && acquiring {
+            if acquiring && (mode == Mode::Pulse || mode == Mode::Lprf && s.good == 0) {
                 // Go directly to the echo: the first error is not a speed.
                 if s.good == 0 {
                     s.range += (1.0 - a) * e;
                 }
-            } else if matches!(mode, Mode::Pulse | Mode::Lprf) {
+            } else if mode == Mode::Pulse || mode == Mode::Lprf && !s.doppler {
                 let a = gain(0.5);
                 s.closure -= a * a * e / dt;
+                if mode == Mode::Lprf {
+                    s.fit.add(s.range + (1.0 - a) * e);
+                    let (slope, error) = s.fit.slope();
+                    // Good enough for the fold of the lower bands. Later fits correct the others.
+                    if s.fit.time > 0.7 && error < 12.0 || s.fit.time > 3.0 {
+                        s.closure = -slope;
+                        (s.doppler, s.off, s.fit) = (true, 99, Fit::default());
+                    }
+                }
+            } else if mode == Mode::Lprf {
+                // The Doppler gives the exact speed in its fold. The range shows the fold.
+                let miss = circ(d.f - fp, w.prf());
+                // The body line can be in the notch. Then this gate has a strong echo there that the
+                // gates around it do not have. The other PRF moves the body line out.
+                let still = |g: usize| (0..n).filter(|&k| circ(k as f64 * bin, w.prf()).abs() < notch).map(|k| power[g * n + k]).fold(0.0, f32::max);
+                let gate = (d.g.round() as usize).clamp(w.tx, ng - 1);
+                let around = (4..9).flat_map(|i| [gate.saturating_sub(i).max(w.tx), (gate + i).min(ng - 1)]).map(still).fold(0.0, f32::max);
+                let hidden = still(gate) > 5.0 * d.p.max(5.0 * around);
+                if hidden && self.world.time > s.keep {
+                    let low = wave::dwell(mode, self.ctl.scale, 0)[0].gates;
+                    s.wave = Some(Wave { gates: if ng == low { low + low / 9 } else { low }, ..w });
+                    (s.keep, s.off) = (self.world.time + 0.3, 99);
+                } else if hidden {
+                    s.off = 99;
+                } else if miss.abs() < 4.0 * bin || s.off > 15 {
+                    let k = if s.off > 15 { 1.0 } else { gain(0.04) };
+                    s.closure += k * miss * self.hw.lambda / 2.0;
+                    s.off = 0;
+                } else {
+                    s.off += 1;
+                }
+                s.fit.add(s.range + (1.0 - a) * e);
+                if s.fit.time > 3.0 {
+                    let (slope, error) = s.fit.slope();
+                    let fold = w.prf() * self.hw.lambda / 2.0;
+                    if error < fold / 5.0 {
+                        s.closure -= (slope / fold).round() * fold;
+                    }
+                    s.fit = Fit::default();
+                }
             } else {
                 let f = fp + circ(d.f - fp, w.prf());
                 s.closure += gain(0.04) * (f * self.hw.lambda / 2.0 + cpi.vm - s.closure);

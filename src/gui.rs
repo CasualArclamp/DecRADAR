@@ -130,7 +130,9 @@ struct App {
     owed: f32,
     wf_mode: (Mode, u64, u64),
     pics: [Picture; 3],
-    rd_seen: Option<(Arc<RdMap>, usize, usize, f32)>,
+    rd_seen: Option<(Arc<RdMap>, usize, usize, f32, usize)>,
+    /// LPRF lock: the middle of the ranges on the map, nm.
+    rd_middle: Option<f64>,
     /// The mouse draws a box on the range-Doppler map: its map, beam azimuth, first corner and
     /// last corner.
     boxing: Option<(Option<Arc<RdMap>>, f64, egui::Pos2, egui::Pos2)>,
@@ -354,6 +356,7 @@ impl App {
             wf_mode: (opt.controls.mode, 0, 0),
             pics: Default::default(),
             rd_seen: None,
+            rd_middle: None,
             boxing: None,
             select: opt.select,
             held: false,
@@ -1069,20 +1072,37 @@ impl App {
             return;
         };
         let w = rd.wave;
-        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}folded nm / kHz · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, rd.gates, rd.bins));
+        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}{} · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, if rd.gates > 200 { "nm / folded kHz" } else { "folded nm / kHz" }, rd.gates, rd.bins));
         // Low PRF: only the gates of the range scale.
         let gates = if rd.gates > 200 { ((self.c.scale * NM / w.gate_m()) as usize).min(rd.gates) } else { rd.gates };
+        // LPRF lock: 10 nm around the target. The window moves when the target is 2 nm from its
+        // middle, and it stands still while the mouse draws a box.
+        let low = rd.gates > 200;
+        if self.boxing.is_none() {
+            let r = v.stt.filter(|_| low).map(|t| t.range / NM);
+            let far = |r: f64| self.rd_middle.is_none_or(|m| (m - r).abs() > 2.0);
+            self.rd_middle = r.map(|r| if far(r) { r.round() } else { self.rd_middle.unwrap_or(r) });
+        }
+        let (first, gates) = match self.rd_middle.filter(|_| low) {
+            Some(m) => {
+                let gate = |nm: f64| (nm * NM / w.gate_m()).round().max(0.0) as usize;
+                let wide = gate(10.0).min(gates);
+                let a = gate(m - 5.0).min(gates - wide);
+                (a, a + wide)
+            }
+            None => (0, gates),
+        };
         // HPRF: a wide PRF and slow targets, so show only the speeds that a target can have.
         let few = rd.gates < 40;
         let bin = w.prf() / w.pulses as f64;
         let half = if few { (hprf_span(v.hw.lambda) / 2.0).min(w.prf() / 2.0) } else { w.prf() / 2.0 };
         let cut = rd.bins / 2 - ((half / bin).round() as usize).clamp(8, rd.bins / 2);
         let half = (rd.bins / 2 - cut) as f64 * bin / 1e3;
-        let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g)| Arc::ptr_eq(m, &rd) && (*a, *b, *g) == (s.w, s.h, self.gain));
+        let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g, f)| Arc::ptr_eq(m, &rd) && (*a, *b, *g, *f) == (s.w, s.h, self.gain, first));
         if !old {
-            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).map(|r| resample(&r[cut..rd.bins - cut], s.w)).collect();
+            let lines: Vec<Vec<f32>> = rd.db.chunks_exact(rd.bins).take(gates).skip(first).map(|r| resample(&r[cut..rd.bins - cut], s.w)).collect();
             let mut px = vec![SCOPE; s.w * s.h];
-            let mut col = vec![0f32; gates];
+            let mut col = vec![0f32; gates - first];
             for x in 0..s.w {
                 for (c, l) in col.iter_mut().zip(&lines) {
                     *c = l[x];
@@ -1094,13 +1114,13 @@ impl App {
                 }
             }
             self.pics[1].set(ui, "rd", s.w, s.h, px);
-            self.rd_seen = Some((rd.clone(), s.w, s.h, self.gain));
+            self.rd_seen = Some((rd.clone(), s.w, s.h, self.gain, first));
         }
         self.pics[1].draw(&s.painter(), s.plot);
-        let top = gates as f64 * w.gate_m() / NM;
-        let (ax, ay) = (s.x(-half, half), s.y(0.0, top));
+        let (bottom, top) = (first as f64 * w.gate_m() / NM, gates as f64 * w.gate_m() / NM);
+        let (ax, ay) = (s.x(-half, half), s.y(bottom, top));
         s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
-        s.y_ticks(ay, &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
+        s.y_ticks(ay, &even(bottom, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
         let p = s.painter();
         if few {
             for g in 1..gates {

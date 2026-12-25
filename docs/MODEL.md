@@ -93,3 +93,10 @@ filters of its gate. In MPRF and LPRF, an echo must be stronger than the ground 
 
 On an engine blade line, the Doppler speed does not agree with the change of the range. The radar
 moves the lock when 12 CPIs show a line that is 7 dB stronger and agrees better with the range.
+
+## Speed in LPRF
+
+In LPRF, the Doppler repeats many times, for example each 15.6 kt in Ka band at 1.9 kHz. The change of
+the range shows which repetition is correct, and the Doppler gives the exact speed in it. A line fit
+through the ranges checks this each 3 seconds. The radar needs a correct speed to select a PRF that
+keeps the echo out of the ground.
