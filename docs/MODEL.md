@@ -10,7 +10,7 @@ result is the same, and the calculation is much smaller. These effects are in th
 - the echo phase from the true range, thus the Doppler shift and its folds;
 - the range folds, and the loss while the transmitter is on (eclipse);
 - lines from the engine blades at the nose and the tail;
-- receiver noise in the sum channel and in the two monopulse channels.
+- receiver noise in the sum channel, in the two monopulse channels and in the guard channel.
 
 ## Clutter
 
@@ -137,8 +137,12 @@ keeps the echo out of the ground.
 The monopulse antenna compares two beams that point half a beam width to each side of the axis. Their
 difference is zero on the axis, has a peak near 0.5 beam widths and falls at the edge of the beam. The
 ratio of difference and sum is a `tanh` curve. The receiver uses a calibration curve to get the angle, so
-noise makes a larger angle error at the edge of the beam than on the axis. In the sidelobes, the ratio
-stays high and does not change its sign, so the radar rejects those echoes.
+noise makes a larger angle error at the edge of the beam than on the axis. In each sidelobe, the ratio
+goes through zero and changes its sign, so a sidelobe echo can look like an echo on the axis.
+
+A guard channel solves this. It has a small horn antenna with a gain 4 dB above the sidelobes. An echo
+that is stronger in the guard channel than in the sum channel came through a sidelobe, and the radar
+rejects it (sidelobe blanking). The patterns have no deep nulls between the lobes.
 
 ![Sum and difference patterns](monopulse.png)
 
@@ -199,6 +203,14 @@ strip or a spotlight image and GMTI use the same pulses, but the program makes t
 The PRF is correct for the speeds, and the program does not show the echoes from beyond the clear range.
 
 The scene is only for SAR and the map. The clutter of the other modes uses the patches in "Clutter".
+GMTI knows the height of the ground from a terrain map. Without it, a fixed object on a hill looks like an
+object that moves.
+
+In a spotlight image, GMTI also corrects the objects that move. The program removes the measured motion
+from the raw samples and tries near values of the speed, and keeps the sharpest result. The object is then
+compact. The program takes it out of the raw samples and puts it at its true place. A strip image has no
+such correction.
+
 The aircraft flies exactly straight, so there is no motion error and no autofocus.
 
 ## Type of the target

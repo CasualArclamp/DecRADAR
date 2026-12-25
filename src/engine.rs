@@ -51,6 +51,8 @@ pub struct Controls {
     pub alt: f64,
     pub speed: f64,
     pub clutter: bool,
+    /// Remove echoes that are stronger in the guard channel.
+    pub guard: bool,
     /// The ground map modes, airborne radar only.
     pub sar: sar::Setup,
     /// Stepper drives of the dish, ground radar only.
@@ -130,6 +132,7 @@ impl Default for Controls {
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
+            guard: true,
             sar: sar::Setup::default(),
             drive: Drive::default(),
             paused: false,
@@ -367,6 +370,8 @@ struct Det {
     p: f32,
     daz: f64,
     del: f64,
+    /// The guard channel is stronger: the echo came through a sidelobe.
+    side: bool,
 }
 
 pub struct RdMap {
@@ -611,7 +616,8 @@ pub struct Engine {
 
 struct Cpi {
     wave: Wave,
-    ch: [Vec<C32>; 3],
+    /// Sum, azimuth difference, elevation difference and guard.
+    ch: [Vec<C32>; 4],
     vm: f64,
 }
 
@@ -993,7 +999,7 @@ impl Engine {
         let vm = clutter::main_lobe_speed(&self.world, az, el);
         let (ng, n) = (wave.gates, wave.pulses);
         let dur = wave.duration();
-        let mut ch: [Vec<C32>; 3] = std::array::from_fn(|_| (0..ng * n).map(|_| self.rng.cn()).collect());
+        let mut ch: [Vec<C32>; 4] = std::array::from_fn(|_| (0..ng * n).map(|_| self.rng.cn()).collect());
         // The difference channels have the same receiver noise as the sum, here in units of angle.
         for (c, bw) in ch[1..].iter_mut().zip([self.hw.bw_az, self.hw.bw_el]) {
             let k = (BEND * bw) as f32;
@@ -1041,7 +1047,7 @@ impl Engine {
             // The compressed pulse is a triangle over two gates.
             let (g0, frac) = (gate as usize % ng, gate.fract() as f32);
             let cells = [(g0, 1.0 - frac), ((g0 + 1) % ng, frac)];
-            let off = [1.0, Hardware::difference(daz, self.hw.bw_az) as f32, Hardware::difference(del, self.hw.bw_el) as f32];
+            let off = [1.0, self.hw.ratio(daz, self.hw.bw_az) as f32, self.hw.ratio(del, self.hw.bw_el) as f32, self.hw.guard(daz, del) as f32];
             for i in 0..n {
                 let a = a0 + (a1 - a0) * (i as f32 / n as f32);
                 let s = a * ph * (C32::new(1.0, 0.0) + jp + jp.conj() * 0.7);
@@ -1069,7 +1075,7 @@ impl Engine {
     }
 
     /// Doppler filter bank: power and spectra for the three channels.
-    fn spectra(&mut self, cpi: &Cpi) -> [Vec<C32>; 3] {
+    fn spectra(&mut self, cpi: &Cpi) -> [Vec<C32>; 4] {
         let n = cpi.wave.pulses;
         let win = self.plans.window(n);
         std::array::from_fn(|i| {
@@ -1100,7 +1106,7 @@ impl Engine {
     }
 
     /// CFAR detection on the Doppler map (or on the mean power, for the pulse mode).
-    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, az: f64) -> Vec<Det> {
+    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 4], power: &[f32], notch: f64, az: f64) -> Vec<Det> {
         let w = &cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let mut out = vec![];
@@ -1144,9 +1150,10 @@ impl Engine {
                     }
                     let (l, r) = (power[g - 1] - 1.0, power[g + 1] - 1.0);
                     let c = f64::from((r - l) / (p + l.max(0.0) + r.max(0.0)));
-                    out.push(Det { g: g as f64 + c, f: 0.0, p, daz: Hardware::angle(f64::from(a.re / s), self.hw.bw_az), del: Hardware::angle(f64::from(e.re / s), self.hw.bw_el) });
+                    out.push(Det { g: g as f64 + c, f: 0.0, p, daz: Hardware::angle(f64::from(a.re / s), self.hw.bw_az), del: Hardware::angle(f64::from(e.re / s), self.hw.bw_el), side: self.gate_side(cpi, g) });
                 }
             }
+            out.retain(|d| !d.side);
             return out;
         }
         let bin = w.prf() / n as f64;
@@ -1196,15 +1203,28 @@ impl Engine {
                 out.push(self.measure(w, sp, power, g, k));
             }
         }
-        // Sidelobe blanking: an echo that is not in the main lobe gives large monopulse angles.
-        out.retain(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8);
+        // Sidelobe blanking, and no echoes from the edge of the main lobe.
+        out.retain(|d| self.in_main_lobe(d, 0.8));
         out.sort_by(|a, b| b.p.total_cmp(&a.p));
         out.truncate(24);
         out
     }
 
+    /// Sidelobe blanking: an echo in the main lobe is much stronger in the sum channel than in the guard
+    /// channel. The monopulse angle cannot show this, because it is small in the middle of each sidelobe.
+    fn in_main_lobe(&self, d: &Det, limit: f64) -> bool {
+        !d.side && (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < limit
+    }
+
+    /// The blanking test for all pulses of a gate, for Pulse mode.
+    fn gate_side(&self, cpi: &Cpi, g: usize) -> bool {
+        let n = cpi.wave.pulses;
+        let level = |c: &[C32]| c[g * n..(g + 1) * n].iter().map(|v| v.norm_sqr()).sum::<f32>();
+        self.ctl.guard && level(&cpi.ch[3]) > level(&cpi.ch[0])
+    }
+
     /// Interpolated gate and frequency, and the monopulse angles, of a map cell.
-    fn measure(&self, w: &Wave, sp: &[Vec<C32>; 3], power: &[f32], g: usize, k: usize) -> Det {
+    fn measure(&self, w: &Wave, sp: &[Vec<C32>; 4], power: &[f32], g: usize, k: usize) -> Det {
         let (ng, n) = (w.gates, w.pulses);
         let a = |g: usize, k: usize| f64::from(power[(g % ng) * n + k % n]).sqrt();
         let p = a(g, k);
@@ -1224,6 +1244,7 @@ impl Engine {
             p: power[i],
             daz: Hardware::angle(mono(&sp[1]), self.hw.bw_az),
             del: Hardware::angle(mono(&sp[2]), self.hw.bw_el),
+            side: self.ctl.guard && sp[3][i].norm_sqr() > s.norm_sqr(),
         }
     }
 
@@ -2031,7 +2052,7 @@ impl Engine {
 
     /// Move the lock to the strongest echo in the box.
     #[allow(clippy::too_many_arguments)]
-    fn take(&mut self, mut s: Stt, b: Box2, tries: u32, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, beam: (f64, f64)) -> Stt {
+    fn take(&mut self, mut s: Stt, b: Box2, tries: u32, cpi: &Cpi, sp: &[Vec<C32>; 4], power: &[f32], notch: f64, beam: (f64, f64)) -> Stt {
         let w = cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let mode = self.mode();
@@ -2047,8 +2068,8 @@ impl Engine {
                 if p < least || best.is_some_and(|d| p <= d.p) || !pulse && (f.abs() < notch || circ(f - middle, w.prf()).abs() > (b.doppler.1 - b.doppler.0) / 2.0) {
                     continue;
                 }
-                let d = if pulse { Det { g: g as f64, f: 0.0, p, daz: 0.0, del: 0.0 } } else { Det { p, ..self.measure(&w, sp, power, g, k) } };
-                if (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.9 {
+                let d = if pulse { Det { g: g as f64, f: 0.0, p, daz: 0.0, del: 0.0, side: self.gate_side(cpi, g) } } else { Det { p, ..self.measure(&w, sp, power, g, k) } };
+                if self.in_main_lobe(&d, 0.9) {
                     best = Some(d);
                 }
             }
@@ -2088,7 +2109,7 @@ impl Engine {
     }
 
     /// Single target track: range gate, Doppler filter and monopulse angles.
-    fn follow(&mut self, mut s: Stt, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, beam: (f64, f64)) -> Option<Stt> {
+    fn follow(&mut self, mut s: Stt, cpi: &Cpi, sp: &[Vec<C32>; 4], power: &[f32], notch: f64, beam: (f64, f64)) -> Option<Stt> {
         let w = cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let dt = w.duration();
@@ -2152,7 +2173,7 @@ impl Engine {
                         at += soft * d * f64::from(c.norm_sqr());
                     }
                 }
-                hit = Some(Det { g: mid + at / sum, f: 0.0, p: power[k] * n as f32, daz: Hardware::angle(a / sum, self.hw.bw_az), del: Hardware::angle(e / sum, self.hw.bw_el) });
+                hit = Some(Det { g: mid + at / sum, f: 0.0, p: power[k] * n as f32, daz: Hardware::angle(a / sum, self.hw.bw_az), del: Hardware::angle(e / sum, self.hw.bw_el), side: self.gate_side(cpi, k) });
             }
         } else {
             s.notched = circ(fp, w.prf()).abs() < notch;
@@ -2211,7 +2232,7 @@ impl Engine {
                     if strict && off > wide {
                         continue;
                     }
-                    if (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8 {
+                    if self.in_main_lobe(&d, 0.8) {
                         top = p * near;
                         hit = Some(d);
                     }
@@ -2231,7 +2252,7 @@ impl Engine {
                         }
                     }
                 }
-                let found = best.map(|(gi, k, _)| self.measure(&w, sp, power, gi, k)).filter(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8);
+                let found = best.map(|(gi, k, _)| self.measure(&w, sp, power, gi, k)).filter(|d| self.in_main_lobe(d, 0.8));
                 s.again = match found {
                     Some(d) if (d.f - s.again.0).abs() < 3.0 * bin => (d.f, d.g, s.again.2 + 1),
                     Some(d) => (d.f, d.g, 1),
@@ -2247,7 +2268,7 @@ impl Engine {
         // With MTI, a PRF can be blind for the target. Then the rest of the ground is not an echo.
         let hit = hit.filter(|d| mode != Mode::Pulse || !self.ctl.mti || s.good < 40 || f64::from(db(d.p)) > s.level - 12.0);
         // An echo outside the main lobe is sidelobe clutter, not the target.
-        let hit = hit.filter(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.9);
+        let hit = hit.filter(|d| self.in_main_lobe(d, 0.9));
         // While the dish turns to the target, the echoes are from other directions.
         let there = (miss.0 / self.hw.bw_az).hypot(miss.1 / self.hw.bw_el) < 1.0;
         let mut hit = hit.filter(|_| there);

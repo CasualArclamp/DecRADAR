@@ -212,15 +212,32 @@ impl Hardware {
     /// sidelobe floor.
     pub fn pattern_db(&self, daz: f64, del: f64) -> f64 {
         let q = (daz / self.bw_az).powi(2) + (del / self.bw_el).powi(2);
-        let off = (daz * daz + del * del).sqrt();
-        let [near, far] = self.lobes_db;
-        (-12.0 * q).max(near + (far - near) * (off / 0.5).min(1.0))
+        (-12.0 * q).max(self.floor_db(daz, del))
     }
     /// Difference pattern divided by the sum pattern, for an angle `x` from the axis. The antenna
     /// compares two Gaussian beams that point half a beam width to each side. Their difference
     /// divided by their sum is a `tanh` curve. The unit is an angle: near the axis, the value is `x`.
     pub fn difference(x: f64, bw: f64) -> f64 {
         BEND * bw * (x / (BEND * bw)).tanh()
+    }
+    /// The same ratio for all directions, also in the sidelobes. There, the ratio goes through zero in
+    /// each lobe and has the opposite sign at the two ends of the lobe, as in an antenna with two halves.
+    pub fn ratio(&self, x: f64, bw: f64) -> f64 {
+        let u = x.abs() / bw - (-self.lobes_db[0] / 12.0).sqrt();
+        if u < 0.0 {
+            return Self::difference(x, bw);
+        }
+        // The difference has the same level as the sum there.
+        -BEND * bw * x.signum() * (std::f64::consts::PI * u.fract()).cos()
+    }
+    /// Amplitude in the guard channel divided by the amplitude in the sum channel. The guard antenna is
+    /// a small horn. It has more gain than the sidelobes, and much less gain than the main lobe.
+    pub fn guard(&self, daz: f64, del: f64) -> f64 {
+        10f64.powf((self.floor_db(daz, del) + 4.0 - self.pattern_db(daz, del)) / 20.0)
+    }
+    fn floor_db(&self, daz: f64, del: f64) -> f64 {
+        let [near, far] = self.lobes_db;
+        near + (far - near) * (daz.hypot(del) / 0.5).min(1.0)
     }
     /// The calibration curve of the receiver: the opposite of `difference`, to one beam width.
     pub fn angle(ratio: f64, bw: f64) -> f64 {

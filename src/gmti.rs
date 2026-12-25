@@ -163,12 +163,12 @@ impl Gmti {
         let doppler = |a: f64| 2.0 * v * a.cos() / hw.lambda;
         let fc = doppler(b.az);
         let slant = |g: f64| b.near + g * b.size;
-        // Cosine and angle of the line of sight below the horizon.
-        let down = |r: f64| {
-            let s = ((own[2] + r * r / (2.0 * RE)) / r).min(1.0);
+        // Cosine and angle of the line of sight below the horizon, for ground with the height `h`.
+        let down = |r: f64, h: f64| {
+            let s = ((own[2] - h + r * r / (2.0 * RE)) / r).min(1.0);
             ((1.0 - s * s).sqrt().max(0.05), s.asin())
         };
-        let mid = down(slant(b.gates as f64 / 2.0)).1;
+        let mid = down(slant(b.gates as f64 / 2.0), 0.0).1;
         // The transmitter uses the full antenna, and each channel a third of it.
         let gain = |da: f64, el: f64| 10f64.powf((hw.pattern_db(da, 0.0) + if b.fan { 0.0 } else { 2.0 * hw.pattern_db(0.0, el - mid) }) / 10.0);
         let far = slant(b.gates as f64);
@@ -192,7 +192,7 @@ impl Gmti {
                     truth.push((p.pos[0], p.pos[1]));
                 }
                 let f = 2.0 / hw.lambda * (y * v - x * p.vel[0] - y * p.vel[1]) / r;
-                Some((g, f, a, (p.rcs * gain(a - b.az, down(r).1)).sqrt(), r * 2.0 * TAU / hw.lambda % TAU))
+                Some((g, f, a, (p.rcs * gain(a - b.az, down(r, p.pos[2]).1)).sqrt(), r * 2.0 * TAU / hw.lambda % TAU))
             })
             .collect();
         let win: Vec<f32> = crate::dsp::window(PULSES);
@@ -205,7 +205,7 @@ impl Gmti {
             for (i, x) in part.chunks_mut(3 * PULSES).enumerate() {
                 let g = first + i;
                 let r = slant(g as f64 + 0.5);
-                let (dc, el) = down(r);
+                let (dc, el) = down(r, 0.0);
                 let mut rng = Rng::new(seed.wrapping_add(g as u64 * 7919));
                 let size = r * dc * step * b.size / dc.max(0.2);
                 let noise = {
@@ -232,7 +232,8 @@ impl Gmti {
                     let d = (r + (f64::from(rng.f32()) - 0.5) * b.size) * dc;
                     let q = scene::at(own[0] + d * a.sin(), own[1] + d * a.cos());
                     let s = (f64::from(q.gamma) * sin + 0.08 * f64::from(q.shine)) * size * gain(a - b.az, el);
-                    put(rng.cn() * s.sqrt() as f32, doppler(a) * dc, a);
+                    // High ground is at a different angle, so it has a different Doppler shift.
+                    put(rng.cn() * s.sqrt() as f32, doppler(a) * down(r, f64::from(q.h)).0, a);
                 }
                 for &(at, f, a, amp, ph) in &pts {
                     let part = 1.0 - (at - g as f64).abs();
@@ -321,13 +322,19 @@ impl Gmti {
             let (l, m, h) = (if g > 0 { amp(g - 1) } else { 0.0 }, amp(g), if g + 1 < b.gates { amp(g + 1) } else { 0.0 });
             let shift = if h > l { h / (h + m) } else { -l / (l + m) };
             let r = slant(g as f64 + 0.5 + shift);
-            let dc = down(r).0;
             let f = k as f64 * prf / PULSES as f64;
             let read = |j: f64| {
-                let az = b.az + (phase(j) / (TAU * gap * dc)).clamp(-1.0, 1.0).asin();
-                (az, -circ(f + fc * dc - doppler(az) * dc, prf) * hw.lambda / 2.0 / dc)
+                // The height of the ground comes from a terrain map, as in real radars.
+                let flat = down(r, 0.0).0;
+                let (mut az, mut dc) = (b.az, flat);
+                for _ in 0..3 {
+                    az = b.az + (phase(j) / (TAU * gap * dc)).clamp(-1.0, 1.0).asin();
+                    let h = scene::at(own[0] + r * dc * az.sin(), own[1] + r * dc * az.cos()).h;
+                    dc = down(r, f64::from(h)).0;
+                }
+                (az, -circ(f + fc * flat - doppler(az) * dc, prf) * hw.lambda / 2.0 / dc, dc)
             };
-            let (az, away) = read(j);
+            let (az, away, dc) = read(j);
             if away.abs() < SLOW || read(check).1.abs() < SLOW {
                 continue;
             }

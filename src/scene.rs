@@ -5,6 +5,7 @@
 
 use crate::clutter::{hash, noise};
 use crate::models::{self, *};
+use std::sync::LazyLock;
 
 /// The ground at one place.
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +125,18 @@ pub fn landmark(x: f64, y: f64) -> (f64, f64) {
 }
 
 fn relief(x: f64, y: f64) -> f64 {
-    50.0 * noise(x / 3800.0, y / 3800.0) + 7.0 * noise(x / 620.0, y / 620.0 + 5.0)
+    let a = noise(x / 5200.0 + 0.3, y / 5200.0);
+    let b = noise(x / 1500.0 + 8.0, y / 1500.0);
+    let c = noise(x / 520.0, y / 520.0 + 5.0);
+    let d = noise(x / 170.0 + 2.0, y / 170.0);
+    // The high ground is rough, and the river is in a valley.
+    let h = 120.0 * a * a + 90.0 * a * b + (8.0 + 26.0 * a) * c + (1.0 + 7.0 * a * b) * d;
+    h * (0.15 + 0.85 * smooth(river(x, y).abs() / 2400.0))
+}
+
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn river(x: f64, y: f64) -> f64 {
@@ -196,11 +208,26 @@ pub fn at(x: f64, y: f64) -> Ground {
         }
         return g(0.0035 * (0.4 + 1.2 * noise(x / 70.0, y / 160.0)), 0.0);
     }
-    let base = relief(x, y) * (shore / 1500.0).min(1.0);
+    let (i, j) = cell(x, y);
+    let c = centre(i, j);
+    let kind = site(i, j);
+    let r2 = (x - c.0).powi(2) + (y - c.1).powi(2);
+    let mut base = relief(x, y);
+    // The ground around an airfield, a depot or a lake is level.
+    let level = match kind {
+        Site::Airfield => 1750.0,
+        Site::Depot => 560.0,
+        Site::Lake => 1000.0,
+        _ => -1e9,
+    };
+    let t = smooth((r2.sqrt() - level) / 1000.0);
+    if t < 1.0 {
+        base = relief(c.0, c.1) * (1.0 - t) + base * t;
+    }
+    base *= (shore / 1500.0).min(1.0);
     if shore < 60.0 {
         return g(0.02, base);
     }
-    let (i, j) = cell(x, y);
     let water = river(x, y);
     // The roads and the railways are on the borders of the cells.
     let near = |v: f64, o: f64, c: f64| ((v - o) / c).round() as i64;
@@ -215,20 +242,19 @@ pub fn at(x: f64, y: f64) -> Ground {
             return g(1.2, base + 1.0);
         }
     }
-    if water.abs() < 45.0 {
+    let bank = 24.0 + 40.0 * noise(y / 700.0, 5.5);
+    if water.abs() < bank {
         return g(0.0015, base - 2.0);
     }
-    if water.abs() < 62.0 && noise(x / 12.0, y / 12.0) > 0.55 {
+    if water.abs() < bank + 17.0 && noise(x / 12.0, y / 12.0) > 0.55 {
         return g(0.2, base + 7.0);
     }
-    let c = centre(i, j);
     let (s, k) = tilt(i, j).sin_cos();
     let (ex, ey) = (x - c.0, y - c.1);
     // q goes east and p goes north, turned by the angle of the cell.
     let (q, p) = (ex * k - ey * s, ex * s + ey * k);
-    let r2 = p * p + q * q;
     let flat = || relief(c.0, c.1);
-    match site(i, j) {
+    match kind {
         Site::Airfield if p.abs() < 1600.0 && (-260.0..560.0).contains(&q) => return airfield(p, q, flat(), (i, j)),
         Site::Town if r2 < 1700.0 * 1700.0 => {
             let edge = 900.0 + 800.0 * noise(x / 500.0 + 11.0, y / 500.0);
@@ -251,7 +277,27 @@ pub fn at(x: f64, y: f64) -> Ground {
     if woods(x, y) {
         return wood(x, y, base);
     }
-    field(p, q, base, (i, j))
+    // Distance from a line of equal noise, from its value and its slope.
+    let line = |f: &dyn Fn(f64, f64) -> f64, slope: f64| {
+        let v = f(x, y);
+        // Far from the line, the slope is not necessary.
+        if v.abs() > 40.0 * slope { 1e9 } else { v.abs() / ((f(x + 4.0, y) - v).hypot(f(x, y + 4.0) - v) / 4.0).max(1e-5) }
+    };
+    // Brooks with trees, and narrow roads: lines that turn with the ground.
+    let brook = line(&|x, y| noise(x / 1900.0 + 50.0, y / 1900.0) - 0.5 + 0.06 * (noise(x / 260.0, y / 260.0 + 70.0) - 0.5), 1.5e-3);
+    if brook < 3.0 {
+        return g(0.002, base - 1.5);
+    }
+    if brook < 11.0
+        && let Some(h) = hedge(brook - 9.0, x, y, base)
+    {
+        return h;
+    }
+    let lane = line(&|x, y| noise(x / 2600.0 + 90.0, y / 2600.0 + 20.0) - 0.5, 8e-4);
+    if lane < 2.6 {
+        return g(0.007, base);
+    }
+    field(p, q, x, y, base, (i, j))
 }
 
 /// True where trees grow: large areas with an uneven edge.
@@ -260,30 +306,81 @@ fn woods(x: f64, y: f64) -> bool {
     n > 0.55 && n + 0.3 * (noise(x / 210.0, y / 210.0 + 8.0) - 0.5) + 0.12 * (noise(x / 47.0 + 3.0, y / 47.0) - 0.5) > 0.68
 }
 
+/// Trees. A stand has one age, so its height is even; the crowns make small steps on top of it.
 fn wood(x: f64, y: f64, base: f64) -> Ground {
     // Turned coordinates, so that the crowns do not follow the flight path.
     let (a, b) = (0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y);
-    let crowns = 0.5 * noise(a / 11.0, b / 11.0) + 0.3 * noise(b / 27.0 + 7.0, a / 27.0) + 0.2 * noise((a + b) / 6.0, (a - b) / 6.0);
-    g(0.05 + 0.18 * crowns, base + 10.0 + 9.0 * crowns)
+    // Forest tracks and small clearings.
+    let track = noise(a / 420.0 + 17.0, b / 420.0) - 0.5;
+    if track.abs() < 0.007 {
+        return g(0.03, base);
+    }
+    let stand = noise(a / 170.0 + 5.0, b / 170.0);
+    if stand < 0.13 {
+        return g(0.06 + 0.05 * noise(a / 9.0, b / 9.0), base + 1.5 * noise(a / 7.0, b / 7.0));
+    }
+    let crowns = 0.6 * noise(a / 9.0, b / 9.0) + 0.4 * noise(b / 4.5 + 7.0, a / 4.5);
+    g((0.07 + 0.07 * stand) * (0.5 + crowns), base + 7.0 + 13.0 * stand + 3.5 * crowns)
 }
 
-fn field(p: f64, q: f64, base: f64, c: (i64, i64)) -> Ground {
-    let band = (q / 230.0).floor();
+/// A row of trees and bushes with gaps. `d`: distance from its middle.
+fn hedge(d: f64, x: f64, y: f64, base: f64) -> Option<Ground> {
+    let n = noise(x / 23.0 + 31.0, y / 23.0);
+    (n > 0.3 && d < 1.0 + 3.5 * n * n).then(|| g(0.13 + 0.1 * n, base + 1.5 + 9.0 * (n - 0.3) * noise(x / 6.0, y / 6.0)))
+}
+
+fn field(p: f64, q: f64, x: f64, y: f64, base: f64, c: (i64, i64)) -> Ground {
+    // Old borders are not straight.
+    let (p, q) = (p + 260.0 * noise(x / 900.0, y / 900.0 + 13.0), q + 260.0 * noise(x / 800.0 + 23.0, y / 800.0));
+    const BAND: f64 = 290.0;
+    let band = (q / BAND).floor();
     let b = band as i64;
-    let v = q - band * 230.0;
-    let w = 200.0 + 280.0 * hash(b + c.0 * 977, c.1 + 41);
+    let v = q - band * BAND;
+    let w = 210.0 + 420.0 * hash(b + c.0 * 977, c.1 + 41);
     let u = p / w + hash(b + 13, c.1 * 7 + c.0);
     let n = u.floor() as i64;
     let along = (u - u.floor()) * w;
-    let id = hash(n * 3 + c.0 * 101, b * 5 + c.1 * 211);
-    let edge = along.min(w - along).min(v).min(230.0 - v);
-    if edge < 2.2 && hash(n + 7, b - 19) > 0.3 {
-        return g(0.18, base + 3.0);
+    // Some fields have two parts, with a border that is not in the middle and not parallel.
+    let (cut, half) = (hash(n + 57, b * 3 + c.0), BAND * (0.3 + 0.4 * hash(n - 9, b + 71)) + 0.12 * (along - w / 2.0));
+    let two = cut > 0.45;
+    let part = i64::from(two && v > half);
+    let id = hash(n * 3 + c.0 * 101 + part * 7919, b * 5 + c.1 * 211);
+    let mut edge = along.min(w - along).min(v).min(BAND - v);
+    if two {
+        edge = edge.min((v - half).abs());
     }
-    if id > 0.93 && inside(along - w / 2.0, v - 60.0, 11.0, 7.0) {
-        return house(6.5, id * 7.0 % 1.0).on(base);
+    if edge < 5.0
+        && hash(n + 7, b - 19) > 0.25
+        && let Some(h) = hedge(edge, x, y, base)
+    {
+        return h;
     }
-    g(0.012 * (2.7 * id).exp(), base)
+    // A farm: a house, barns and trees around the yard.
+    if cut < 0.09 {
+        let (a, e) = (along - 60.0, v - 55.0);
+        if inside(a, e, 40.0, 34.0) {
+            let barn = [(-22.0, -14.0, 14.0, 7.0, 8.0), (16.0, -16.0, 9.0, 13.0, 9.0), (-18.0, 16.0, 7.0, 5.0, 6.5), (14.0, 18.0, 12.0, 6.0, 7.0)];
+            if let Some(k) = barn.iter().position(|k| inside(a - k.0, e - k.1, k.2, k.3)) {
+                return house(barn[k].4, hash(n + k as i64, b + 3)).on(base);
+            }
+            return if a.abs().max(e.abs() + 6.0) > 35.0 { hedge(0.0, x, y, base).unwrap_or(g(0.03, base)) } else { g(0.02, base) };
+        }
+    }
+    // Some single trees in the grass.
+    if id < 0.35 {
+        let (i, j) = ((x / 75.0).floor(), (y / 75.0).floor());
+        let t = hash(i as i64 + 3, j as i64 - 8);
+        if t > 0.86 {
+            let r = (x - (i + 0.2 + 4.0 * (t - 0.86)) * 75.0).hypot(y - (j + 0.5) * 75.0);
+            if r < 5.0 {
+                return g(0.16, base + 9.0 - 0.16 * r * r);
+            }
+        }
+    }
+    // Wet and dry soil, and the rows of the crop or the plough.
+    let soil = 0.55 + 0.6 * noise(x / 140.0, y / 140.0 + 3.0) + 0.3 * noise(x / 37.0, y / 37.0);
+    let rows = if id < 0.35 { 1.0 } else { let d = if cut * 10.0 % 1.0 < 0.5 { along } else { v }; if d.rem_euclid(24.0) < 2.5 { 0.45 } else { 1.0 } };
+    g(0.011 * (2.5 * id).exp() * soil * rows, base)
 }
 
 impl Ground {
@@ -380,6 +477,28 @@ fn solid(model: usize, a: f64, b: f64, turn: u8, kind: usize) -> Option<Ground> 
     Some(Ground { gamma: smooth + edge * rough, h, shine })
 }
 
+/// The strong echoes of a ship that moves: place from its middle (to the stern, across), height and
+/// radar cross section. They are on the edges and the superstructure of the ship models.
+static HULLS: LazyLock<[Vec<[f64; 4]>; 4]> = LazyLock::new(|| {
+    std::array::from_fn(|n| {
+        let mut out = vec![];
+        for (i, j) in (-34..=34i64).flat_map(|i| (-5..=5i64).map(move |j| (i, j))) {
+            let (u, v) = (i as f64 * 5.0 + 4.0 * hash(i, j + 7), j as f64 * 5.0 + 4.0 * hash(i + 9, j));
+            if let Some((h, rough)) = models::ALL[SHIP + n].at(u, v) {
+                let part = hash(i * 5 + n as i64, j + 300);
+                let rcs = (8.0 + 160.0 * f64::from(rough)) * (1.0 - part).max(1e-3).ln().abs() * if part > 0.985 { 12.0 } else { 1.0 };
+                out.push([u, v, f64::from(h), rcs]);
+            }
+        }
+        // The strongest ones are enough, and the first one is near the middle.
+        out.sort_by(|a, b| b[3].total_cmp(&a[3]));
+        out.truncate(110);
+        let mid = (0..out.len()).min_by(|a, b| out[*a][0].abs().total_cmp(&out[*b][0].abs())).unwrap_or(0);
+        out.swap(0, mid);
+        out
+    })
+});
+
 /// A ship at anchor in a square of the sea: place, heading and model.
 fn anchored(i: i64, j: i64) -> Option<(f64, f64, f64, usize)> {
     let id = hash(i + 4000, j + 87);
@@ -388,6 +507,27 @@ fn anchored(i: i64, j: i64) -> Option<(f64, f64, f64, usize)> {
 }
 
 fn town(p: f64, q: f64, r: f64, base: f64) -> Ground {
+    // A town grows in districts. Each one has its own direction, and avenues are between them.
+    const SIZE: f64 = 560.0;
+    let (i, j) = ((p / SIZE).round() as i64, (q / SIZE).round() as i64);
+    let (mut first, mut second) = ((f64::INFINITY, 0.0, 0.0, 0.0), f64::INFINITY);
+    for (m, n) in (i - 1..=i + 1).flat_map(|m| (j - 1..=j + 1).map(move |n| (m, n))) {
+        let k = if (m, n) == (0, 0) { 0.0 } else { SIZE * 0.75 };
+        let (a, b) = (m as f64 * SIZE + k * (hash(m + 61, n * 3) - 0.5), n as f64 * SIZE + k * (hash(m * 3, n + 83) - 0.5));
+        let d = (p - a).hypot(q - b);
+        if d < first.0 {
+            second = first.0;
+            first = (d, p - a, q - b, (hash(m - 17, n * 7 + 5) - 0.5) * 1.5);
+        } else {
+            second = second.min(d);
+        }
+    }
+    if second - first.0 < 13.0 {
+        return g(0.008, base);
+    }
+    let (s, k) = first.3.sin_cos();
+    let id = (first.3 * 1e4).round() * 100.0;
+    let (p, q) = (first.1 * k - first.2 * s + id, first.1 * s + first.2 * k);
     let (bp, bq) = ((p / 100.0).floor(), (q / 68.0).floor());
     let (a, b) = (p - bp * 100.0, q - bq * 68.0);
     if a < 9.0 || b < 9.0 {
@@ -560,14 +700,11 @@ pub fn points(t: f64, x: (f64, f64), y: (f64, f64)) -> Vec<Point> {
             let speed = 1.0 + 12.0 * (id - ANCHOR.1);
             let v = [speed * head.sin(), speed * head.cos()];
             let s = t.rem_euclid(300.0) - 150.0;
-            let half = 30.0 + 90.0 * hash(i + 60, j);
-            for n in 0..15i64 {
-                let f = n as f64 / 7.0 - 1.0;
-                let (a, b) = (cx + v[0] * s + f * half * head.sin(), cy + v[1] * s + f * half * head.cos());
+            let ship = &HULLS[(hash(i + 60, j) * 4.0) as usize];
+            for (n, p) in ship.iter().enumerate() {
+                let (a, b) = (cx + v[0] * s - p[0] * head.sin() + p[1] * head.cos(), cy + v[1] * s - p[0] * head.cos() - p[1] * head.sin());
                 if has(a, b) {
-                    let bridge = n == 2 || n == 3;
-                    let (z, rcs) = if bridge { (20.0, 4000.0) } else { (6.0, 150.0 + 500.0 * hash(i + n, j)) };
-                    out.push(Point { pos: [a, b, z], vel: v, rcs, kind: Kind::Ship, lead: n == 7 });
+                    out.push(Point { pos: [a, b, p[2]], vel: v, rcs: p[3], kind: Kind::Ship, lead: n == 0 });
                 }
             }
         }
