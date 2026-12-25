@@ -39,6 +39,9 @@ target positions in red.
 elevation. An arrow at the edge shows a target that is not on the scope: change `Scale nm`, `Scan`
 or `Tilt`. On the A-SCOPE, a mark appears only when the target is in the beam.
 
+The strip at the top shows the azimuth, the elevation and the height in large digits. In a scan, the
+height is that of the beam centre at the range of the cursor. In a lock, it is the height of the target.
+
 On the HEIGHT display, a track in the direction of the beam is white, and the other tracks are grey.
 Pulse mode shows no single echoes there, because most of them are the ground.
 
