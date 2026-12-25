@@ -1,7 +1,7 @@
 //! Each mode must find, resolve and track targets from the samples alone.
 use decradar::engine::{Cmd, Controls, Engine};
 use decradar::wave::Mode;
-use decradar::world::{Antenna, Band, Feed, NM, Platform, Scenario, Turn};
+use decradar::world::{Antenna, Band, Kind, NM, Platform, Scenario, Turn};
 
 fn run(e: &mut Engine, secs: f64) {
     let end = e.world.time + secs;
@@ -243,7 +243,7 @@ fn each_dish_finds_the_first_targets() {
     std::thread::scope(|s| {
         for (name, p, band, size) in decradar::gui::DISHES {
             s.spawn(move || {
-                let antenna = Antenna { band, size, feed: Feed::Wide };
+                let antenna = Antenna::new(p, band, size);
                 let ground = p == Platform::Ground;
                 let reach = decradar::world::Hardware::new(p, &antenna, false).reach() / NM;
                 let c = Controls {
@@ -274,7 +274,7 @@ fn each_dish_finds_the_first_targets() {
 #[test]
 fn bands_and_sizes() {
     for (band, size) in [(Band::L, 6.0), (Band::S, 6.0), (Band::X, 0.6), (Band::C, 4.2), (Band::Ku, 1.0), (Band::Ka, 0.8)] {
-        let antenna = Antenna { band, size, feed: Feed::Wide };
+        let antenna = Antenna::new(Platform::Ground, band, size);
         let c = Controls { platform: Platform::Ground, antenna, drive: decradar::servo::Drive::of(size), scan: 30.0, bars: 1, tilt: 3.0, ..Default::default() };
         let mut e = Engine::new(c, 2);
         run(&mut e, 14.0);
@@ -293,7 +293,7 @@ fn bands_and_sizes() {
 #[test]
 fn fast_movement_keeps_the_picture_sharp() {
     use decradar::engine::{VIDEO_AZ, VIDEO_R};
-    let antenna = Antenna { band: Band::Ku, size: 0.6, feed: Feed::Wide };
+    let antenna = Antenna::new(Platform::Ground, Band::Ku, 0.6);
     let c = Controls {
         mode: Mode::Pulse,
         platform: Platform::Ground,
@@ -394,4 +394,80 @@ fn mti_removes_the_ground() {
         seen += usize::from(on.1 > 5.0);
     }
     assert!(seen >= 3, "{seen}");
+}
+
+/// Frequency, size, type and feed set the beam.
+#[test]
+fn beam_from_frequency_size_and_type() {
+    use decradar::world::{Feed, Hardware};
+    let g = Platform::Ground;
+    let deg = |a: &Antenna, track| {
+        let h = Hardware::new(g, a, track);
+        (h.bw_az.to_degrees(), h.bw_el.to_degrees(), h.gain_db)
+    };
+    let a = Antenna { ghz: 10.0, ..Antenna::new(g, Band::X, 1.0) };
+    let (az, el, gain) = deg(&a, false);
+    assert!((az - 2.0985).abs() < 0.001 && (el - 5.0 * az).abs() < 0.001);
+    let near = |x: f64, y: f64| assert!((x - y).abs() < 0.01, "{x} {y}");
+    // The pencil beam is round, and has 7 dB more gain.
+    near(deg(&a, true).1, az);
+    near(deg(&a, true).2 - gain, 6.99);
+    near(deg(&Antenna { feed: Feed::Pencil, ..a }, false).1, az);
+    // Double the size or the frequency: half of the beam, and 6 dB more gain.
+    near(deg(&Antenna { size: 2.0, ..a }, true).0, az / 2.0);
+    near(deg(&Antenna { size: 2.0, ..a }, true).2 - deg(&a, true).2, 6.02);
+    near(deg(&Antenna { ghz: 12.0, ..a }, true).0, az / 1.2);
+    near(deg(&Antenna { kind: Kind::Cassegrain, ..a }, true).0, az * 65.0 / 70.0);
+}
+
+/// Search with one antenna and band, and lock with another one.
+#[test]
+fn own_track_antenna() {
+    let (g, a) = (Platform::Ground, Platform::Airborne);
+    let sets = [(g, Band::S, 4.0, Band::Ku, 1.0), (g, Band::C, 2.5, Band::X, 1.2), (g, Band::L, 6.0, Band::Ka, 0.8), (a, Band::X, 0.65, Band::Ka, 0.4)];
+    std::thread::scope(|s| {
+        for (p, b1, d1, b2, d2) in sets {
+            s.spawn(move || {
+                let (antenna, track) = (Antenna::new(p, b1, d1), Antenna::new(p, b2, d2));
+                let mut c = Controls { platform: p, antenna, track: Some(track), scan: 30.0, bars: 1, tilt: if p == g { 5.0 } else { 0.5 }, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, 2);
+                assert!((e.hw.lambda - antenna.lambda()).abs() < 1e-9);
+                for t in &mut e.world.targets {
+                    // Nearer, at the same height.
+                    (t.pos[0], t.pos[1]) = (t.pos[0] * 0.6, t.pos[1] * 0.6);
+                }
+                run(&mut e, 14.0);
+                e.command(Cmd::LockBest);
+                run(&mut e, 12.0);
+                let s = e.stt.unwrap_or_else(|| panic!("{b1:?} {b2:?}: no lock"));
+                println!("{b1:?} {d1} m to {b2:?} {d2} m: narrow {} snr {:.0} coast {:.2} at {:.1} nm", s.narrow, s.snr_db, s.coast, s.range / NM);
+                assert!(s.locked() && s.narrow && e.nearest(&s).is_some(), "{b1:?} {b2:?}");
+                assert!((e.hw.lambda - track.lambda()).abs() < 1e-9);
+                e.command(Cmd::Unlock);
+                run(&mut e, 0.5);
+                assert!((e.hw.lambda - antenna.lambda()).abs() < 1e-9);
+            });
+        }
+    });
+}
+
+/// The cursor moves a held dish, and does not touch the search.
+#[test]
+fn cursor_steers_a_held_dish() {
+    let c = Controls { mode: Mode::Pulse, platform: Platform::Ground, antenna: Antenna::of(Platform::Ground), scan: 180.0, bars: 1, tilt: 1.0, ..Default::default() };
+    let mut e = Engine::new(c, 1);
+    e.command(Cmd::Cursor(0.5, 9.0 * NM));
+    run(&mut e, 0.5);
+    assert!(e.stt.is_none());
+    e.command(Cmd::Hold(0.5, 9.0 * NM));
+    run(&mut e, 4.0);
+    for i in 1..=60 {
+        e.command(Cmd::Cursor(0.5 + 0.01 * f64::from(i), 9.0 * NM));
+        run(&mut e, 0.05);
+    }
+    run(&mut e, 1.0);
+    assert!(e.stt.is_some_and(|s| s.hold));
+    assert!((e.dish.0.dish - 1.1).abs().to_degrees() < 0.05);
+    assert_eq!(e.dish.0.lost, 0);
 }

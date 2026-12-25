@@ -6,9 +6,17 @@ The program starts with this screen. Click a dish, or build your own:
 
 | Control | Effect |
 |---|---|
-| `Band` | L, S, C, X, Ku or Ka: wavelength, transmitter power and loss in the air |
+| `Antenna` | `SRC search` or `TRK track`: the antenna that the other controls and the cards change |
+| `Track with` | `SRC antenna`: one antenna for all. `Own antenna`: a second one for the lock |
+| `Band` | L, S, C, X, Ku or Ka: transmitter power and loss in the air |
+| `Carrier` | The frequency in the band. A higher frequency makes a narrower beam |
+| `Type` | `Dish`, `Cassegrain` (more gain, higher sidelobes) or `Flat` (low sidelobes) |
 | `Diameter` | Beam width and gain. A large dish is heavy, so it turns slowly |
-| `Feed` | `Wide search`: the search beam is 8° high. `Pencil`: the narrow beam also in search |
+| `Feed` | `Wide search`: a search beam that is five times as high. `Pencil`: the narrow beam also in search |
+
+Two antennas are on one mount and point in the same direction. The lock starts with the SRC antenna.
+It changes to the TRK antenna when the angle is good and the TRK echo is strong enough. The small
+dish shows the antenna in use.
 
 `RESULT` shows the beam, the gain and the detection range. A double click on a dish starts the radar
 immediately. `Select a dish` in the window opens this screen again. A new dish starts the scenario
@@ -41,6 +49,8 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | Left click | Lock the track or plot at this place. Pulse mode: the strongest echo there |
 | Shift + click | Hold this place. The dish stays there and tracks nothing |
 | Right click | Move the cursor. The echo sound uses its range in search |
+| Arrow keys | Move the cursor, slowly with `Shift`. A held dish follows it |
+| `Enter` | Lock at the cursor. `Shift` + `Enter` holds the place |
 | `1` to `4` | Pulse, HPRF, MPRF, LPRF |
 | `L` | Lock the best track |
 | `Esc` or `Unlock` | Release the lock or the hold, and scan again |
@@ -94,5 +104,6 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 ## Command line
 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
-`--shot FILE.png` saves a picture of the window. `--band`, `--dish` and `--feed` select the antenna.
+`--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`
+and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 The selection screen opens only when there are no radar options.

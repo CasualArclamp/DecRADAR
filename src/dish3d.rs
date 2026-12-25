@@ -2,6 +2,7 @@
 //! elevation belt behind it, and an open bowl or a mast. A simple triangle renderer with a depth buffer makes it.
 //! It calculates 2 x 2 samples for each pixel, so the edges are smooth.
 
+use crate::world::Kind;
 use std::f32::consts::{PI, TAU};
 
 type V = [f32; 3];
@@ -57,6 +58,8 @@ pub struct Pose {
     pub mast: bool,
     /// The nose antenna of an aircraft: a flat plate with no step motors, seen from the front.
     pub plate: bool,
+    /// The antenna on a ground mount.
+    pub kind: Kind,
 }
 
 struct Canvas {
@@ -225,6 +228,23 @@ pub fn render(w: usize, h: usize, back: [u8; 3], pose: Pose, size: f32) -> Vec<[
     })
 }
 
+impl Canvas {
+    /// A flat plate with slots.
+    fn slots(&mut self, m: &M) {
+        self.spin(m, &[[0.0, 0.0], [1.0, 0.0], [1.0, 0.07], [0.0, 0.07]], 64, |_| STEEL);
+        for i in -6i32..=6 {
+            let y = i as f32 * 0.145;
+            let half = (0.93 - y * y).max(0.0).sqrt();
+            let n = (half / 0.13) as i32;
+            for j in -n..=n {
+                let x = j as f32 * 0.13;
+                let t = if (i + j) % 2 == 0 { 0.02 } else { -0.02 };
+                self.block(m, [x - 0.045, y + t - 0.012, 0.065], [x + 0.045, y + t + 0.012, 0.082], BLACK);
+            }
+        }
+    }
+}
+
 /// Some rows of the picture: `w` x `h` pixels, RGB. `size`: half of the picture height in dish radii.
 fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: Pose, size: f32) -> Vec<[u8; 3]> {
     const S: usize = 2;
@@ -259,47 +279,57 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
 
     if pose.plate {
         // A slotted plate on two gimbals.
-        c.spin(&dish, &[[0.0, 0.0], [1.0, 0.0], [1.0, 0.07], [0.0, 0.07]], 64, |_| STEEL);
-        for i in -6i32..=6 {
-            let y = i as f32 * 0.145;
-            let half = (0.93 - y * y).max(0.0).sqrt();
-            let n = (half / 0.13) as i32;
-            for j in -n..=n {
-                let x = j as f32 * 0.13;
-                let t = if (i + j) % 2 == 0 { 0.02 } else { -0.02 };
-                c.block(&dish, [x - 0.045, y + t - 0.012, 0.065], [x + 0.045, y + t + 0.012, 0.082], BLACK);
-            }
-        }
+        c.slots(&dish);
         c.rod(&dish, 0.35, -0.25, 0.0, CASE);
         c.bar(at(&yoke, [-0.45, -0.05, 0.0]), at(&yoke, [0.45, -0.05, 0.0]), 0.09, STEEL);
         c.block(&world, [-0.30, 0.45, -0.30], [0.30, 1.0, 0.30], BLACK);
         c.bar([0.0, 0.6, 0.0], [0.0, 0.1, 0.0], 0.16, CASE);
     } else {
         const DEPTH: f32 = 0.27;
-        c.reflector(&dish, DEPTH);
+        if pose.kind == Kind::Flat {
+            c.slots(&dish);
+        } else {
+            c.reflector(&dish, DEPTH);
+        }
         // Something fixed to the reflector: a frame on its skirt or on its surface.
-        for t in [0.15f32, 0.75, 1.35, 1.8, 2.4, 3.0, 3.3, 3.9, 4.5, 4.95, 5.5, 6.1] {
+        let bolts = [0.15f32, 0.75, 1.35, 1.8, 2.4, 3.0, 3.3, 3.9, 4.5, 4.95, 5.5, 6.1];
+        for t in bolts.into_iter().filter(|_| pose.kind != Kind::Flat) {
             let out = turn(&dish, [t.cos(), t.sin(), 0.0]);
             let side = turn(&dish, [-t.sin(), t.cos(), 0.0]);
             let m: M = [side, dish[2], out, at(&dish, [1.02 * t.cos(), 1.02 * t.sin(), DEPTH - 0.05])];
             c.rod(&m, 0.016, 0.0, 0.02, BLACK);
         }
-        c.block(&dish, [0.22, -0.84, 0.14], [0.46, -0.72, 0.26], BLACK);
-        // The feed: a flange, a thin white tube, a ribbed collar and a round cup.
-        c.rod(&dish, 0.11, 0.0, 0.03, STEEL);
-        for i in 0..4 {
-            let t = TAU * (i as f32 + 0.5) / 4.0;
-            c.bar(at(&dish, [0.05 * t.cos(), 0.05 * t.sin(), 0.05]), at(&dish, [0.15 * t.cos(), 0.15 * t.sin(), 0.025]), 0.018, STEEL);
+        match pose.kind {
+            Kind::Dish => {
+                c.block(&dish, [0.22, -0.84, 0.14], [0.46, -0.72, 0.26], BLACK);
+                // The feed: a flange, a thin white tube, a ribbed collar and a round cup.
+                c.rod(&dish, 0.11, 0.0, 0.03, STEEL);
+                for i in 0..4 {
+                    let t = TAU * (i as f32 + 0.5) / 4.0;
+                    c.bar(at(&dish, [0.05 * t.cos(), 0.05 * t.sin(), 0.05]), at(&dish, [0.15 * t.cos(), 0.15 * t.sin(), 0.025]), 0.018, STEEL);
+                }
+                c.rod(&dish, 0.048, 0.0, 0.62, WHITE);
+                let mut collar = vec![[0.048, 0.52]];
+                for i in 0..5 {
+                    let z = 0.52 + i as f32 * 0.032;
+                    collar.extend([[0.092, z], [0.092, z + 0.018], [0.066, z + 0.020], [0.066, z + 0.030]]);
+                }
+                c.spin(&dish, &collar, 28, |_| STEEL);
+                c.spin(&dish, &[[0.066, 0.67], [0.11, 0.71], [0.17, 0.75], [0.17, 0.82], [0.135, 0.825]], 36, |_| WHITE);
+                c.spin(&dish, &[[0.135, 0.825], [0.12, 0.80], [0.06, 0.785], [0.0, 0.78]], 36, |_| LENS);
+            }
+            Kind::Cassegrain => {
+                // A short feed, and a second reflector on three legs.
+                c.rod(&dish, 0.11, 0.0, 0.03, STEEL);
+                c.spin(&dish, &[[0.05, 0.0], [0.07, 0.26], [0.10, 0.30], [0.0, 0.29]], 28, |_| WHITE);
+                for i in 0..3 {
+                    let t = TAU * (i as f32 + 0.25) / 3.0;
+                    c.bar(at(&dish, [0.72 * t.cos(), 0.72 * t.sin(), 0.14]), at(&dish, [0.17 * t.cos(), 0.17 * t.sin(), 0.70]), 0.018, STEEL);
+                }
+                c.spin(&dish, &[[0.0, 0.64], [0.10, 0.66], [0.21, 0.71], [0.21, 0.74], [0.0, 0.75]], 40, |_| WHITE);
+            }
+            Kind::Flat => {}
         }
-        c.rod(&dish, 0.048, 0.0, 0.62, WHITE);
-        let mut collar = vec![[0.048, 0.52]];
-        for i in 0..5 {
-            let z = 0.52 + i as f32 * 0.032;
-            collar.extend([[0.092, z], [0.092, z + 0.018], [0.066, z + 0.020], [0.066, z + 0.030]]);
-        }
-        c.spin(&dish, &collar, 28, |_| STEEL);
-        c.spin(&dish, &[[0.066, 0.67], [0.11, 0.71], [0.17, 0.75], [0.17, 0.82], [0.135, 0.825]], 36, |_| WHITE);
-        c.spin(&dish, &[[0.135, 0.825], [0.12, 0.80], [0.06, 0.785], [0.0, 0.78]], 36, |_| LENS);
 
         // The drive unit behind the reflector tilts with it; the two arms only turn.
         c.rod(&dish, 0.24, -0.10, 0.02, STEEL);
