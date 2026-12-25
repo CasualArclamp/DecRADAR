@@ -563,11 +563,12 @@ fn box_corrects_a_lock_on_a_blade_line() {
         let wrong = error(&e);
         let (b, _) = box_on(&e, 0).unwrap();
         e.command(Cmd::Pick(b));
-        run(&mut e, 0.3);
+        // A sudden error of more than half a fold has no history, so the fold needs about 1 s.
+        run(&mut e, 1.5);
         let soon = error(&e);
         run(&mut e, 8.0);
         let late = error(&e);
-        println!("{mode:?} line {lines}: before {wrong:.1?}, after 0.3 s {soon:.1?}, after 8 s {late:.1?}");
+        println!("{mode:?} line {lines}: before {wrong:.1?}, after 1.5 s {soon:.1?}, after 8 s {late:.1?}");
         moved += usize::from(wrong.0.abs() > 40.0);
         assert!(soon.0.abs() < 3.0 && late.0.abs() < 3.0 && late.1.abs() < 60.0);
     }
@@ -826,7 +827,7 @@ fn dish_tracks_a_high_fighter() {
                 c.drive = decradar::servo::Drive::of(c.mass_size());
                 let mut e = Engine::new(c, seed);
                 e.world.targets.clear();
-                e.command(Cmd::Fighter(feet * decradar::world::FT, nm * NM));
+                e.command(Cmd::Spawn(feet * decradar::world::FT, nm * NM, decradar::ident::F16, decradar::world::Turn::Hot));
                 let id = e.world.targets[0].id;
                 let find = |e: &Engine| e.world.look(e.world.targets.iter().find(|t| t.id == id).unwrap());
                 // The user follows the fighter with the Tilt control.

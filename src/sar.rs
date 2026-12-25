@@ -11,6 +11,7 @@
 //! not use, so there are fewer pulses than the radar sends.
 
 use crate::dsp::{C32, Rng, db, wrap};
+use crate::gmti::{self, Beam, Found, Gmti};
 use crate::scene::{self, Kind, Point};
 use crate::sound::{Echo, Tone};
 use crate::world::{Hardware, NM, RE, World};
@@ -25,6 +26,15 @@ pub enum Type {
     Strip,
     Spot,
     Dbs,
+    /// A wide map of the objects that move, on a dim beam-sharpened map.
+    Gmti,
+}
+
+impl Type {
+    /// A sector in front of the aircraft, not a flat image.
+    pub fn sector(self) -> bool {
+        matches!(self, Self::Dbs | Self::Gmti)
+    }
 }
 
 /// The settings of the SAR modes.
@@ -39,6 +49,8 @@ pub struct Setup {
     /// Look to the right (land) or to the left (sea).
     pub right: bool,
     pub looks: usize,
+    /// Strip and spotlight: find the objects that move, at the same time.
+    pub gmti: bool,
     /// Place for the spotlight. None: the next landmark.
     pub spot: Option<(f64, f64)>,
     /// Height of the image, pixels. A spotlight image has the same width.
@@ -47,7 +59,7 @@ pub struct Setup {
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, right: true, looks: 3, spot: None, rows: 720 }
+        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, right: true, looks: 3, gmti: false, spot: None, rows: 720 }
     }
 }
 
@@ -92,7 +104,7 @@ impl Plan {
     }
     /// World position of a pixel. `own`: the aircraft, for the beam-sharpened map only.
     pub fn world(&self, col: f64, row: f64, own: [f64; 3]) -> (f64, f64) {
-        if self.kind == Type::Dbs {
+        if self.kind.sector() {
             let az = (col / DBS_COLS as f64 * 2.0 - 1.0) * DBS_HALF;
             let r = self.near + row * self.px;
             let d = (r * r - own[2] * own[2]).max(0.0).sqrt();
@@ -132,12 +144,13 @@ pub enum Out {
     /// A full spotlight image, column after column, and the part of the aperture in it.
     Image(Arc<Vec<f32>>, f32),
     Mark(Mark),
+    Movers(Arc<Found>),
 }
 
 const WORKERS: usize = 6;
 
 /// Work on equal parts of `v` at the same time. `f` gets the index of the first piece.
-fn share<T: Send>(v: &mut [T], piece: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn share<T: Send>(v: &mut [T], piece: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let n = v.len() / piece;
     let each = n.div_ceil(WORKERS).max(1);
     std::thread::scope(|s| {
@@ -276,7 +289,7 @@ fn cast(ray: &Ray, alt: f64, ground: (f64, f64), g: &Gates, noise: &[C32], out: 
 
 /// Noise power that has the same strength as an echo of one square metre after a time `t` at
 /// the range `r`.
-fn noise_m2(hw: &Hardware, alt: f64, r: f64, t: f64) -> f64 {
+pub(crate) fn noise_m2(hw: &Hardware, alt: f64, r: f64, t: f64) -> f64 {
     const DUTY: f64 = 0.1;
     r.powi(4) / (hw.snr1(DUTY * t) * hw.air(alt, 0.0, r))
 }
@@ -328,6 +341,12 @@ struct Spot {
 
 const SPOT_N: usize = 2048;
 
+struct Wide {
+    plan: Arc<Plan>,
+    beam: i32,
+    dir: i32,
+}
+
 struct Dbs {
     plan: Arc<Plan>,
     beam: i32,
@@ -342,6 +361,7 @@ enum Job {
     Strip(Box<Strip>),
     Spot(Box<Spot>),
     Dbs(Box<Dbs>),
+    Wide(Box<Wide>),
 }
 
 pub struct Sar {
@@ -363,6 +383,9 @@ pub struct Sar {
     pub span: f64,
     /// The first spotlight image for this place is complete.
     again: bool,
+    pub gmti: Gmti,
+    /// Time of the next GMTI dwell beside a strip or a spotlight.
+    look: f64,
 }
 
 /// What one step of the radar needs.
@@ -390,6 +413,8 @@ impl Sar {
             spectrum: None,
             span: 1000.0,
             again: false,
+            gmti: Gmti::new(seed),
+            look: 0.0,
         }
     }
 
@@ -398,11 +423,13 @@ impl Sar {
         self.key = None;
         self.again = false;
         self.fill = 0.0;
+        self.gmti.clear();
     }
 
     /// Fly and listen for about 20 ms. Returns the time that it used.
     pub fn step(&mut self, w: &World, hw: &Hardware, set: Setup) -> f64 {
-        let key = (set, w.own[2].to_bits(), *hw);
+        // GMTI runs beside the image: its switch does not start the image again.
+        let key = (Setup { gmti: false, ..set }, w.own[2].to_bits(), *hw);
         if self.key != Some(key) {
             self.stop();
             self.key = Some(key);
@@ -428,7 +455,13 @@ impl Sar {
                 self.job = Job::Dbs(s);
                 dt
             }
+            Job::Wide(mut s) => {
+                let dt = self.wide(&n, &mut s);
+                self.job = Job::Wide(s);
+                dt
+            }
         };
+        self.beside(&n);
         self.tone = Some(Tone { hz: 1000.0, level: 0.3 });
         dt
     }
@@ -444,11 +477,12 @@ impl Sar {
         match n.set.kind {
             Type::Strip => self.begin_strip(n),
             Type::Spot => self.begin_spot(n),
-            Type::Dbs => {
+            Type::Dbs | Type::Gmti => {
                 let alt = n.w.own[2];
-                let near = 1.08 * alt;
+                // GMTI cannot use the steep near ground: its Doppler changes from gate to gate.
+                let near = if n.set.kind == Type::Gmti { 1.45 } else { 1.08 } * alt;
                 let plan = Plan {
-                    kind: Type::Dbs,
+                    kind: n.set.kind,
                     res: 0.0,
                     rows: DBS_ROWS,
                     px: ((1.3 * n.set.range * NM - near) / DBS_ROWS as f64).max(8.0),
@@ -464,6 +498,10 @@ impl Sar {
                 };
                 let plan = Arc::new(plan);
                 self.out.push(Out::Start(plan.clone()));
+                if n.set.kind == Type::Gmti {
+                    self.job = Job::Wide(Box::new(Wide { plan, beam: -((DBS_HALF / (0.8 * n.hw.bw_az)).ceil() as i32), dir: 1 }));
+                    return;
+                }
                 self.job = Job::Dbs(Box::new(Dbs { plan, beam: -((DBS_HALF / (0.8 * n.hw.bw_az)).ceil() as i32), dir: 1, alt }));
             }
         }
@@ -1034,6 +1072,94 @@ impl Sar {
                 self.out.push(Out::Mark(Mark { image, real: (p.pos[0], p.pos[1]), speed, kind: p.kind }));
             }
         }
+    }
+
+    // ---- moving targets ----
+
+    /// Find the objects that move in the area of a strip or a spotlight image. The three
+    /// channels receive the same pulses as the image, so this needs no more time.
+    fn beside(&mut self, n: &Now) {
+        const AGAIN: f64 = 0.5;
+        if n.set.kind.sector() {
+            return;
+        }
+        if !n.set.gmti || n.w.time < self.look {
+            if !n.set.gmti && !self.gmti.movers.is_empty() {
+                self.gmti.clear();
+                self.out.push(Out::Movers(self.gmti.found(n.w.time)));
+            }
+            return;
+        }
+        let plan = match &self.job {
+            Job::Strip(s) => s.plan.clone(),
+            Job::Spot(s) => s.plan.clone(),
+            _ => return,
+        };
+        self.look = n.w.time + AGAIN;
+        let size = plan.rows as f64 * plan.px;
+        let (a, b) = if plan.kind == Type::Strip { (plan.near, plan.near + size) } else { (plan.near - size / 2.0, plan.near + size / 2.0) };
+        // The covariance needs ground on the two sides, so a small image gets more of it.
+        let more = (1200.0 - (b - a)).max(200.0) / 2.0;
+        let alt = n.w.own[2];
+        let slant = |d: f64| d.hypot(alt + d * d / (2.0 * RE));
+        let (near, far) = (slant((a - more).max(100.0)), slant(b + more));
+        let gate = ((far - near) / 240.0).max(5.0);
+        let beam = Beam { az: self.az, near, size: gate, gates: ((far - near) / gate) as usize, fan: false };
+        let d = self.gmti.dwell(n.w, n.hw, beam);
+        self.gmti.update(n.w.time, 0, &d, gate, AGAIN, if plan.kind == Type::Strip { 150.0 } else { 4.0 });
+        self.out.push(Out::Movers(self.gmti.found(n.w.time)));
+    }
+
+    /// One beam of the wide map.
+    fn wide(&mut self, n: &Now, s: &mut Wide) -> f64 {
+        let hw = n.hw;
+        let step = 0.8 * hw.bw_az;
+        let most = (DBS_HALF / step).ceil() as i32;
+        let az = (f64::from(s.beam) * step).clamp(-DBS_HALF, DBS_HALF);
+        self.az = az;
+        self.fill = (f64::from(s.beam * s.dir + most) / f64::from(2 * most)) as f32;
+        let (near, px) = (s.plan.near, s.plan.px);
+        let d = self.gmti.dwell(n.w, hw, Beam { az, near, size: px, gates: DBS_ROWS, fan: true });
+        let sweep = f64::from(2 * most + 1) * d.time;
+        self.gmti.update(n.w.time, s.beam, &d, px, sweep, 3.2 * sweep);
+        self.out.push(Out::Movers(self.gmti.found(n.w.time)));
+        // The same pulses give a coarse map of the ground: each column takes its Doppler filter.
+        let col = |a: f64| (a / DBS_HALF + 1.0) / 2.0 * DBS_COLS as f64;
+        let (c0, c1) = (col(az - 0.55 * step).max(0.0) as usize, (col(az + 0.55 * step).ceil().max(0.0) as usize).min(DBS_COLS));
+        let angle = |c: usize| ((c as f64 + 0.5) / DBS_COLS as f64 * 2.0 - 1.0) * DBS_HALF;
+        let doppler = |a: f64| 2.0 * n.w.own_speed * a.cos() / hw.lambda;
+        let filter = d.prf / gmti::PULSES as f64;
+        let energy: f64 = crate::dsp::window(gmti::PULSES).iter().map(|w| f64::from(w * w)).sum();
+        for c in c0..c1 {
+            let a = angle(c);
+            // Width of the ground in one filter. At the nose it is the full beam.
+            let wide = (filter / (2.0 * n.w.own_speed / hw.lambda * a.sin().abs()).max(1e-9)).min(hw.bw_az);
+            let gain = 10f64.powf(hw.pattern_db(a - az, 0.0) / 10.0);
+            let v = (0..DBS_ROWS).map(|g| {
+                let r = near + (g as f64 + 0.5) * px;
+                let sin = ((n.w.own[2] + r * r / (2.0 * RE)) / r).min(1.0);
+                let dc = (1.0 - sin * sin).sqrt().max(0.05);
+                let k = ((doppler(a) - doppler(az)) * dc / filter).round() as i64;
+                let p: f32 = (-1..=1).map(|i| d.power[g * gmti::PULSES + (k + i).rem_euclid(gmti::PULSES as i64) as usize]).sum();
+                let size = r * dc * wide * px / dc.max(0.2) * 3.0;
+                db((f64::from(p) / (size * gain * energy * gmti::PULSES as f64)) as f32)
+            });
+            self.out.push(Out::Column(c, v.collect()));
+        }
+        let half = gmti::PULSES / 2;
+        let line: Vec<f32> = (0..gmti::PULSES).map(|i| (0..DBS_ROWS).map(|g| d.power[g * gmti::PULSES + (i + half) % gmti::PULSES]).sum()).collect();
+        let range: Vec<f32> = d.power.chunks(gmti::PULSES).map(|r| r.iter().sum()).collect();
+        self.spectrum = Some((level(&line), level(&range)));
+        self.span = d.prf;
+        let k = 0.5 / (d.echo.iter().map(|c| c.norm_sqr()).sum::<f32>() / d.echo.len() as f32).max(1e-20).sqrt();
+        self.echo = Some(Echo { iq: d.echo.iter().map(|c| c * k).collect(), prf: d.prf, shift: Some(0.0), pitch: 420.0 });
+        self.message = None;
+        if s.beam * s.dir >= most {
+            s.dir = -s.dir;
+        } else {
+            s.beam += s.dir;
+        }
+        d.time
     }
 
     // ---- Doppler beam sharpening ----

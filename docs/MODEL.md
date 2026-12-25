@@ -106,6 +106,10 @@ filters of its gate. In MPRF and LPRF, an echo must be stronger than the ground 
 On an engine blade line, the Doppler speed does not agree with the change of the range. The radar
 moves the lock when 12 CPIs show a line that is 7 dB stronger and agrees better with the range.
 
+When the lock has no echo, but an echo with the usual strength is near in range at another Doppler, the
+lock was on a wrong line. After 6 CPIs the radar moves the lock to that echo. In MPRF the range rate then
+shows the correct fold of the speed in less than 1 s.
+
 ## Speed in LPRF
 
 In LPRF, the Doppler repeats many times, for example each 15.6 kt in Ka band at 1.9 kHz. The change of
@@ -139,6 +143,10 @@ the beam from the ground when the echo is weak.
 The ground straight down also hides echoes. The width of this zone in Hz is larger in the high bands, and
 the PRF selection in a lock uses that width.
 
+In the memory, the angle rate grows as the target comes nearer: a straight flight keeps the product of
+range, range and angle rate constant. With a constant rate, the beam is behind the target after a long
+memory.
+
 ## SAR
 
 The engine makes I/Q samples for each range gate and each pulse, after the radar adds groups of pulses
@@ -160,5 +168,34 @@ comes from their Doppler, and the program does not draw it. Noise comes from the
 antenna, a high band or a long range makes a darker and noisier image. The finest strip detail is half of
 the antenna length.
 
+GMTI receives with three parts of the antenna. For each gate and each Doppler filter, the program measures
+the ground in the three channels near the gate, and removes it (space-time adaptive processing). What stays
+is an object that moves, and the three channels give its true direction. The program uses its true place
+only for `Hint`. In a test, 95 % of the movers on the wide map are correct, with a middle error of 22 m. A
+strip or a spotlight image and GMTI use the same pulses, but the program makes their samples separately.
+The PRF is correct for the speeds, and the program does not show the echoes from beyond the clear range.
+
 The scene is only for SAR and the map. The clutter of the other modes uses the patches in "Clutter".
 The aircraft flies exactly straight, so there is no motion error and no autofocus.
+
+## Type of the target
+
+Each aircraft is a group of points on its 3D model. An edge reflects more than smooth skin, and the body
+hides the points behind it. In a lock, the radar puts two kinds of pulses between the pulses of the track:
+
+- Wideband pulses with a resolution of 0.3 or 0.5 m (less fine in the low bands). They give the range
+  profile. While the target turns, the program adds the pulses with the correct phase for each pixel, and
+  this is the ISAR image. A turn of 2 to 4° in X band gives the same resolution in the two directions.
+- A burst of 2048 pulses at 20.48 kHz. Its spectrum shows the engine lines.
+
+NCTR compares the profile and the lines with the values of all 11 types. It does not use the true type.
+In a test of 66 looks at 10 and 25 nm, 65 gave the correct type and none gave a wrong type.
+
+These points are not as in a real radar:
+
+- The library comes from the same models as the targets, so the result is better than with real aircraft.
+- The number of blades and the engine speeds are approximate values.
+- The program removes the movement of the target exactly. A real radar needs autofocus for that.
+- A target turns with no bank angle.
+- The time for the extra pulses does not make the track weaker.
+- The track itself uses one point with a strength that changes, not the points of the model.

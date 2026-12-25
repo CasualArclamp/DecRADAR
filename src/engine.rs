@@ -7,11 +7,12 @@
 
 use crate::clutter::{self, Patch};
 use crate::dsp::{C32, Plans, Rng, circ, db, off_beam, on_beam, resample, spread, wrap};
+use crate::ident::{self, Id, Ident};
 use crate::sar::{self, Sar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
-use crate::world::{Antenna, C, Hardware, Look, NM, Platform, Scenario, Target, Turn, World};
+use crate::world::{Antenna, C, Hardware, KT, Look, NM, Platform, Scenario, Target, Turn, World};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -137,7 +138,7 @@ pub enum Cmd {
     Turn(Turn),
     AddTarget,
     /// A fighter in the direction of the beam: altitude and distance over the ground, metres.
-    Fighter(f64, f64),
+    Spawn(f64, f64, usize, Turn),
     /// Send the dish to its home switches: the step counts are correct again.
     Home,
     Reset,
@@ -228,7 +229,7 @@ pub struct Stt {
     /// After HPRF, which measures range poorly: search for the true range.
     find: Option<Find>,
     /// MPRF: sum and number of the last range errors.
-    lag: (f64, u32),
+    lag: (f64, u32, f64),
     /// Closure minus the rate of the measured range, m/s. It is not zero on a wrong line.
     slip: f64,
     /// Move the lock to the echo in this box. The number counts the CPIs without an echo.
@@ -335,7 +336,7 @@ impl Stt {
         let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
         // HPRF and MPRF measure the speed well, and LPRF continues with it.
         let doppler = matches!(from, Mode::Hprf | Mode::Mprf) && self.locked();
-        Self { doppler, off: 0, fit: Fit::default(), wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, votes: 0, slow: self.closure, ..self }
+        Self { doppler, off: 0, fit: Fit::default(), wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0, f64::NAN), slip: 0.0, pick: None, votes: 0, slow: self.closure, ..self }
     }
     pub fn locked(&self) -> bool {
         self.good >= 5
@@ -392,6 +393,8 @@ pub struct View {
     pub tracks: Vec<Track>,
     pub truth: Vec<Truth>,
     pub stt: Option<Stt>,
+    /// What the radar knows about the type of the locked target.
+    pub id: Option<Arc<Id>>,
     pub frame_s: f64,
     pub cursor: (f64, f64),
     /// Ground map: direction of the antenna, and the part of the aperture that is complete.
@@ -569,6 +572,7 @@ pub struct Engine {
     pub clicks: Vec<Click>,
     errors: VecDeque<[f32; 2]>,
     pub sar: Sar,
+    pub ident: Ident,
 }
 
 struct Cpi {
@@ -624,6 +628,7 @@ impl Engine {
             clicks: vec![],
             errors: VecDeque::new(),
             sar: Sar::new(seed),
+            ident: Ident::new(seed),
         };
         e.fly();
         e
@@ -821,12 +826,18 @@ impl Engine {
                 let az = (f64::from(self.rng.f32()) - 0.5) * 1.4;
                 let r = (15.0 + 40.0 * f64::from(self.rng.f32())) * NM;
                 let alt = (3.0 + 30.0 * f64::from(self.rng.f32())) * 304.8;
-                self.world.spawn(r, az, alt, 230.0, Turn::Hot, 0.0, 5.0);
+                let kind = (self.rng.u64() % ident::TYPES.len() as u64) as usize;
+                self.world.spawn(r, az, alt, ident::TYPES[kind].speed * KT, Turn::Hot, 0.0, kind);
             }
-            Cmd::Fighter(alt, distance) => {
+            Cmd::Spawn(alt, distance, kind, turn) => {
                 let az = self.stt.map_or(self.az, |s| s.az);
-                self.world.spawn(distance, az, alt, 270.0, Turn::Hot, 0.0, 5.0);
-                self.say("FIGHTER IN THE BEAM DIRECTION");
+                self.world.spawn(distance, az, alt, ident::TYPES[kind].speed * KT, turn, 0.0, kind);
+                let way = match turn {
+                    Turn::Course(c) => format!("COURSE {:03.0}", c.to_degrees().rem_euclid(360.0)),
+                    Turn::Cold => "OUTBOUND".into(),
+                    _ => "INBOUND".into(),
+                };
+                self.say(&format!("{} IN THE BEAM DIRECTION, {way}", ident::TYPES[kind].name));
             }
             Cmd::Home => {
                 self.dish.0.home();
@@ -885,7 +896,7 @@ impl Engine {
             turns: 0,
             fm: ([0.0; 9], 0),
             find: None,
-            lag: (0.0, 0),
+            lag: (0.0, 0, f64::NAN),
             slip: 0.0,
             pick: None,
             votes: 0,
@@ -967,7 +978,8 @@ impl Engine {
             let rot = C32::from_polar(1.0, step.rem_euclid(TAU) as f32);
             let mut ph = C32::from_polar(1.0, start as f32);
             // Engine blades (JEM): lines on the two sides of the body line, nose and tail.
-            let jem = 0.11 * l.aspect.cos().abs() as f32;
+            // Propellers and rotors: their lines are near the body line.
+            let jem = if t.jem < 1000.0 { 0.04 } else { 0.11 * l.aspect.cos().abs() as f32 };
             let jrot = C32::from_polar(1.0, (TAU * t.jem * wave.pri()).rem_euclid(TAU) as f32);
             let mut jp = C32::from_polar(jem, (TAU * t.jem * (self.world.time - dur)).rem_euclid(TAU) as f32);
             let mix = |f: C32| C32::new(0.55, 0.0) + f * 0.83;
@@ -1327,6 +1339,7 @@ impl Engine {
                     self.errors.pop_front();
                 }
                 self.stt = self.follow(s, &cpi, &sp, &power, notch, (az, el));
+                self.recognise(wave.duration());
             }
             None => {
                 if self.mode() == Mode::Pulse {
@@ -1360,6 +1373,22 @@ impl Engine {
         let now = self.world.time;
         self.plots.retain(|p| now - p.time < old);
         debug_assert!(power.len() >= ng);
+    }
+
+    /// Look at the locked target with wideband pulses and a burst for its engines.
+    fn recognise(&mut self, dt: f64) {
+        let now = self.world.time;
+        let on = self.stt.filter(|s| s.locked() && !s.hold && s.coast < 0.15);
+        let found = on.and_then(|s| self.nearest(&s).map(|t| (t.clone(), self.world.look(t), s)));
+        // The pulses must be on the target, not on the ground or on another echo.
+        let hit = found.filter(|(_, l, s)| (l.range - s.range).abs() < 400.0 && (l.closure - s.closure).abs() < 60.0);
+        if let Some((t, l, _)) = hit {
+            let air = self.hw.air(self.world.own[2], t.pos[2], l.range);
+            self.ident.step(now, dt, &t, &l, &self.hw, air, self.mode() != Mode::Pulse);
+        } else if on.is_some() || self.stt.is_none_or(|s| s.hold) {
+            // The lock is on something else. A memory track keeps the last result.
+            self.ident.stop();
+        }
     }
 
     fn sounds(&mut self, cpi: &Cpi, az: f64, el: f64) {
@@ -2082,6 +2111,32 @@ impl Engine {
                     }
                 }
             }
+            // No echo at the place of the lock, but an echo with the usual strength is near in
+            // range at another Doppler: the lock was on a wrong line. Go to that echo.
+            let aimed = (miss.0 / self.hw.bw_az).hypot(miss.1 / self.hw.bw_el) < 1.0;
+            if hit.is_none() && strict && aimed && !s.memory && s.coast > 0.25 && mode != Mode::Lprf && !ranging && s.find.is_none() {
+                let mut best: Option<(usize, usize, f32)> = None;
+                for gi in (w.tx..ng).filter(|gi| circ(*gi as f64 - g, ng as f64).abs() <= reach) {
+                    for k in 0..n {
+                        let (f, p) = (circ(k as f64 * bin, w.prf()), power[gi * n + k]);
+                        // 6 dB below the usual level, for the changes of the echo.
+                        if p > 8.0 * usual && f.abs() > notch && best.is_none_or(|b| p > b.2) && !self.altitude_line(&w, cpi.vm, gi as f64, f) {
+                            best = Some((gi, k, p));
+                        }
+                    }
+                }
+                let found = best.map(|(gi, k, _)| self.measure(&w, sp, power, gi, k)).filter(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8);
+                s.again = match found {
+                    Some(d) if (d.f - s.again.0).abs() < 3.0 * bin => (d.f, d.g, s.again.2 + 1),
+                    Some(d) => (d.f, d.g, 1),
+                    None => (0.0, 0.0, 0),
+                };
+                if s.again.2 >= 6 {
+                    let (f, gate) = (s.again.0, s.again.1);
+                    s.again.2 = 0;
+                    s.pick = Some((Box2 { wave: w, az: s.az, gates: (gate - 3.0, gate + 3.0), doppler: (f - 4.0 * bin, f + 4.0 * bin) }, 0));
+                }
+            }
         }
         // With MTI, a PRF can be blind for the target. Then the rest of the ground is not an echo.
         let hit = hit.filter(|d| mode != Mode::Pulse || !self.ctl.mti || s.good < 40 || f64::from(db(d.p)) > s.level - 12.0);
@@ -2237,18 +2292,24 @@ impl Engine {
             }
             // A wrong speed makes a constant range error. MPRF folds the speed, so correct it by
             // complete folds.
-            if mode == Mode::Mprf && s.fresh > 20 && s.coast == 0.0 {
-                s.lag = (s.lag.0 + e, s.lag.1 + 1);
-                if s.lag.1 == 100 {
+            // Two short measurements must agree: the first one after a new echo is not steady.
+            if mode == Mode::Mprf && s.fresh > 8 && s.coast < 0.5 {
+                s.lag = (s.lag.0 + e, s.lag.1 + 1, s.lag.2);
+                if s.lag.1 == 32 {
                     let fold = w.prf() * self.hw.lambda / 2.0;
-                    let wrong = (s.lag.0 / 100.0 * a / dt / fold).round() * fold;
-                    s.closure -= wrong;
-                    s.slow -= wrong;
-                    s.slip -= wrong;
-                    s.lag = (0.0, 0);
+                    let v = s.lag.0 / 32.0 * a / dt;
+                    let wrong = (v / fold).round() * fold;
+                    if wrong != 0.0 && (v - wrong).abs() < 0.3 * fold && (v - s.lag.2).abs() < 0.3 * fold {
+                        s.closure -= wrong;
+                        s.slow -= wrong;
+                        s.slip -= wrong;
+                        s.lag = (0.0, 0, f64::NAN);
+                    } else {
+                        s.lag = (0.0, 0, v);
+                    }
                 }
             } else {
-                s.lag = (0.0, 0);
+                s.lag = (0.0, 0, f64::NAN);
             }
             // A weak echo gives a poor angle: it has less weight.
             let a = gain(0.15) * f64::from(d.p / (d.p + 25.0));
@@ -2286,6 +2347,13 @@ impl Engine {
             s.narrow &= s.coast < 0.7;
             // Do not follow a noisy rate when there is no echo. Overhead, the flight goes on.
             let k = if s.el > 0.8 { 1.0 } else { (-dt / 0.4).exp() };
+            // A straight flight keeps range x range x angle rate constant: the rate grows when the
+            // target comes nearer. In a long memory, a constant rate puts the beam behind the target.
+            if s.el <= 0.8 && s.good > 40 {
+                let nearer = 1.0 + 2.0 * s.closure * dt / s.range;
+                s.usual.0 *= nearer;
+                s.az_rate *= nearer;
+            }
             s.az_rate = s.usual.0 + (s.az_rate - s.usual.0) * k;
             s.el_rate = s.usual.1 + (s.el_rate - s.usual.1) * k;
             if s.memory {
@@ -2333,6 +2401,7 @@ impl Engine {
                 })
                 .collect(),
             stt: self.stt,
+            id: self.ident.id.clone().filter(|_| self.stt.is_some()),
             frame_s: self.frame_s,
             cursor: self.cursor,
             sar: self.ctl.mapping().then_some((self.sar.az, self.sar.fill)),

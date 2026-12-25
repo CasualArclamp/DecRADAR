@@ -1,7 +1,7 @@
 [package]
 name = "decradar"
 description = "Radar search and track simulator with pulse, LPRF, MPRF and HPRF modes, computed from I/Q samples"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"

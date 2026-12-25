@@ -7,15 +7,21 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 
 ![A SAR strip map](docs/sar.png)
 
+![An ISAR image and the type of a locked target](docs/isar.png)
+
+![The GMTI map](docs/gmti.png)
+
 ![The dish selection screen](docs/select.png)
 
 ## What it does
 
 - It has four track modes: Pulse, PD HPRF, PD MPRF and PD LPRF.
-- It has a SAR mode for the airborne radar: strip map, spotlight and Doppler beam sharpening.
+- It has a SAR mode for the airborne radar: strip map, spotlight, Doppler beam sharpening and GMTI for
+  objects that move.
 - It shows a B-scope, a range-Doppler map, a map or height display, and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.
+- In a lock, it finds the type of the aircraft (NCTR) and makes an ISAR image of it in a turn.
 - You select the antennas at the start: frequency, diameter and type. They set the beam, the gain and
   the inertia. Search and track can use different antennas.
 - The ground radar has a dish with stepper motors, which can ring and lose steps. A small dish in

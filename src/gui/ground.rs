@@ -1,7 +1,8 @@
-//! The ground displays: the SAR image and the map.
+//!The ground displays: the SAR image and the map.
 
 use super::*;
 use crate::dsp::wrap;
+use crate::gmti::Found;
 use crate::sar::{DBS_COLS, DBS_HALF, DBS_ROWS, Mark, Out, Plan, ROWS, Type};
 use crate::scene;
 
@@ -24,6 +25,7 @@ pub struct Ground {
     polar: Vec<f32>,
     fresh: bool,
     marks: Vec<Mark>,
+    pub found: Arc<Found>,
     pic: Picture,
     /// Size, gain and image start for which the texture is correct.
     key: Option<(usize, usize, u32, usize)>,
@@ -56,13 +58,13 @@ impl Ground {
                     self.next = 0;
                     self.drawn = 0;
                     self.starts += 1;
-                    if p.kind == Type::Dbs {
+                    if p.kind.sector() {
                         self.polar = vec![f32::NEG_INFINITY; DBS_COLS * DBS_ROWS];
                     }
                     self.fresh = true;
                     self.plan = Some(p);
                 }
-                Out::Column(i, c) if self.plan.as_ref().is_some_and(|p| p.kind == Type::Dbs) => {
+                Out::Column(i, c) if self.plan.as_ref().is_some_and(|p| p.kind.sector()) => {
                     self.polar[i * DBS_ROWS..(i + 1) * DBS_ROWS].copy_from_slice(&c);
                     self.fresh = true;
                 }
@@ -72,6 +74,7 @@ impl Ground {
                     self.fresh = true;
                 }
                 Out::Mark(m) => self.marks.push(m),
+                Out::Movers(f) => self.found = f,
             }
         }
         let n = self.marks.len();
@@ -81,6 +84,11 @@ impl Ground {
 
 fn grey(db: f32, gain: f32) -> Color32 {
     Color32::from_gray((((db + gain - GREY.0) / (GREY.1 - GREY.0)).clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+/// Colour of a mover: red goes away, blue comes nearer.
+fn way(away: f64) -> Color32 {
+    if away > 0.0 { FAULT } else { TRACE }
 }
 
 fn nice(x: f64) -> f64 {
@@ -114,9 +122,10 @@ impl App {
         let kind = self.c.sar.kind;
         let text = plan.as_ref().filter(|p| p.kind == kind).map_or(String::new(), |p| match kind {
             Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
+            Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
             _ => format!("{:.1} m · {} look{}{} · click a place for a spotlight image", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }),
         });
-        let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING"][kind as usize];
+        let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA"][kind as usize];
         let s = Scope::new(ui, rect, title, &text);
         self.ask_height(if kind == Type::Spot { s.h.min(s.w) } else { s.h });
         let Some(plan) = plan.filter(|p| p.kind == kind) else {
@@ -127,16 +136,19 @@ impl App {
         let place = match kind {
             Type::Strip => self.draw_strip(&s, &plan, v.own_vel[1], dt),
             Type::Spot => self.draw_spot(&s, &plan),
-            Type::Dbs => self.draw_dbs(&s, &plan, v.own),
+            Type::Dbs | Type::Gmti => self.draw_dbs(&s, &plan, v.own),
         };
         let p = s.painter();
         // Screen place of an image pixel, and the opposite.
         let first = self.ground.next.saturating_sub(s.w) as f64;
         let to_screen = |c: f64, r: f64| place.min + vec2((c - if kind == Type::Strip { first } else { 0.0 }) as f32, r as f32) / ppp;
-        let per_px = if kind == Type::Dbs { self.dbs_scale(&s, &plan, v.own) } else { plan.px };
-        if kind != Type::Dbs {
+        let per_px = if kind.sector() { self.dbs_scale(&s, &plan, v.own) } else { plan.px };
+        if !kind.sector() {
             if self.hint {
                 self.draw_marks(&p, &plan, to_screen);
+            }
+            if self.c.sar.gmti {
+                self.draw_movers(&p, &plan, &v, to_screen);
             }
             let up = plan.right;
             note(&p, s.plot.min + vec2(8.0, 6.0), Align2::LEFT_TOP, if up { "near range" } else { "far range" }, TEXT);
@@ -167,7 +179,7 @@ impl App {
                     note(&p, pos2(s.plot.center().x, s.plot.min.y + 6.0), Align2::CENTER_TOP, &format!("resolution now {:.1} m", (plan.res / f64::from(part.max(0.01))).min(999.0)), AMBER);
                 }
             }
-            Type::Dbs => {
+            Type::Dbs | Type::Gmti => {
                 let own = pos2(s.plot.center().x, place.max.y);
                 let far = (plan.near + DBS_ROWS as f64 * plan.px) / NM;
                 for r in (1..=8).map(|i| nice(far / 3.0) * f64::from(i)).filter(|r| *r < far) {
@@ -175,6 +187,23 @@ impl App {
                     let arc = (0..=48).map(|k| (f64::from(k) / 24.0 - 1.0) * DBS_HALF).map(|a| own + vec2(a.sin() as f32, -a.cos() as f32) * q).collect();
                     p.add(egui::Shape::line(arc, Stroke::new(1.0, TRACE.gamma_multiply(0.35))));
                     note(&p, own + vec2(DBS_HALF.sin() as f32, -DBS_HALF.cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &format!("{r:.0} nm"), TEXT);
+                }
+                if kind == Type::Gmti {
+                    let at = |q: (f64, f64)| own + vec2((q.0 - v.own[0]) as f32, -(q.1 - v.own[1]) as f32) / (per_px as f32 * ppp);
+                    let one = 1.0 / ppp;
+                    for m in &self.ground.found.movers {
+                        let c = way(m.away);
+                        // The trail fades: the oldest place is dark.
+                        for (i, q) in m.trail.iter().enumerate().skip(1).rev() {
+                            p.rect_filled(Rect::from_center_size(at(*q), vec2(2.0, 2.0) * one), 0.0, c.gamma_multiply(0.7 / i as f32));
+                        }
+                        p.rect_filled(Rect::from_center_size(at(m.pos), vec2(4.0, 4.0) * one), 0.0, c);
+                    }
+                    if self.hint {
+                        for q in &self.ground.found.truth {
+                            p.circle_stroke(at(*q), 4.0, Stroke::new(one, OK.gamma_multiply(0.8)));
+                        }
+                    }
                 }
                 if let Some((az, _)) = v.sar {
                     p.line_segment([own, own + vec2(az.sin() as f32, -az.cos() as f32) * ((far * NM / per_px) as f32 / ppp)], Stroke::new(1.0, TRACE));
@@ -188,7 +217,7 @@ impl App {
             && resp.clicked()
         {
             let d = (q - place.min) * ppp;
-            let at = if kind == Type::Dbs {
+            let at = if kind.sector() {
                 let d = (q - pos2(plot.center().x, place.max.y)) * ppp;
                 (v.own[0] + f64::from(d.x) * per_px, v.own[1] - f64::from(d.y) * per_px)
             } else {
@@ -196,6 +225,85 @@ impl App {
             };
             self.spotlight(at.0, at.1);
         }
+    }
+
+    /// GMTI is on, alone or beside an image.
+    pub(super) fn moving(&self) -> bool {
+        self.c.mapping() && (self.c.sar.kind == Type::Gmti || self.c.sar.gmti && !self.c.sar.kind.sector())
+    }
+
+    /// The movers on a flat image: a symbol at the measured true place, with an arrow for the
+    /// direction to or from the radar, and a thin line to the place where the image shows it.
+    fn draw_movers(&self, p: &Painter, plan: &Plan, v: &View, at: impl Fn(f64, f64) -> egui::Pos2) {
+        let mut used: Vec<Rect> = vec![];
+        let own = v.own_vel[1];
+        for m in &self.ground.found.movers {
+            let place = |q: (f64, f64)| {
+                let q = plan.pixel(q.0, q.1);
+                at(q.0, q.1)
+            };
+            // The place at the time at which the strip shows it.
+            let mut m = m.clone();
+            if plan.kind == Type::Strip {
+                let then = v.own[1] - own * (v.time - m.last);
+                let dt = (m.pos.1 - m.away * m.range / own - then) / own;
+                m.pos = (m.pos.0 + m.away * m.az.sin() * dt, m.pos.1 + m.away * m.az.cos() * dt);
+            }
+            let q = place(m.pos);
+            if !p.clip_rect().contains(q) {
+                continue;
+            }
+            // The image puts an object where the ground has the same Doppler shift.
+            let shift = if plan.kind == Type::Strip { -m.away * m.range / own } else { -m.away / (own * m.az.sin().abs()) * m.range };
+            let along = if plan.kind == Type::Strip { (0.0, 1.0) } else { (-m.az.sin().signum() * m.az.cos(), m.az.sin().abs()) };
+            let wrong = place((m.pos.0 + along.0 * shift, m.pos.1 + along.1 * shift));
+            let c = way(m.away);
+            p.line_segment([q, wrong], Stroke::new(1.0, c.gamma_multiply(0.35)));
+            p.rect_stroke(Rect::from_center_size(q, vec2(9.0, 9.0)), 0.0, Stroke::new(1.5, c), StrokeKind::Middle);
+            let u = (m.az.sin() * m.away.signum(), m.az.cos() * m.away.signum());
+            let tip = place((m.pos.0 + u.0 * plan.px, m.pos.1 + u.1 * plan.px)) - q;
+            let u = tip / tip.length().max(1e-3);
+            let end = q + u * (10.0 + 2.0 * m.away.abs() as f32);
+            p.line_segment([q + u * 5.0, end], Stroke::new(1.5, c));
+            let side = vec2(-u.y, u.x) * 3.0;
+            p.line_segment([end, end - u * 5.0 + side], Stroke::new(1.5, c));
+            p.line_segment([end, end - u * 5.0 - side], Stroke::new(1.5, c));
+            let field = Rect::from_min_size(q + vec2(7.0, -20.0), vec2(56.0, 15.0));
+            if p.clip_rect().contains_rect(field) && !used.iter().any(|u| u.intersects(field)) {
+                used.push(field);
+                note(p, q + vec2(11.0, -13.0), Align2::LEFT_CENTER, &format!("{:.0} km/h", m.away.abs() * 3.6), c);
+            }
+        }
+    }
+
+    /// The list of the objects that move: the nearest to the middle of the image first.
+    pub(super) fn movers_panel(&self, ui: &mut Ui, rect: Rect) {
+        let f = &self.ground.found;
+        let s = Scope::new(ui, rect, "MOVERS", "speed to or from the radar");
+        let p = s.painter();
+        let out = f.movers.iter().filter(|m| m.away > 0.0).count();
+        let (x, mut y) = (s.plot.min.x + 10.0, s.plot.min.y + 6.0);
+        let mut line = |cols: [(&str, Color32); 5], size: f32| {
+            for ((t, c), at) in cols.iter().zip([0.0, 50.0, 118.0, 186.0, 266.0]) {
+                p.text(pos2(x + at, y), Align2::LEFT_TOP, t, font(size), *c);
+            }
+            y += size + 5.0;
+        };
+        let none = ("", TEXT);
+        line([(&format!("{} found", f.movers.len()), Color32::WHITE), none, (&format!("{out} away"), way(1.0)), (&format!("{} nearer", f.movers.len() - out), way(-1.0)), none], 13.0);
+        line([("No.", MUTED), ("nm", MUTED), ("azimuth", MUTED), ("km/h", MUTED), ("error m", MUTED)], 11.0);
+        let mut list: Vec<_> = f.movers.iter().collect();
+        list.sort_by(|a, b| b.last.total_cmp(&a.last).then(b.snr_db.total_cmp(&a.snr_db)));
+        for m in list.iter().take((s.plot.height() / 16.0) as usize) {
+            line([
+                (&m.id.to_string(), MUTED),
+                (&format!("{:.2}", m.range / NM), TEXT),
+                (&format!("{:+.1}°", m.az.to_degrees()), TEXT),
+                (&format!("{:.0} {}", m.away.abs() * 3.6, if m.away > 0.0 { "away" } else { "near" }), way(m.away)),
+                (&format!("{:.0}", m.sigma), MUTED),
+            ], 11.0);
+        }
+        s.border();
     }
 
     /// Ask for an image that has the height of its display, when the window keeps its size.
@@ -318,6 +426,8 @@ impl App {
         let m = self.dbs_scale(s, plan, own);
         let (w, h) = (s.w, s.h);
         let base = Self::dbs_base(s, plan, own, m) as f64;
+        // The ground is dim below the movers.
+        let gain = self.gain - if plan.kind == Type::Gmti { 9.0 } else { 0.0 };
         let g = &mut self.ground;
         let key = (w, h, self.gain.to_bits(), g.starts);
         if g.key.map(|k| (k.0, k.1, k.3)) != Some((w, h, g.starts)) || g.table.len() != w * h {
@@ -350,7 +460,7 @@ impl App {
                 }
                 let i = c as usize * DBS_ROWS + r as usize;
                 let v = if n == 1 { polar[i] } else { crate::dsp::db((0..n as usize).map(|k| power[i + k * DBS_ROWS]).sum::<f32>() / f32::from(n)) };
-                if polar[i] == f32::NEG_INFINITY { SCOPE } else { grey(v, self.gain) }
+                if polar[i] == f32::NEG_INFINITY { SCOPE } else { grey(v, gain) }
             });
             let px = px.collect();
             g.pic.set(s.ui, "sar", w, h, px);
@@ -421,7 +531,7 @@ impl App {
                     [(a, 0.0), (b, 0.0), (b, n), (a, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect()
                 }
                 Type::Spot => [(0.0, 0.0), (n, 0.0), (n, n), (0.0, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect(),
-                Type::Dbs => {
+                Type::Dbs | Type::Gmti => {
                     let g = |c: f64, r: f64| {
                         let q = plan.world(c, r, v.own);
                         at(q.0, q.1)
@@ -432,7 +542,7 @@ impl App {
             };
             let mut line = corners.clone();
             line.push(corners[0]);
-            if plan.kind != Type::Dbs {
+            if !plan.kind.sector() {
                 p.add(egui::Shape::convex_polygon(corners.clone(), AMBER.gamma_multiply(0.18), Stroke::NONE));
             }
             p.add(egui::Shape::line(line, Stroke::new(1.0, AMBER)));
@@ -538,23 +648,28 @@ impl App {
         g.map.draw(&s.painter(), s.plot);
     }
 
-    /// The titles of the display that shows the map or the height.
+    /// The titles of the side display: the map, the height, and the type in a lock.
     pub(super) fn side_titles(&mut self, ui: &Ui, rect: Rect) {
         let mut x = rect.min.x + 4.0;
-        for (name, on) in [("MAP", true), ("HEIGHT", false)] {
-            if self.c.mapping() && !on {
+        let now = if self.shows_id() { "ID" } else if self.map_side { "MAP" } else { "HEIGHT" };
+        for name in ["ID", "MAP", "HEIGHT"] {
+            if name == "ID" && !self.locked_on() || name == "HEIGHT" && self.c.mapping() {
                 continue;
             }
+            let on = name == now;
             let g = ui.painter().layout_no_wrap(name.into(), font(12.0), Color32::PLACEHOLDER);
             let r = Rect::from_min_size(pos2(x, rect.min.y + 3.0), g.size());
             let resp = ui.interact(r.expand2(vec2(4.0, 2.0)), ui.id().with(name), Sense::click());
-            let c = if self.map_side == on { AMBER } else if resp.hovered() { Color32::WHITE } else { MUTED };
+            let c = if on { AMBER } else if resp.hovered() { Color32::WHITE } else { MUTED };
             ui.painter().galley(r.min, g, c);
-            if self.map_side != on {
+            if !on {
                 ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, c));
             }
-            if resp.on_hover_text("Show the map or the height display here (N)").clicked() {
-                self.map_side = on;
+            if resp.on_hover_text("Show this display here (N)").clicked() {
+                self.id_side = name == "ID";
+                if name != "ID" {
+                    self.map_side = name == "MAP";
+                }
             }
             x = r.max.x + 14.0;
         }
@@ -565,7 +680,7 @@ impl App {
         heading(ui, "GROUND MAP");
         let s = &mut self.c.sar;
         let old = s.kind;
-        choice(ui, "Type", &mut s.kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS")]);
+        choice(ui, "Type", &mut s.kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS"), (Type::Gmti, "GMTI")]);
         if s.kind != old {
             s.spot = None;
             s.res = if s.kind == Type::Spot { 1.0 } else { s.res.max(3.0) };
@@ -576,14 +691,15 @@ impl App {
                 choice(ui, "Looks", &mut s.looks, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]);
             }
             Type::Spot => choice(ui, "Detail", &mut s.res, &[(3.0, "3 m"), (1.0, "1 m"), (0.3, "0.3 m")]),
-            Type::Dbs => {}
+            Type::Dbs | Type::Gmti => {}
         }
-        if s.kind != Type::Dbs {
+        if !s.kind.sector() {
             let side = s.right;
             choice(ui, "Look", &mut s.right, &[(false, "Left, sea"), (true, "Right, land")]);
             if side != s.right {
                 s.spot = None;
             }
+            choice(ui, "Movers", &mut s.gmti, &[(false, "Off"), (true, "GMTI")]);
         }
         slide(ui, "Range", &mut s.range, 5.0..=40.0, 0.5, " nm");
         if s.kind == Type::Spot && ui.button("Next place").on_hover_text("Make an image of the next airfield, town, depot or lake").clicked() {
