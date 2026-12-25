@@ -24,6 +24,7 @@ Options:
   --dish N           antenna diameter in metres
   --type T           dish | cassegrain | flat
   --track B,N        own antenna for the lock: band and diameter in metres
+  --power N          peak transmit power in kW
   --feed F           wide | pencil: the search beam of the ground dish
   --select           open the dish selection screen (the default with no radar options)
   --scenario N       1 pair, 2 low intruder, 3 beam turns, 4 tail chase, 5 raid
@@ -73,7 +74,7 @@ fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let c = &mut a.opt.controls;
     let (mut tilt, mut scan, mut select, mut any) = (None, None, false, false);
-    let (mut band, mut size, mut feed) = (None, None, None);
+    let (mut band, mut size, mut feed, mut power) = (None, None, None, None);
     let (mut ghz, mut kind, mut track) = (None, None, None);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
@@ -115,6 +116,7 @@ fn parse() -> Result<Args, String> {
                 let b = Band::ALL.iter().find(|x| x.1.eq_ignore_ascii_case(b)).ok_or(format!("unknown band '{b}'"))?.0;
                 track = Some((b, num::<f64>(n.into())?));
             }
+            "--power" => power = Some(num::<f64>(val()?)? * 1e3),
             "--dish" => size = Some(num::<f64>(val()?)?),
             "--feed" => {
                 feed = Some(match val()?.as_str() {
@@ -211,7 +213,8 @@ fn parse() -> Result<Args, String> {
     }
     let base = Antenna::of(c.platform);
     let new = Antenna::new(c.platform, band.unwrap_or(base.band), size.unwrap_or(base.size));
-    c.antenna = Antenna { ghz: ghz.unwrap_or(new.ghz), kind: kind.unwrap_or(new.kind), feed: feed.unwrap_or(new.feed), ..new }.fit(c.platform);
+    let part = power.map_or(1.0, |w| w / new.usual_w(c.platform));
+    c.antenna = Antenna { power: part, ghz: ghz.unwrap_or(new.ghz), kind: kind.unwrap_or(new.kind), feed: feed.unwrap_or(new.feed), ..new }.fit(c.platform);
     c.track = track.map(|(b, n)| Antenna::new(c.platform, b, n).fit(c.platform));
     c.drive = Drive::of(c.mass_size());
     c.scan = scan.unwrap_or(c.antenna.scan(c.platform));

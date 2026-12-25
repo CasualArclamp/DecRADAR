@@ -68,6 +68,10 @@ impl Controls {
         let track = self.track.unwrap_or(self.antenna);
         [Hardware::new(self.platform, &self.antenna, false), Hardware::new(self.platform, &track, true)]
     }
+    /// Detection range with the usual power: it sets the distances of the scenario.
+    fn scene(&self) -> f64 {
+        Hardware::new(self.platform, &self.antenna.usual(), false).reach()
+    }
     /// The largest antenna sets the inertia of the mount.
     pub fn mass_size(&self) -> f64 {
         self.track.map_or(0.0, |t| t.size).max(self.antenna.size)
@@ -616,7 +620,7 @@ impl Engine {
         let beams = ctl.beams();
         let mut e = Self {
             ctl,
-            world: World::new(ctl.platform, ctl.scenario, beams[0].reach(), 0.0),
+            world: World::new(ctl.platform, ctl.scenario, ctl.scene(), 0.0),
             hw: beams[0],
             beams,
             rng: Rng::new(seed),
@@ -685,15 +689,27 @@ impl Engine {
         if old.platform != c.platform {
             self.dish = (Axis::at(self.az), Axis::at(0.0));
         }
-        if old.platform != c.platform || old.antenna != c.antenna {
+        // Another power changes the echoes, but not the scene.
+        if old.antenna.usual() == c.antenna.usual() && old.platform == c.platform && (old.antenna != c.antenna || old.track != c.track) {
+            let before = self.beams;
+            self.beams = c.beams();
+            // The levels of the ground and of the locked echo change with the power.
+            self.map = Map::default();
+            self.past.clear();
+            self.patch_time = -1.0;
+            if let Some(s) = self.stt.as_mut().filter(|_| old.track.map(Antenna::usual) == c.track.map(Antenna::usual)) {
+                let i = usize::from(s.narrow);
+                let more = 10.0 * (self.beams[i].peak_w / before[i].peak_w).log10();
+                s.level += more;
+                s.snr_db += more as f32;
+            }
+        }
+        if old.platform != c.platform || old.antenna.usual() != c.antenna.usual() {
             self.beams = c.beams();
             self.hw = self.beams[0];
             self.patch_time = -1.0;
-            self.world = World::new(c.platform, c.scenario, self.hw.reach(), self.world.time);
+            self.world = World::new(c.platform, c.scenario, c.scene(), self.world.time);
             self.clear();
-        } else if old.track != c.track {
-            self.beams = c.beams();
-            self.patch_time = -1.0;
         } else if old.scenario != c.scenario {
             self.world.load(c.scenario);
             self.clear();
@@ -880,7 +896,7 @@ impl Engine {
                 self.say("DISH HOMED");
             }
             Cmd::Reset => {
-                self.world = World::new(self.ctl.platform, self.ctl.scenario, self.hw.reach(), self.world.time);
+                self.world = World::new(self.ctl.platform, self.ctl.scenario, self.ctl.scene(), self.world.time);
                 self.fly();
                 self.clear();
             }

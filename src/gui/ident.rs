@@ -141,7 +141,7 @@ impl App {
     /// The ISAR image in the middle of a place, or why there is none.
     fn isar(&mut self, ui: &Ui, p: &Painter, place: Rect, id: &Id) {
         let Some(m) = &id.image else {
-            let text: [&str; 2] = if id.simple { ["no ISAR in Pulse:", "the mode has no Doppler"] } else { ["ISAR needs a turn", "of the target"] };
+            let text: [&str; 2] = if id.simple { ["no ISAR in Pulse:", "the mode has no Doppler"] } else { ["ISAR needs another view angle:", "a turn, or a flight across"] };
             let c = place.center();
             p.text(c - vec2(0.0, 16.0), Align2::CENTER_CENTER, text[0], font(12.0), MUTED);
             p.text(c, Align2::CENTER_CENTER, text[1], font(12.0), MUTED);

@@ -102,6 +102,8 @@ pub struct Antenna {
     /// Diameter, metres.
     pub size: f64,
     pub feed: Feed,
+    /// Transmit power, relative to the usual power of the band.
+    pub power: f64,
 }
 
 impl Antenna {
@@ -114,7 +116,17 @@ impl Antenna {
     /// An antenna with the usual frequency, type and feed.
     pub fn new(p: Platform, band: Band, size: f64) -> Self {
         let (kind, feed) = if p == Platform::Ground { (Kind::Dish, Feed::Wide) } else { (Kind::Flat, Feed::Pencil) };
-        Self { band, ghz: band.ghz()[1], kind, size, feed }
+        Self { band, ghz: band.ghz()[1], kind, size, feed, power: 1.0 }
+    }
+    /// Lowest and highest power, relative to the usual power.
+    pub const POWER: (f64, f64) = (0.001, 30.0);
+    /// Usual peak power of the transmitter, watts.
+    pub fn usual_w(&self, p: Platform) -> f64 {
+        self.band.values().0 * if p == Platform::Airborne { 0.5 } else { 1.0 }
+    }
+    /// The same antenna with the usual power.
+    pub fn usual(self) -> Self {
+        Self { power: 1.0, ..self }
     }
     /// Wavelength of the carrier, metres.
     pub fn lambda(&self) -> f64 {
@@ -141,6 +153,7 @@ impl Antenna {
         self.ghz = self.ghz.clamp(lo, hi);
         let (a, b) = self.limits(p);
         self.size = self.size.clamp(a, b);
+        self.power = self.power.clamp(Self::POWER.0, Self::POWER.1);
         self
     }
 }
@@ -165,14 +178,12 @@ pub struct Hardware {
 impl Hardware {
     /// The values for an antenna. `track`: the pencil beam of a dish with a wide search feed.
     pub fn new(p: Platform, a: &Antenna, track: bool) -> Self {
-        let (power, air_db) = a.band.values();
+        let air_db = a.band.values().1;
         let (_, eff, lobes_db) = a.kind.values();
         let lambda = a.lambda();
         let bw = a.beam().to_radians();
-        let (peak_w, loss_db) = match p {
-            Platform::Airborne => (power / 2.0, 6.0),
-            Platform::Ground => (power, 8.0),
-        };
+        let loss_db = if p == Platform::Airborne { 6.0 } else { 8.0 };
+        let peak_w = a.usual_w(p) * a.power;
         let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
         let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
         let bw_el = if wide { (5.0 * bw).min(30f64.to_radians()) } else { bw };

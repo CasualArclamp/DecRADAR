@@ -277,6 +277,36 @@ fn lock_stops_at_the_gimbal_limit() {
     assert!(!c.past_gimbal(1.2, 0.0) && c.past_gimbal(1.0, 1.0) && c.past_gimbal(-3.0, 0.0));
 }
 
+/// The transmit power changes the echo and the range, but not the scene and not the lock.
+#[test]
+fn transmit_power_changes_the_echo() {
+    use decradar::world::Hardware;
+    let g = Platform::Ground;
+    let a = Antenna::of(g);
+    let more = Antenna { power: 16.0, ..a };
+    let (r, r16) = (Hardware::new(g, &a, true).reach(), Hardware::new(g, &more, true).reach());
+    assert!(r16 / r > 1.6 && r16 / r <= 2.0, "{r} {r16}");
+    for mode in [Mode::Pulse, Mode::Mprf] {
+        let c = Controls { mode, platform: g, antenna: a, scan: 20.0, bars: 1, tilt: 6.0, clutter: false, ..Default::default() };
+        let mut e = Engine::new(c, 2);
+        e.world.targets.truncate(1);
+        let t = &mut e.world.targets[0];
+        t.pos = [0.0, 20.0 * NM, 5000.0];
+        let id = t.id;
+        run(&mut e, 4.0);
+        let l = e.world.look(&e.world.targets[0]);
+        e.command(Cmd::Lock(l.az, l.range));
+        run(&mut e, 6.0);
+        let before = e.stt.expect("a lock").snr_db;
+        e.control(Controls { antenna: Antenna { power: 0.05, ..a }, ..e.ctl });
+        run(&mut e, 5.0);
+        let after = e.stt.expect("the lock stays").snr_db;
+        println!("{mode:?}: {before:.1} dB, then {after:.1} dB");
+        assert_eq!(e.world.targets[0].id, id);
+        assert!((before - after - 13.0).abs() < 6.0);
+    }
+}
+
 /// A held place does not move, and the dish points at it.
 #[test]
 fn hold_stays() {
