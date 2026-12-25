@@ -113,7 +113,10 @@ fn beam_turn_breaks_lock() {
     run(&mut e, 4.0);
     assert!(e.stt.is_some(), "no lock before the turn");
     e.command(Cmd::Turn(Turn::Beam));
-    run(&mut e, 25.0);
+    run(&mut e, 15.0);
+    assert!(e.stt.is_some_and(|s| s.memory), "no memory: {:?}", e.stt);
+    // The target does not come out of the ground clutter: the memory must end.
+    run(&mut e, 30.0);
     assert!(e.stt.is_none(), "{:?}", e.stt);
 }
 
@@ -850,6 +853,39 @@ fn dish_tracks_a_high_fighter() {
                 }
                 println!("{mode:?} {feet:.0} ft {nm} nm: tilt {:.0}, {seen} plots, held {held:.1} of 25 s, highest {:.1} deg, range error {worst:.0} m, {}", e.ctl.tilt, top.to_degrees(), e.view(0.0).message);
                 assert!(seen > 0 && held > 20.0);
+            });
+        }
+    });
+}
+
+/// A target turns across the beam and back. The lock waits in the memory and does not follow the ground.
+#[test]
+fn lock_survives_a_beam_turn() {
+    let p = Platform::Airborne;
+    std::thread::scope(|s| {
+        for (band, auto, seed) in [(Band::Ku, true, 0), (Band::Ku, true, 3), (Band::X, true, 1), (Band::X, false, 2)] {
+            s.spawn(move || {
+                let c = Controls { mode: Mode::Mprf, auto_prf: auto, platform: p, antenna: Antenna::new(p, band, 0.65), scenario: Scenario::Beam, scale: 80.0, centre: -10.0, ..Default::default() };
+                let mut e = Engine::new(c, seed);
+                run(&mut e, 12.0);
+                while e.stt.is_none() && e.world.time < 24.0 {
+                    let l = e.world.look(&e.world.targets[0]);
+                    e.command(Cmd::Lock(l.az, l.range));
+                    e.step();
+                }
+                let from = e.world.time;
+                let (mut memory, mut worst) = (0.0, 0f64);
+                while e.world.time < from + 45.0 {
+                    let before = e.world.time;
+                    e.step();
+                    let s = e.stt.unwrap_or_else(|| panic!("{band:?} seed {seed}: lost after {:.0} s", before - from));
+                    let l = e.world.look(&e.world.targets[0]);
+                    memory += if s.memory { e.world.time - before } else { 0.0 };
+                    worst = worst.max((s.el - l.el).abs().to_degrees());
+                }
+                let (s, l) = (e.stt.unwrap(), e.world.look(&e.world.targets[0]));
+                println!("{band:?} auto {auto} seed {seed}: memory {memory:.1} s, elevation error {worst:.2} deg, range error {:.0} m", s.range - l.range);
+                assert!(memory > 3.0 && worst < 1.0 && (s.range - l.range).abs() < 100.0 && s.coast < 0.5);
             });
         }
     });

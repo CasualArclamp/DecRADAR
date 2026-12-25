@@ -100,18 +100,25 @@ pub fn dwell(mode: Mode, scale_nm: f64, turn: usize) -> Vec<Wave> {
 
 /// The CPI for a track on one target: select the PRF that keeps the echo clear of the
 /// transmitter pulse and of the clutter line.
-pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: Option<(f64, f64)>, now: Option<Wave>) -> Wave {
+pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: Option<(f64, f64, f64)>, now: Option<Wave>) -> Wave {
     let good = |w: &Wave| {
         let g = w.fold(range);
         let f = crate::dsp::circ(fd, w.prf()).abs();
         let guard = 4.5 * w.prf() / w.pulses as f64 + notch;
         // The strong ground return from straight down, in the same gates and filters.
-        if let Some((r, fa)) = down
-            && crate::dsp::circ(fd - fa, w.prf()).abs() < 1800.0
+        if let Some((r, fa, width)) = down
+            && crate::dsp::circ(fd - fa, w.prf()).abs() < width
             && crate::dsp::circ(g - w.fold(r) - 3.0, w.gates as f64).abs() < 9.0
             && w.gates > 40
         {
             return -1.0;
+        }
+        // Just after that echo, the steep ground around it has many Doppler values.
+        if let Some((r, ..)) = down
+            && w.gates > 40
+            && crate::dsp::circ(g - w.fold(r) - 1.5, w.gates as f64).abs() < 4.5
+        {
+            return 0.0;
         }
         (g - w.tx as f64 - 1.0).min(w.gates as f64 - g - 2.0).min((f - guard) / w.prf() * w.gates as f64)
     };

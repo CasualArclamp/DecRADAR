@@ -111,3 +111,18 @@ Straight overhead, the closure is near zero, so the ground filter removes the bo
 predicts a straight flight for some seconds. In a scan, only the engine lines remain there, and they
 can make extra tracks. In other directions, the radar removes the engine lines at the place of a
 stronger echo.
+
+## Memory in the ground clutter
+
+When the echo disappears near the speed of the ground, the lock keeps the usual angle rates and takes the
+speed of the ground. An echo can end the memory only when all of these are true:
+
+- It is not more than 15 dB weaker than the usual echo.
+- It is near the predicted range and direction.
+- Its range and speed agree in 5 CPIs.
+
+In a good lock, an echo from a direction that does not agree with the prediction is not used. This keeps
+the beam from the ground when the echo is weak.
+
+The ground straight down also hides echoes. The width of this zone in Hz is larger in the high bands, and
+the PRF selection in a lock uses that width.

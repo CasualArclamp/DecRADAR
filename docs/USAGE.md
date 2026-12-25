@@ -91,6 +91,13 @@ yourself, drag a box over it. A click makes a small box.
 - In a scan, the radar locks the track or plot in the box. Push `Space` first, because the map changes fast.
 - In Pulse mode, drag the box on the A-SCOPE.
 
+## A target that turns across the beam
+
+When a target turns across the beam, its closure is the same as that of the ground. The ground then hides
+the echo. The strip shows `MEMORY`: the lock continues on the last good path and waits for an echo that
+is as strong as the target. When the target turns again, the lock goes back to it. After 25 seconds with no
+echo, the lock ends.
+
 ## Auto PRF
 
 With `Auto PRF`, the radar selects the mode after the lock. The mode that you selected stays for the

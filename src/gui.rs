@@ -666,7 +666,7 @@ impl App {
                 let (text, c) = match self.view.as_ref().and_then(|v| v.stt.filter(|s| !s.hold).map(|s| (v, s))) {
                     Some((v, s)) => {
                         let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
-                        let (t, c) = if blind { ("blind range", AMBER) } else if s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
+                        let (t, c) = if blind { ("blind range", AMBER) } else if s.memory || s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
                         (format!("{:.2} kHz · {t}", v.wave.prf() / 1e3), c)
                     }
                     None if on => ("selects after the lock".into(), MUTED),
@@ -845,7 +845,7 @@ impl App {
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
-            Some(s) if s.locked() => (if s.notched { "NOTCH" } else { "COAST" }, AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
+            Some(s) if s.locked() => (if s.memory { "MEMORY" } else if s.notched { "NOTCH" } else { "COAST" }, AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             Some(_) => ("ACQUIRE", AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             None if self.c.paused => ("PAUSED", AMBER, BAR),
             None => ("SEARCH", TRACE, BAR),
