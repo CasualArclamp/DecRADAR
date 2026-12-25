@@ -2023,7 +2023,8 @@ impl Engine {
             if s.good == 0 { 6.0 } else { 1.6 }
         } else if mode == Mode::Lprf && s.good == 0 {
             // The dish also needs time to turn to an old plot.
-            10.0 + (s.blur + if s.blur > 0.0 { 350.0 * (self.world.time - s.since) } else { 0.0 }) / w.gate_m()
+            // An old plot has its own allowance for the flight since then.
+            if s.blur > 0.0 { 4.0 + (s.blur + 350.0 * (self.world.time - s.since)) / w.gate_m() } else { 10.0 }
         } else if acquiring { if matches!(mode, Mode::Pulse | Mode::Lprf) { 10.0 } else { 5.0 } } else if s.memory { 1.6 + 0.3 * s.coast } else { 1.6 + 2.0 * s.coast };
         // Pointing error of the dish: the monopulse angle is relative to the beam.
         let miss = off_beam(beam, s.az, s.el);
@@ -2085,7 +2086,10 @@ impl Engine {
                 for k in 0..n {
                     let f = circ(k as f64 * bin, w.prf());
                     let p = power[gi * n + k];
-                    if p < least || p < top || f.abs() < notch || circ(f - fp, w.prf()).abs() > window {
+                    // For the first echo of an LPRF lock, the range gate is wide. An echo near the
+                    // plot is better than a stronger aircraft far from it.
+                    let near = if mode == Mode::Lprf && s.good == 0 { 1.0 / (1.0 + (2.0 * circ(gi as f64 - g, ng as f64) / reach).powi(2)) as f32 } else { 1.0 };
+                    if p < least || p * near < top || f.abs() < notch || circ(f - fp, w.prf()).abs() > window {
                         continue;
                     }
                     // The local floor: the other gates at this Doppler, or the other filters.
@@ -2106,7 +2110,7 @@ impl Engine {
                         continue;
                     }
                     if (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8 {
-                        top = p;
+                        top = p * near;
                         hit = Some(d);
                     }
                 }
