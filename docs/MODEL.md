@@ -59,8 +59,12 @@ beam, or to the track antenna, when the angle is good. The track antenna must al
 | HPRF | 187 to 215 kHz | 3 × 2048 pulses | FM ranging | Direct |
 
 On the 160 nm scale, Pulse has 16 pulses and LPRF has 32. In a lock the engine selects a PRF that
-keeps the echo clear of the transmitter pulse, the clutter and the altitude return. With `Auto PRF`
-off, the PRF at the start of the lock stays.
+keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
+
+`Auto PRF` changes between HPRF, MPRF and LPRF in a lock. HPRF stays while the closure is more than
+120 m/s above the speed of the own aircraft (ground radar: above zero). HPRF measures the range only
+roughly, so the radar measures it again after HPRF: eight CPIs with different PRFs must agree. MPRF
+corrects a speed that is wrong by complete folds, because such a speed makes a constant range error.
 
 `MTI` in Pulse mode subtracts the level of the last scan, in dB, from the level of this scan. It
 uses the highest level of the near cells, so that the wind and small beam errors leave no edges.

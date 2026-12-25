@@ -61,6 +61,20 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | `T` | Truth on or off |
 | `M` | Mute |
 
+## Auto PRF
+
+With `Auto PRF`, the radar selects the mode after the lock. The mode that you selected stays for the
+search, and it comes back after the lock.
+
+| Mode | When |
+|---|---|
+| HPRF | The target is more than 20 nm away and closes fast |
+| LPRF | The target is less than 10 nm away, and the beam does not touch the ground |
+| MPRF | All other targets, for example a target that turns away |
+
+The ranges are smaller for a radar with a short range. `Auto PRF` does nothing in Pulse mode. If you
+select a mode in a lock, `Auto PRF` goes off.
+
 ## Ground echoes in Pulse mode
 
 Pulse mode has no Doppler, so it can lock a hill, a building or a mast. Click a bright place on the
@@ -83,8 +97,8 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 
 ## Things to try
 
-1. Lock a target in MPRF, and set `Auto PRF` to off. The PRF of the lock stays. The echo fades when
-   the target comes to a blind range. Set `Auto PRF` to on, and the radar selects a clear PRF.
+1. Set `Auto PRF` to on, and lock a target far away. The radar changes to HPRF. Then push `Cold`, and
+   the radar changes to MPRF before the echo comes into the clutter.
 2. Select `Beam turns` and MPRF, and lock the target. The lock breaks when the target flies across.
 3. Select `Low intruder` with a tilt of -6°. Compare Pulse with MPRF.
 4. Select `Tail chase` and HPRF. The target is in the sidelobe clutter.

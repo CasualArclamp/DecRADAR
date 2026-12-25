@@ -31,7 +31,7 @@ Options:
   --tilt N           antenna elevation in degrees
   --velocity         HPRF velocity search
   --mti              Pulse mode: subtract the last scan from the B-scope
-  --fixed-prf        keep the PRF of the lock
+  --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
   --hint             mark where the targets are
   --lock N           lock the best track after N seconds
@@ -118,7 +118,7 @@ fn parse() -> Result<Args, String> {
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,
             "--mti" => c.mti = true,
-            "--fixed-prf" => c.auto_prf = false,
+            "--auto-prf" => c.auto_prf = true,
             "--truth" => a.opt.truth = true,
             "--hint" => a.opt.hint = true,
             "--lock" => a.opt.lock = Some(num(val()?)?),
