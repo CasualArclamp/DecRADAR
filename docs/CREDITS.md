@@ -12,6 +12,7 @@ From [FGAddon](https://svn.code.sf.net/p/flightgear/fgaddon/trunk/Aircraft/):
 |---|---|
 | 757-200 | Liam Gathercole, Skyop, Isais Prestes, Juuso Tapaninen, John Williams |
 | 747-400 | Gijs de Rooy and others |
+| 737-800 | The FlightGear 737-800 authors |
 | ATR-72-500 | Ryan Miller |
 | C-130 | Emmanuel Baranger, Didier Fabert |
 | KC-135 | Innis Cunningham, Vivian Meazza, David Culp, Julien Pierru |

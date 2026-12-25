@@ -338,7 +338,7 @@ fn apron(p: f64, q: f64, base: f64, c: (i64, i64)) -> Ground {
     }
     // Rows from the taxiway: middle, distance between aircraft, and the types.
     const ROWS: [[(f64, f64, &[usize]); 3]; 2] = [
-        [(252.0, 80.0, &[B747, B757, B747, B757]), (325.0, 46.0, &[B757]), (382.0, 36.0, &[ATR72])],
+        [(252.0, 80.0, &[B747, B757, B747, B737]), (325.0, 46.0, &[B737, B757, B737]), (382.0, 36.0, &[ATR72])],
         [(248.0, 68.0, &[B52, KC135, C130, B52]), (308.0, 24.0, &[F15, F16, F15, A10]), (366.0, 24.0, &[F16, UH60, A10, F15])],
     ];
     for (r, (mid, gap, types)) in ROWS[usize::from(war)].iter().enumerate() {

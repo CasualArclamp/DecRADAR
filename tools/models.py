@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "reference" / "models"
 # Lights, effects, spare parts and the inside: not a part of the shape.
 SKIP = re.compile(r"spot|light|lnd|beam|flame|flash|parachute|chute|interior|cabin|seat|pilot|shadow|glow|contrail|smoke|"
-                  r"disc|disk|propblur|blur|stewardess|fuelhose|boom_?down|hud|panel-|cockpit(?!shell|windows)|tracer|water|wake|trous|^rect$|reverser_", re.I)
+                  r"disc|disk|propblur|blur|stewardess|fuelhose|boom_?down|hud|panel-|cockpit(?!shell|windows)|tracer|water|wake|trous|^rect$", re.I)
 
 # name, files with an offset, metres for each cell, radar kind, extra names to skip
 P, B = "planes/", "buildings/"
@@ -44,7 +44,10 @@ MODELS = [
     ("containers", "ContArea200", 0.3), ("tank", "KOFF_Tank_20M", 0.2),
 ]] + [(n, [(B + f + ".ac", 0, 0, 0)], 0.4, "ship", None) for n, f in [
     ("container ship", "HamburgExpress"), ("cruise ship", "cruise_ship"), ("cruiser", "CG47"), ("frigate", "OliverPerryFFG"),
-]]
+]] + [
+    # Its parts are in Models/ of the aircraft, with no prefix "737-". "a-light" is a lamp.
+    ("737", [(P + f"737-{f}.ac", 0, 0, 0) for f in ("800", "LWing", "RWing", "HorzStab", "VertStab", "winglet")], 0.2, "plane", "^a-light"),
+]
 
 
 def load(path):
