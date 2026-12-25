@@ -34,7 +34,7 @@ column at the left has these tabs:
 | `Dish` | The stepper motors, ground dish only |
 | `Target` | The scenario, orders for the target, and a new aircraft |
 | `Sound` | The volume and the level of each sound |
-| `View` | Marks, clutter, waterfall type, gain and the signal chain |
+| `View` | Marks, clutter, guard channel, waterfall type, gain and the signal chain |
 
 ## Displays
 
@@ -130,6 +130,8 @@ for the wide map, or set `Movers` to `GMTI` on a strip or a spotlight image.
 
 - Red goes away from the radar, and blue comes nearer. The dots on the wide map have a trail.
 - On an image, the symbol is at the true place. The thin line goes to the wrong place in the image.
+- In a spotlight image, GMTI also puts the object in focus at its true place. The thin line then goes away.
+  An object that moves at less than about 1.5 m/s to or from the radar stays as it is.
 - `MOVERS` shows the range, the azimuth, the speed and the expected error of the place.
 - The radar measures only the speed to or from it. It cannot see an object that moves across the beam, or
   that is slower than about 5 km/h.

@@ -14,6 +14,8 @@ struct Shot {
     cols: BTreeMap<usize, Vec<f32>>,
     marks: Vec<Mark>,
     found: Arc<Found>,
+    /// Movers in focus, and their places.
+    focus: Vec<(u32, (f64, f64))>,
     load: f64,
 }
 
@@ -23,6 +25,7 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
     let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
     let (mut plan, mut cols, mut marks) = (None, BTreeMap::new(), vec![]);
     let mut found = Arc::default();
+    let mut focus = vec![];
     let t = std::time::Instant::now();
     while w.time < secs {
         let dt = s.step(&w, &hw, Setup { on: true, ..set });
@@ -31,6 +34,7 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
             match o {
                 Out::Start(p) => {
                     marks.clear();
+                    focus.clear();
                     cols.clear();
                     plan = Some(p);
                 }
@@ -40,10 +44,11 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
                 Out::Image(v, _) => cols = v.chunks(set.rows).map(<[f32]>::to_vec).enumerate().collect(),
                 Out::Mark(m) => marks.push(m),
                 Out::Movers(f) => found = f,
+                Out::Focus(id, at) => focus.push((id, at)),
             }
         }
     }
-    Shot { plan: plan.expect("a plan"), cols, marks, found, load: t.elapsed().as_secs_f64() / secs }
+    Shot { plan: plan.expect("a plan"), cols, marks, found, focus, load: t.elapsed().as_secs_f64() / secs }
 }
 
 impl Shot {
@@ -244,4 +249,32 @@ fn gmti_corrects_the_strip() {
     let moved = good.iter().map(|m| m.away.abs() * m.range / 247.0).sum::<f64>() / good.len().max(1) as f64;
     println!("{} movers, errors {errors:.0?} m, the image moves them by {moved:.0} m", errors.len());
     assert!(errors.len() >= 8 && errors[errors.len() / 2] < 40.0 && errors[errors.len() * 9 / 10] < 120.0);
+}
+
+/// GMTI puts a ship that moves in focus at its true place, and takes it away from the wrong place.
+#[test]
+fn gmti_focuses_ships() {
+    let ships: Vec<_> = scene::points(0.0, (-32_000.0, -12_000.0), (2000.0, 25_000.0)).into_iter().filter(|p| p.lead && p.kind == scene::Kind::Ship).collect();
+    // Fast enough for GMTI, and slow enough to stay in the image.
+    let ship = ships.iter().find(|p| (3.0..3.7).contains(&radial(p, (0.0, 0.0)).abs())).expect("a ship");
+    println!("radial speed {:.1} m/s", radial(ship, (0.0, 0.0)));
+    let set = Setup { kind: Type::Spot, res: 2.0, right: false, spot: Some((ship.pos[0], ship.pos[1])), rows: 1000, ..Setup::default() };
+    let (fixed, raw) = std::thread::scope(|s| {
+        let raw = s.spawn(|| shoot(Band::X, set, 6.5));
+        (shoot(Band::X, Setup { gmti: true, ..set }, 6.5), raw.join().unwrap())
+    });
+    let mark = raw.marks.iter().find(|m| m.kind == scene::Kind::Ship).expect("the ship");
+    // Strongest pixel near the true place and near the wrong place.
+    let look = |s: &Shot, q: (f64, f64)| {
+        let (c, r) = s.plan.pixel(q.0, q.1);
+        s.peak(c, r, 60).2
+    };
+    let off = (mark.image.0 - mark.real.0).hypot(mark.image.1 - mark.real.1);
+    println!("moved by {off:.0} m. True place {:.0} dB, then {:.0} dB. Wrong place {:.0} dB, then {:.0} dB", look(&raw, mark.real), look(&fixed, mark.real), look(&raw, mark.image), look(&fixed, mark.image));
+    let (_, at) = fixed.focus.first().expect("a mover in focus");
+    let e = (at.0 - mark.real.0).hypot(at.1 - mark.real.1);
+    println!("place error {e:.0} m");
+    assert!(e < 110.0 && e < 0.6 * off);
+    assert!(look(&fixed, mark.real) > look(&raw, mark.real) + 15.0);
+    assert!(look(&fixed, mark.image) < look(&raw, mark.image) - 15.0);
 }

@@ -10,6 +10,8 @@
 //! The samples are those after the presum filter: it removes the Doppler that the image does
 //! not use, so there are fewer pulses than the radar sends.
 
+mod focus;
+
 use crate::dsp::{C32, Rng, db, wrap};
 use crate::gmti::{self, Beam, Found, Gmti};
 use crate::scene::{self, Kind, Point};
@@ -145,6 +147,8 @@ pub enum Out {
     Image(Arc<Vec<f32>>, f32),
     Mark(Mark),
     Movers(Arc<Found>),
+    /// A spotlight image shows this mover in focus at this place.
+    Focus(u32, (f64, f64)),
 }
 
 const WORKERS: usize = 6;
@@ -317,6 +321,7 @@ struct Strip {
     ground: (f64, f64),
 }
 
+#[derive(Clone)]
 struct Spot {
     plan: Arc<Plan>,
     g: Gates,
@@ -337,9 +342,20 @@ struct Spot {
     /// The image is complete.
     end: Option<f64>,
     noise: f32,
+    /// Distance on the ground at the middle of the aperture, the speed, and the time of that middle.
+    mid: (f64, f64, f64),
+    /// Movers that the focus step has seen, their power in the image, and an image to send.
+    seen: Vec<u32>,
+    moved: Vec<f32>,
+    due: bool,
+    /// Output that goes out together with that image, so that the image before it stays until then.
+    late: Vec<Out>,
 }
 
 const SPOT_N: usize = 2048;
+/// Lines of ground that one step prepares, and the time of a step.
+const SPOT_CAST: usize = 128;
+const SPOT_DT: f64 = 0.02;
 
 struct Wide {
     plan: Arc<Plan>,
@@ -364,6 +380,8 @@ enum Job {
     Wide(Box<Wide>),
 }
 
+type Focus = std::thread::JoinHandle<(u32, Option<(f64, f64)>, Box<Spot>)>;
+
 pub struct Sar {
     job: Job,
     key: Option<(Setup, u64, Hardware)>,
@@ -386,6 +404,8 @@ pub struct Sar {
     pub gmti: Gmti,
     /// Time of the next GMTI dwell beside a strip or a spotlight.
     look: f64,
+    /// The mover that another thread puts in focus: its number, its place and the new samples.
+    focus: Option<Focus>,
 }
 
 /// What one step of the radar needs.
@@ -415,6 +435,7 @@ impl Sar {
             again: false,
             gmti: Gmti::new(seed),
             look: 0.0,
+            focus: None,
         }
     }
 
@@ -424,6 +445,7 @@ impl Sar {
         self.again = false;
         self.fill = 0.0;
         self.gmti.clear();
+        self.focus = None;
     }
 
     /// Fly and listen for about 20 ms. Returns the time that it used.
@@ -815,7 +837,9 @@ impl Sar {
     // ---- spotlight ----
 
     fn begin_spot(&mut self, n: &Now) {
-        let (own, v, set) = (n.w.own, n.w.own_speed, n.set);
+        let (mut own, v, set) = (n.w.own, n.w.own_speed, n.set);
+        // The aperture starts when the antenna has turned and the ground is ready.
+        own[1] += v * SPOT_DT * (SPOT_N / SPOT_CAST) as f64;
         let side = if set.right { 1.0 } else { -1.0 };
         let centre = set.spot.unwrap_or_else(|| {
             let d = ((set.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
@@ -875,7 +899,7 @@ impl Sar {
         if !self.again {
             self.out.push(Out::Start(plan.clone()));
         }
-        let cells = g.n * SPOT_N;
+        let (g_n, cells) = (g.n, g.n * SPOT_N);
         self.job = Job::Spot(Box::new(Spot {
             plan,
             g,
@@ -893,23 +917,35 @@ impl Sar {
             shown: 0.0,
             end: None,
             noise: noise as f32,
+            mid: (dx.hypot(centre.1 - middle), v, 0.0),
+            seen: vec![],
+            moved: vec![0.0; g_n * rows],
+            due: false,
+            late: vec![],
         }));
     }
 
     fn spot(&mut self, n: &Now, s: &mut Spot) -> (f64, bool) {
-        const DT: f64 = 0.02;
+        const DT: f64 = SPOT_DT;
         let (own, gates) = (n.w.own, s.g.n);
         self.az = (s.centre.0 - own[0]).atan2(s.centre.1 - own[1]);
         if let Some(t) = s.end {
             // Look at the complete image for a moment, and then make it again.
             self.message = None;
-            return (self.quiet(DT), n.w.time < t + 1.5);
+            // First the movers, and then the image.
+            let last = n.w.time >= t + 1.5;
+            let busy = n.set.gmti && self.focus_next(n.hw.lambda, s, last);
+            if !busy && std::mem::take(&mut s.due) {
+                self.out.append(&mut s.late);
+                self.spot_image(s);
+            }
+            return (self.quiet(DT), busy || !last);
         }
         let along = s.plan.along();
         if s.cast < SPOT_N {
             // Prepare the ground while the antenna turns.
             let first = s.cast;
-            let count = 128.min(SPOT_N - first);
+            let count = SPOT_CAST.min(SPOT_N - first);
             let half = s.plan.rows as f64 * s.plan.px / 2.0;
             let (d, look, table) = (s.plan.near, s.plan.look, &self.table);
             let mut lines = std::mem::take(&mut s.lines);
@@ -953,18 +989,19 @@ impl Sar {
         };
         let half = s.m as f64 / 2.0;
         // The angle changes from plus to minus.
-        let to = ((half - phi(DT) / s.dphi).floor().max(0.0) as usize).min(s.m);
+        let to = ((half - phi(DT) / s.dphi).ceil().max(0.0) as usize).min(s.m);
         let lambda = n.hw.lambda;
         let size = s.plan.rows as f64 * s.plan.px;
         let area = |c: f64| (c - 0.8 * size, c + 0.8 * size);
         let from = s.done;
+        let sight = (phi(0.0), phi(DT));
         let mut iq = vec![];
         if to > from {
             let pts = scene::points(n.w.time, area(s.centre.0), area(s.centre.1));
             for p in from..to {
-                let k = (p as f64 + 0.5 - from as f64) / (to - from) as f64;
-                let t = k * DT;
                 let ph = (half - p as f64) * s.dphi;
+                // The time at which the line of sight has this angle.
+                let t = ((sight.0 - ph) / (sight.0 - sight.1)) * DT;
                 let at = s.column(p);
                 let column = |g: usize| g * SPOT_N + at;
                 for g in 0..gates {
@@ -990,12 +1027,18 @@ impl Sar {
             s.shown = n.w.time;
             if s.done == s.m {
                 s.end = Some(n.w.time);
+                s.mid.2 = n.w.time - s.plan.time / 2.0;
             }
             if s.done == s.m || !self.again {
+                // With GMTI, the complete image waits for the focus of the movers.
+                s.due = s.done == s.m && n.set.gmti;
                 if self.again {
-                    self.out.push(Out::Start(s.plan.clone()));
+                    s.late.push(Out::Start(s.plan.clone()));
                 }
-                self.spot_image(s);
+                if !s.due {
+                    self.out.append(&mut s.late);
+                    self.spot_image(s);
+                }
             }
             if s.done == s.m {
                 self.again = true;
@@ -1037,6 +1080,7 @@ impl Sar {
                 }
             }
         });
+        power.iter_mut().zip(&s.moved).for_each(|(p, m)| *p += m);
         for row in power.chunks(nr) {
             doppler.iter_mut().zip(row).for_each(|(a, b)| *a += b);
         }
@@ -1052,7 +1096,44 @@ impl Sar {
         self.out.push(Out::Image(Arc::new(img), m as f32 / s.m as f32));
     }
 
-    fn spot_marks(&mut self, n: &Now, s: &Spot) {
+    /// Take the next mover out of the raw samples, focus it, and put it at its true place.
+    /// This needs about 0.3 s, so another thread does it. `wait`: do not go on without the result.
+    /// False: there is no mover left.
+    fn focus_next(&mut self, lambda: f64, s: &mut Spot, wait: bool) -> bool {
+        if let Some(task) = self.focus.take() {
+            if !wait && !task.is_finished() {
+                self.focus = Some(task);
+                return true;
+            }
+            if let Ok((id, Some(at), new)) = task.join() {
+                (s.raw, s.moved) = (new.raw, new.moved);
+                s.late.push(Out::Focus(id, at));
+                s.due = true;
+            }
+        }
+        let side = s.plan.rows as f64;
+        let next = self
+            .gmti
+            .movers
+            .iter()
+            .filter(|m| m.n >= 2 && !s.seen.contains(&m.id))
+            .filter(|m| {
+                let (c, r) = s.plan.pixel(m.pos.0, m.pos.1);
+                (0.0..side).contains(&c) && (0.0..side).contains(&r)
+            })
+            .max_by(|a, b| a.snr_db.total_cmp(&b.snr_db))
+            .cloned();
+        let Some(m) = next else { return false };
+        s.seen.push(m.id);
+        let mut copy = Box::new(s.clone());
+        self.focus = Some(std::thread::spawn(move || {
+            let at = focus::focus(lambda, &mut copy, &m);
+            (m.id, at, copy)
+        }));
+        true
+    }
+
+    fn spot_marks(&mut self, n: &Now, s: &mut Spot) {
         let size = s.plan.rows as f64 * s.plan.px / 2.0;
         let area = |c: f64| (c - 1.5 * size, c + 1.5 * size);
         let along = s.plan.along();
@@ -1069,7 +1150,8 @@ impl Sar {
             let image = (p.pos[0] + along.0 * shift, p.pos[1] + along.1 * shift);
             let (c, r) = s.plan.pixel(image.0, image.1);
             if (0.0..s.plan.rows as f64).contains(&c) && (0.0..s.plan.rows as f64).contains(&r) {
-                self.out.push(Out::Mark(Mark { image, real: (p.pos[0], p.pos[1]), speed, kind: p.kind }));
+                let out = if s.due { &mut s.late } else { &mut self.out };
+                out.push(Out::Mark(Mark { image, real: (p.pos[0], p.pos[1]), speed, kind: p.kind }));
             }
         }
     }

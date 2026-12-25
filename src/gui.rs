@@ -917,6 +917,7 @@ impl App {
         ui.checkbox(&mut self.hint, "Hint: mark where the targets are");
         ui.checkbox(&mut self.truth, "Truth: red crosses");
         ui.checkbox(&mut self.c.clutter, "Clutter: echoes of the ground");
+        ui.checkbox(&mut self.c.guard, "Guard: reject sidelobe echoes");
         choice(ui, "Waterfall", &mut self.wf_range, &[(false, "Doppler"), (true, "Range")]);
         choice(ui, "Side", &mut self.map_side, &[(true, "Map"), (false, "Height")]);
         let mut g = f64::from(self.gain);

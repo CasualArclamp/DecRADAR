@@ -27,6 +27,8 @@ pub struct Patch {
     /// Difference divided by sum, azimuth and elevation.
     daz: f32,
     del: f32,
+    /// Guard channel divided by sum.
+    guard: f32,
 }
 
 pub fn hash(x: i64, y: i64) -> f64 {
@@ -127,8 +129,9 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
             width: (2.0 * w.own_speed / hw.lambda * a.sin() * depress.cos() * da).abs(),
             power,
             fixed,
-            daz: Hardware::difference(daz, hw.bw_az) as f32,
-            del: Hardware::difference(del, hw.bw_el) as f32,
+            daz: hw.ratio(daz, hw.bw_az) as f32,
+            del: hw.ratio(del, hw.bw_el) as f32,
+            guard: hw.guard(daz, del) as f32,
         });
     };
     let mut r = h.max(150.0) + 1.0;
@@ -160,15 +163,15 @@ pub fn patches(w: &World, hw: &Hardware, az: f64, el: f64, rng: &mut Rng, out: &
 }
 
 /// Add clutter to the sum and difference channels of one CPI.
-pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut Plans, rng: &mut Rng) {
+pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 4], plans: &mut Plans, rng: &mut Rng) {
     let (ng, n) = (wave.gates, wave.pulses);
     // Twice the length, then cut: the CPI is a piece of a longer process and not periodic.
     let nf = 2 * n;
     // Each patch covers a band of Doppler bins: write its start and its end, and add up later.
-    let mut s = vec![[0f64; 3]; ng * nf];
+    let mut s = vec![[0f64; 4]; ng * nf];
     let mut used = vec![false; ng];
     // Steady echoes, one value for all pulses of the CPI.
-    let mut dc = vec![[C32::default(); 3]; ng];
+    let mut dc = vec![[C32::default(); 4]; ng];
     let prf = wave.prf();
     let len = wave.tx as f64 * wave.tg;
     for p in patches {
@@ -186,7 +189,7 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
         if still {
             let a = p.fixed * (len.sqrt() * c) as f32;
             for (g, k) in [(at as usize % ng, 1.0 - frac), ((at as usize + 1) % ng, frac)] {
-                for (o, w) in dc[g].iter_mut().zip([1.0, p.daz, p.del]) {
+                for (o, w) in dc[g].iter_mut().zip([1.0, p.daz, p.del, p.guard]) {
                     *o += a * (k * w);
                 }
             }
@@ -195,9 +198,10 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
         let first = (((f / prf).rem_euclid(1.0) * nf as f64) as usize + nf - bins / 2) % nf;
         let e = p.power * if still { WIND } else { 1.0 } * len * c * c / bins as f64;
         let row = &mut s[g * nf..(g + 1) * nf];
-        let e = [e, e * f64::from(p.daz), e * f64::from(p.del)];
+        // Mean ratios for the angles, and the power for the guard channel.
+        let e = [e, e * f64::from(p.daz), e * f64::from(p.del), e * f64::from(p.guard).powi(2)];
         let last = first + bins;
-        for i in 0..3 {
+        for i in 0..4 {
             row[first][i] += e[i];
             if last < nf {
                 row[last][i] -= e[i];
@@ -217,18 +221,22 @@ pub fn add(patches: &[Patch], wave: &Wave, ch: &mut [Vec<C32>; 3], plans: &mut P
         if !used[g] {
             continue;
         }
-        let mut sum = [0f64; 3];
-        let row: Vec<[f32; 3]> = s[g * nf..(g + 1) * nf]
+        let mut sum = [0f64; 4];
+        let row: Vec<[f32; 4]> = s[g * nf..(g + 1) * nf]
             .iter()
             .map(|d| {
-                (0..3).for_each(|i| sum[i] += d[i]);
-                if sum[0] > 1e-9 { sum.map(|v| v as f32) } else { [0.0; 3] }
+                (0..4).for_each(|i| sum[i] += d[i]);
+                if sum[0] > 1e-9 { sum.map(|v| v as f32) } else { [0.0; 4] }
             })
             .collect();
         let x: Vec<C32> = row.iter().map(|c| if c[0] > 0.0 { rng.cn() * c[0].sqrt() } else { C32::default() }).collect();
         for (i, out) in ch.iter_mut().enumerate() {
             for ((b, x), c) in buf.iter_mut().zip(&x).zip(&row) {
-                *b = if i == 0 || c[0] == 0.0 { *x } else { x * (c[i] / c[0]) };
+                *b = match i {
+                    _ if i == 0 || c[0] == 0.0 => *x,
+                    3 => x * (c[3].max(0.0) / c[0]).sqrt(),
+                    _ => x * (c[i] / c[0]),
+                };
             }
             plans.inv(&mut buf, nf);
             for (o, b) in out[g * n..(g + 1) * n].iter_mut().zip(&buf) {

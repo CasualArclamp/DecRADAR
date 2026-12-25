@@ -26,6 +26,8 @@ pub struct Ground {
     fresh: bool,
     marks: Vec<Mark>,
     pub found: Arc<Found>,
+    /// Movers that the image shows in focus, and where.
+    focus: Vec<(u32, (f64, f64))>,
     pic: Picture,
     /// Size, gain and image start for which the texture is correct.
     key: Option<(usize, usize, u32, usize)>,
@@ -54,6 +56,7 @@ impl Ground {
                     self.pending.clear();
                     self.cols.clear();
                     self.marks.clear();
+                    self.focus.clear();
                     self.image = None;
                     self.next = 0;
                     self.drawn = 0;
@@ -75,6 +78,7 @@ impl Ground {
                 }
                 Out::Mark(m) => self.marks.push(m),
                 Out::Movers(f) => self.found = f,
+                Out::Focus(id, at) => self.focus.push((id, at)),
             }
         }
         let n = self.marks.len();
@@ -249,6 +253,10 @@ impl App {
                 let dt = (m.pos.1 - m.away * m.range / own - then) / own;
                 m.pos = (m.pos.0 + m.away * m.az.sin() * dt, m.pos.1 + m.away * m.az.cos() * dt);
             }
+            let focus = self.ground.focus.iter().find(|f| f.0 == m.id && plan.kind == Type::Spot);
+            if let Some(f) = focus {
+                m.pos = f.1;
+            }
             let q = place(m.pos);
             if !p.clip_rect().contains(q) {
                 continue;
@@ -258,7 +266,10 @@ impl App {
             let along = if plan.kind == Type::Strip { (0.0, 1.0) } else { (-m.az.sin().signum() * m.az.cos(), m.az.sin().abs()) };
             let wrong = place((m.pos.0 + along.0 * shift, m.pos.1 + along.1 * shift));
             let c = way(m.away);
-            p.line_segment([q, wrong], Stroke::new(1.0, c.gamma_multiply(0.35)));
+            // An object in focus is at its true place in the image.
+            if focus.is_none() {
+                p.line_segment([q, wrong], Stroke::new(1.0, c.gamma_multiply(0.35)));
+            }
             p.rect_stroke(Rect::from_center_size(q, vec2(9.0, 9.0)), 0.0, Stroke::new(1.5, c), StrokeKind::Middle);
             let u = (m.az.sin() * m.away.signum(), m.az.cos() * m.away.signum());
             let tip = place((m.pos.0 + u.0 * plan.px, m.pos.1 + u.1 * plan.px)) - q;
