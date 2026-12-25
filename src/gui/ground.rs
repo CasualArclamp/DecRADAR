@@ -1,0 +1,599 @@
+//! The ground displays: the SAR image and the map.
+
+use super::*;
+use crate::dsp::wrap;
+use crate::sar::{DBS_COLS, DBS_HALF, DBS_ROWS, Mark, Out, Plan, ROWS, Type};
+use crate::scene;
+
+/// dB of the black and the white end of the grey scale, sigma zero.
+const GREY: (f32, f32) = (-33.0, 2.0);
+
+/// What the ground displays keep.
+#[derive(Default)]
+pub struct Ground {
+    plan: Option<Arc<Plan>>,
+    /// Columns that wait, so that the strip moves at a steady speed.
+    pending: VecDeque<(usize, Vec<f32>)>,
+    owed: f32,
+    /// Strip: the newest columns, and the number of the next one.
+    cols: VecDeque<Vec<f32>>,
+    next: usize,
+    /// Spotlight: all columns, and the part of the aperture in them.
+    image: Option<(Arc<Vec<f32>>, f32)>,
+    /// Beam sharpening: azimuth columns.
+    polar: Vec<f32>,
+    fresh: bool,
+    marks: Vec<Mark>,
+    pic: Picture,
+    /// Size, gain and image start for which the texture is correct.
+    key: Option<(usize, usize, u32, usize)>,
+    starts: usize,
+    drawn: usize,
+    /// Beam sharpening: first column, number of columns, and row of each pixel.
+    table: Vec<[u16; 3]>,
+    /// A new image height, and the time since it is stable.
+    want: Option<(usize, Instant)>,
+    map: Picture,
+    map_rows: VecDeque<Vec<Color32>>,
+    /// Metres for each pixel, width, height, ground radar, and the top row of the map.
+    map_key: Option<(u64, usize, usize, bool)>,
+    map_top: i64,
+}
+
+impl Ground {
+    pub fn plan(&self) -> Option<&Plan> {
+        self.plan.as_deref()
+    }
+
+    pub fn take(&mut self, out: Vec<Out>) {
+        for o in out {
+            match o {
+                Out::Start(p) => {
+                    self.pending.clear();
+                    self.cols.clear();
+                    self.marks.clear();
+                    self.image = None;
+                    self.next = 0;
+                    self.drawn = 0;
+                    self.starts += 1;
+                    if p.kind == Type::Dbs {
+                        self.polar = vec![f32::NEG_INFINITY; DBS_COLS * DBS_ROWS];
+                    }
+                    self.fresh = true;
+                    self.plan = Some(p);
+                }
+                Out::Column(i, c) if self.plan.as_ref().is_some_and(|p| p.kind == Type::Dbs) => {
+                    self.polar[i * DBS_ROWS..(i + 1) * DBS_ROWS].copy_from_slice(&c);
+                    self.fresh = true;
+                }
+                Out::Column(i, c) => self.pending.push_back((i, c)),
+                Out::Image(v, part) => {
+                    self.image = Some((v, part));
+                    self.fresh = true;
+                }
+                Out::Mark(m) => self.marks.push(m),
+            }
+        }
+        let n = self.marks.len();
+        self.marks.drain(..n.saturating_sub(200));
+    }
+}
+
+fn grey(db: f32, gain: f32) -> Color32 {
+    Color32::from_gray((((db + gain - GREY.0) / (GREY.1 - GREY.0)).clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+fn nice(x: f64) -> f64 {
+    let p = 10f64.powf(x.log10().floor());
+    [5.0, 2.0, 1.0].iter().map(|k| k * p).find(|v| *v <= x).unwrap_or(p)
+}
+
+/// Text on a dark field, so that it is clear on the image.
+fn note(p: &Painter, at: egui::Pos2, align: Align2, text: &str, c: Color32) {
+    let g = p.layout_no_wrap(text.into(), font(11.0), c);
+    let r = align.anchor_size(at, g.size());
+    p.rect_filled(r.expand2(vec2(4.0, 2.0)), 0.0, Color32::from_rgba_unmultiplied(0x10, 0x14, 0x18, 210));
+    p.galley(r.min, g, c);
+}
+
+impl App {
+    /// Spotlight on a place. The next image starts there.
+    pub(super) fn spotlight(&mut self, x: f64, y: f64) {
+        let s = &mut self.c.sar;
+        if s.kind != Type::Spot {
+            s.res = s.res.min(1.0);
+        }
+        s.kind = Type::Spot;
+        s.right = x >= 0.0;
+        s.spot = Some((x, y));
+    }
+
+    pub(super) fn sar_image(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
+        let Some(v) = self.view.clone() else { return };
+        let plan = self.ground.plan.clone();
+        let kind = self.c.sar.kind;
+        let text = plan.as_ref().filter(|p| p.kind == kind).map_or(String::new(), |p| match kind {
+            Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
+            _ => format!("{:.1} m · {} look{}{} · click a place for a spotlight image", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }),
+        });
+        let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING"][kind as usize];
+        let s = Scope::new(ui, rect, title, &text);
+        self.ask_height(if kind == Type::Spot { s.h.min(s.w) } else { s.h });
+        let Some(plan) = plan.filter(|p| p.kind == kind) else {
+            s.border();
+            return;
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let place = match kind {
+            Type::Strip => self.draw_strip(&s, &plan, v.own_vel[1], dt),
+            Type::Spot => self.draw_spot(&s, &plan),
+            Type::Dbs => self.draw_dbs(&s, &plan, v.own),
+        };
+        let p = s.painter();
+        // Screen place of an image pixel, and the opposite.
+        let first = self.ground.next.saturating_sub(s.w) as f64;
+        let to_screen = |c: f64, r: f64| place.min + vec2((c - if kind == Type::Strip { first } else { 0.0 }) as f32, r as f32) / ppp;
+        let per_px = if kind == Type::Dbs { self.dbs_scale(&s, &plan, v.own) } else { plan.px };
+        if kind != Type::Dbs {
+            if self.hint {
+                self.draw_marks(&p, &plan, to_screen);
+            }
+            let up = plan.right;
+            note(&p, s.plot.min + vec2(8.0, 6.0), Align2::LEFT_TOP, if up { "near range" } else { "far range" }, TEXT);
+            note(&p, pos2(s.plot.min.x + 8.0, s.plot.max.y - 6.0), Align2::LEFT_BOTTOM, if up { "far range" } else { "near range" }, TEXT);
+            note(&p, pos2(s.plot.max.x - 8.0, s.plot.min.y + 6.0), Align2::RIGHT_TOP, "flight north >", TEXT);
+        }
+        // Scale bar.
+        let metres = nice(per_px * f64::from(ppp) * 130.0);
+        let long = (metres / per_px) as f32 / ppp;
+        let end = s.plot.max - vec2(12.0, 14.0);
+        let label = if metres >= 1000.0 { format!("{:.0} km", metres / 1000.0) } else { format!("{metres:.0} m") };
+        note(&p, end - vec2(long / 2.0, 8.0), Align2::CENTER_BOTTOM, &label, Color32::WHITE);
+        p.rect_filled(Rect::from_min_max(end - vec2(long, 2.0), end), 0.0, Color32::WHITE);
+        match kind {
+            Type::Strip => {
+                let near = plan.near / NM;
+                let far = near + plan.rows as f64 * plan.px / NM;
+                let a = Axis(if plan.right { near } else { far }, if plan.right { far } else { near }, place.min.y, place.min.y + plan.rows as f32 / ppp);
+                s.y_ticks(a, &even(near, far, 4, |v| format!("{v:.1}")), false);
+                let a = s.x(first * plan.px / 1000.0, (first + s.w as f64) * plan.px / 1000.0);
+                let step = nice(s.w as f64 * plan.px / 4000.0);
+                let ticks: Vec<_> = (0..60).map(|i| ((a.0 / step).ceil() + f64::from(i)) * step).filter(|v| *v <= a.1).map(|v| (v, if step < 1.0 { format!("{v:.1} km") } else { format!("{v:.0} km") })).collect();
+                s.x_ticks(a, &ticks, false);
+            }
+            Type::Spot => {
+                let part = self.ground.image.as_ref().map_or(0.0, |i| i.1);
+                if part < 1.0 {
+                    note(&p, pos2(s.plot.center().x, s.plot.min.y + 6.0), Align2::CENTER_TOP, &format!("resolution now {:.1} m", (plan.res / f64::from(part.max(0.01))).min(999.0)), AMBER);
+                }
+            }
+            Type::Dbs => {
+                let own = pos2(s.plot.center().x, place.max.y);
+                let far = (plan.near + DBS_ROWS as f64 * plan.px) / NM;
+                for r in (1..=8).map(|i| nice(far / 3.0) * f64::from(i)).filter(|r| *r < far) {
+                    let q = (r * NM / per_px) as f32 / ppp;
+                    let arc = (0..=48).map(|k| (f64::from(k) / 24.0 - 1.0) * DBS_HALF).map(|a| own + vec2(a.sin() as f32, -a.cos() as f32) * q).collect();
+                    p.add(egui::Shape::line(arc, Stroke::new(1.0, TRACE.gamma_multiply(0.35))));
+                    note(&p, own + vec2(DBS_HALF.sin() as f32, -DBS_HALF.cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &format!("{r:.0} nm"), TEXT);
+                }
+                if let Some((az, _)) = v.sar {
+                    p.line_segment([own, own + vec2(az.sin() as f32, -az.cos() as f32) * ((far * NM / per_px) as f32 / ppp)], Stroke::new(1.0, TRACE));
+                }
+            }
+        }
+        s.border();
+        let plot = s.plot;
+        let resp = ui.interact(plot, ui.id().with("sar"), Sense::click());
+        if let Some(q) = resp.interact_pointer_pos()
+            && resp.clicked()
+        {
+            let d = (q - place.min) * ppp;
+            let at = if kind == Type::Dbs {
+                let d = (q - pos2(plot.center().x, place.max.y)) * ppp;
+                (v.own[0] + f64::from(d.x) * per_px, v.own[1] - f64::from(d.y) * per_px)
+            } else {
+                plan.world(f64::from(d.x) + if kind == Type::Strip { first } else { 0.0 }, f64::from(d.y), v.own)
+            };
+            self.spotlight(at.0, at.1);
+        }
+    }
+
+    /// Ask for an image that has the height of its display, when the window keeps its size.
+    fn ask_height(&mut self, h: usize) {
+        let h = h.clamp(ROWS.0, ROWS.1);
+        if h == self.c.sar.rows {
+            self.ground.want = None;
+            return;
+        }
+        match self.ground.want {
+            Some((w, t)) if w == h => {
+                if t.elapsed().as_millis() > 300 || self.ground.starts == 0 {
+                    self.c.sar.rows = h;
+                }
+            }
+            _ => self.ground.want = Some((h, Instant::now())),
+        }
+    }
+
+    fn draw_strip(&mut self, s: &Scope, plan: &Plan, speed: f64, dt: f32) -> Rect {
+        let g = &mut self.ground;
+        // Columns come in groups: give them out at the speed of the flight.
+        if !self.c.paused {
+            let rate = (speed / plan.px) as f32;
+            let trim = 1.0 + (g.pending.len() as f32 / (0.4 * rate) - 1.0) * 0.3;
+            g.owed = (g.owed + dt * rate * trim.clamp(0.3, 2.5)).min(200.0);
+            while g.owed >= 1.0 {
+                g.owed -= 1.0;
+                if let Some((i, c)) = g.pending.pop_front() {
+                    if g.cols.is_empty() {
+                        // The first columns have no full aperture, so the image starts later.
+                        g.next = 0;
+                        g.drawn = 0;
+                    }
+                    g.cols.push_back(c);
+                    g.next = i + 1;
+                    if g.cols.len() == 1 {
+                        g.drawn = i;
+                    }
+                }
+            }
+            while g.cols.len() > s.w {
+                g.cols.pop_front();
+            }
+        }
+        let (w, h) = (s.w, plan.rows);
+        let key = (w, h, self.gain.to_bits(), g.starts);
+        let start = g.next - g.cols.len();
+        // The texture is a ring: column i is always at i modulo the width.
+        if g.key != Some(key) {
+            g.key = Some(key);
+            g.pic.set(s.ui, "sar", w, h, vec![SCOPE; w * h]);
+            g.drawn = start;
+        }
+        g.drawn = g.drawn.max(start);
+        while g.drawn < g.next {
+            let x = g.drawn % w;
+            let n = (g.next - g.drawn).min(w - x);
+            let mut px = vec![SCOPE; n * h];
+            for i in 0..n {
+                for (r, v) in g.cols[g.drawn + i - start].iter().enumerate() {
+                    px[r * n + i] = grey(*v, self.gain);
+                }
+            }
+            if let Some(t) = &mut g.pic.tex {
+                t.set_partial([x, 0], ColorImage::new([n, h], px), TextureOptions::NEAREST);
+            }
+            g.drawn += n;
+        }
+        let ppp = s.ui.ctx().pixels_per_point();
+        let top = ((s.h.saturating_sub(h)) / 2) as f32 / ppp;
+        let place = Rect::from_min_size(s.plot.min + vec2(0.0, top), vec2(w as f32, h as f32) / ppp);
+        let cut = if g.next > w { g.next % w } else { 0 };
+        if let Some(t) = &g.pic.tex {
+            let u = cut as f32 / w as f32;
+            let x = place.min.x + (w - cut) as f32 / ppp;
+            let p = s.painter();
+            p.image(t.id(), Rect::from_min_max(place.min, pos2(x, place.max.y)), Rect::from_min_max(pos2(u, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if cut > 0 {
+                p.image(t.id(), Rect::from_min_max(pos2(x, place.min.y), place.max), Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
+            }
+        }
+        place
+    }
+
+    fn draw_spot(&mut self, s: &Scope, plan: &Plan) -> Rect {
+        let n = plan.rows;
+        let ppp = s.ui.ctx().pixels_per_point();
+        let off = |a: usize| ((a as f32 - n as f32) / 2.0).floor() / ppp;
+        let place = Rect::from_min_size(s.plot.min + vec2(off(s.w), off(s.h)), vec2(n as f32, n as f32) / ppp);
+        let g = &mut self.ground;
+        let key = (n, n, self.gain.to_bits(), g.starts);
+        if let Some((v, _)) = g.image.as_ref().filter(|i| i.0.len() == n * n) {
+            if g.fresh || g.key != Some(key) {
+                g.key = Some(key);
+                g.fresh = false;
+                let px = (0..n * n).map(|i| grey(v[i % n * n + i / n], self.gain)).collect();
+                g.pic.set(s.ui, "sar", n, n, px);
+            }
+            g.pic.draw(&s.painter(), place);
+        }
+        place
+    }
+
+    /// Pixels between the aircraft and the bottom of the display, to put the sector in the middle.
+    fn dbs_base(s: &Scope, plan: &Plan, own: [f64; 3], m: f64) -> usize {
+        let r = plan.near + DBS_ROWS as f64 * plan.px;
+        let used = (r * r - own[2] * own[2]).max(1.0).sqrt() / m;
+        ((s.h as f64 - used) / 2.0).max(0.0) as usize
+    }
+
+    /// Metres on the ground for each pixel of the beam-sharpened map.
+    fn dbs_scale(&self, s: &Scope, plan: &Plan, own: [f64; 3]) -> f64 {
+        let r = plan.near + DBS_ROWS as f64 * plan.px;
+        let far = (r * r - own[2] * own[2]).max(1.0).sqrt();
+        (far / (0.95 * s.h as f64)).max(far * DBS_HALF.sin() * 2.0 / (0.98 * s.w as f64))
+    }
+
+    fn draw_dbs(&mut self, s: &Scope, plan: &Plan, own: [f64; 3]) -> Rect {
+        let m = self.dbs_scale(s, plan, own);
+        let (w, h) = (s.w, s.h);
+        let base = Self::dbs_base(s, plan, own, m) as f64;
+        let g = &mut self.ground;
+        let key = (w, h, self.gain.to_bits(), g.starts);
+        if g.key.map(|k| (k.0, k.1, k.3)) != Some((w, h, g.starts)) || g.table.len() != w * h {
+            let across = DBS_COLS as f64 / (2.0 * DBS_HALF);
+            g.table = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (((i % w) as f64 + 0.5 - w as f64 / 2.0) * m, ((h - i / w) as f64 - 0.5 - base) * m);
+                    let (a, d) = (x.atan2(y), x.hypot(y).max(1.0));
+                    let row = (d.hypot(own[2]) - plan.near) / plan.px;
+                    if a.abs() >= DBS_HALF || row < 0.0 || row >= DBS_ROWS as f64 {
+                        return [0; 3];
+                    }
+                    // Near the aircraft, a pixel covers more than one azimuth column.
+                    let n = (across * m / d).ceil().clamp(1.0, 40.0);
+                    let c = ((a + DBS_HALF) * across - n / 2.0 + 0.5).clamp(0.0, DBS_COLS as f64 - n);
+                    [c as u16, n as u16, row as u16]
+                })
+                .collect();
+            g.fresh = true;
+        }
+        if g.fresh || g.key != Some(key) {
+            g.key = Some(key);
+            g.fresh = false;
+            let polar = &g.polar;
+            // Power of each cell one time only: the mean of some columns must use power.
+            let power: Vec<f32> = polar.iter().map(|d| 10f32.powf(d / 10.0)).collect();
+            let px = g.table.iter().map(|&[c, n, r]| {
+                if n == 0 {
+                    return SCOPE;
+                }
+                let i = c as usize * DBS_ROWS + r as usize;
+                let v = if n == 1 { polar[i] } else { crate::dsp::db((0..n as usize).map(|k| power[i + k * DBS_ROWS]).sum::<f32>() / f32::from(n)) };
+                if polar[i] == f32::NEG_INFINITY { SCOPE } else { grey(v, self.gain) }
+            });
+            let px = px.collect();
+            g.pic.set(s.ui, "sar", w, h, px);
+        }
+        g.pic.draw(&s.painter(), s.plot);
+        // The bottom of this rectangle is the place of the aircraft.
+        Rect::from_min_max(s.plot.min, pos2(s.plot.max.x, s.plot.max.y - base as f32 / s.ui.ctx().pixels_per_point()))
+    }
+
+    /// Objects that move: a square where the image shows them, and a line to their true place.
+    fn draw_marks(&self, p: &Painter, plan: &Plan, at: impl Fn(f64, f64) -> egui::Pos2) {
+        // One label for a group: labels must not cover each other.
+        let mut used: Vec<Rect> = vec![];
+        for m in &self.ground.marks {
+            let (a, b) = (plan.pixel(m.image.0, m.image.1), plan.pixel(m.real.0, m.real.1));
+            let (a, b) = (at(a.0, a.1), at(b.0, b.1));
+            p.line_segment([a, b], Stroke::new(1.0, OK.gamma_multiply(0.6)));
+            p.rect_stroke(Rect::from_center_size(a, vec2(16.0, 16.0)), 0.0, Stroke::new(1.0, OK), StrokeKind::Middle);
+            cross(p, b.x, b.y, FAULT);
+            let field = Rect::from_min_size(a + vec2(8.0, -18.0), vec2(100.0, 16.0));
+            if p.clip_rect().contains_rect(field) && !used.iter().any(|u| u.intersects(field)) {
+                used.push(field);
+                note(p, a + vec2(12.0, -10.0), Align2::LEFT_CENTER, &format!("{} {:.0} m/s", m.kind.name(), m.speed), OK);
+            }
+        }
+    }
+
+    /// The map: the ground, the beam, the tracks and the area of the SAR image. North is up,
+    /// and that is also the direction of flight.
+    pub(super) fn map(&mut self, ui: &mut Ui, rect: Rect) {
+        let Some(v) = self.view.clone() else { return };
+        let ground = self.c.platform == Platform::Ground;
+        let sar = self.c.mapping();
+        let s = Scope::new(ui, rect, "", if sar { "north up · nm · click: spotlight" } else { "north up · nm" });
+        self.side_titles(ui, rect);
+        let full = !sar && self.c.scan >= 180.0;
+        let scale = if sar { 1.2 * self.c.sar.range } else { self.c.scale };
+        let below = if ground || full { 0.5 } else if sar { 0.3 } else { 0.12 };
+        let own = pos2(s.plot.center().x, s.plot.max.y - s.plot.height() * below);
+        let ppp = ui.ctx().pixels_per_point();
+        // Points for one nautical mile. The range circle must fit.
+        let up = (own.y - s.plot.min.y).min(if full || ground || sar { s.plot.width() / 2.0 } else { f32::MAX });
+        let k = 0.95 * up / scale as f32;
+        self.map_ground(&s, NM / f64::from(k * ppp), f64::from((s.plot.max.y - own.y) * ppp), v.own, ground);
+        let p = s.painter();
+        let at = |x: f64, y: f64| own + vec2(((x - v.own[0]) / NM) as f32 * k, -((y - v.own[1]) / NM) as f32 * k);
+        let step = nice(scale / 2.5);
+        for i in 1..=8 {
+            let r = step * f64::from(i);
+            if r <= scale * 1.6 {
+                p.circle_stroke(own, r as f32 * k, Stroke::new(1.0, GRID.gamma_multiply(1.4)));
+                p.text(own + vec2(4.0, -(r as f32) * k), Align2::LEFT_TOP, format!("{r:.0}"), font(10.5), MUTED);
+            }
+        }
+        let ray = |az: f64, r: f64| own + vec2(az.sin() as f32, -az.cos() as f32) * (r as f32 * k);
+        let wedge = |az: f64, half: f64, r: f64, c: Color32| {
+            let mut pts = vec![own];
+            pts.extend((0..=6).map(|i| ray(az + (f64::from(i) / 3.0 - 1.0) * half, r)));
+            p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
+        };
+        let az = v.sar.map_or(v.az, |x| x.0);
+        wedge(az, spread(v.hw.bw_az / 2.0, v.el.abs()).clamp(0.006, 0.7), 2.0 * scale, TRACE.gamma_multiply(0.30));
+        if let Some(plan) = self.ground.plan.as_ref().filter(|p| sar && p.kind == self.c.sar.kind) {
+            let n = plan.rows as f64;
+            let corners: Vec<egui::Pos2> = match plan.kind {
+                Type::Strip => {
+                    let (a, b) = (self.ground.next.saturating_sub(self.ground.cols.len()) as f64, self.ground.next as f64);
+                    [(a, 0.0), (b, 0.0), (b, n), (a, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect()
+                }
+                Type::Spot => [(0.0, 0.0), (n, 0.0), (n, n), (0.0, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect(),
+                Type::Dbs => {
+                    let g = |c: f64, r: f64| {
+                        let q = plan.world(c, r, v.own);
+                        at(q.0, q.1)
+                    };
+                    let c = |i: i32| f64::from(i) / 24.0 * DBS_COLS as f64;
+                    (0..=24).map(|i| g(c(i), DBS_ROWS as f64)).chain((0..=24).rev().map(|i| g(c(i), 0.0))).collect()
+                }
+            };
+            let mut line = corners.clone();
+            line.push(corners[0]);
+            if plan.kind != Type::Dbs {
+                p.add(egui::Shape::convex_polygon(corners.clone(), AMBER.gamma_multiply(0.18), Stroke::NONE));
+            }
+            p.add(egui::Shape::line(line, Stroke::new(1.0, AMBER)));
+            if plan.kind == Type::Spot {
+                // The area is small on the map.
+                p.circle_stroke(at(plan.origin.0, plan.origin.1), 9.0, Stroke::new(1.5, AMBER));
+            }
+        } else if !sar && !full {
+            let mid = self.c.middle().to_radians();
+            for a in [-1.0, 1.0] {
+                p.line_segment([own, ray(mid + a * self.c.scan.to_radians(), 2.0 * scale)], Stroke::new(1.0, LINE));
+            }
+        }
+        if !sar {
+            for t in &v.tracks {
+                let dt = v.time - t.last;
+                let q = at(t.pos[0] + t.vel[0] * dt, t.pos[1] + t.vel[1] * dt);
+                p.rect_stroke(Rect::from_center_size(q, vec2(10.0, 10.0)), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
+                p.line_segment([q, q + vec2(t.vel[0] as f32, -t.vel[1] as f32) * (60.0 / NM as f32 * k)], Stroke::new(1.0, Color32::WHITE));
+            }
+            if let Some(t) = &v.stt {
+                let q = ray(t.az, t.range * t.el.cos() / NM);
+                p.circle_stroke(q, 9.0, Stroke::new(1.5, if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER }));
+            }
+            let mut used = vec![];
+            for t in v.truth.iter().filter(|t| t.look.visible) {
+                let q = ray(t.look.az, t.look.range * t.look.el.cos() / NM);
+                if self.truth {
+                    cross(&p, q.x, q.y, FAULT);
+                }
+                if self.hint {
+                    hint(&p, s.plot, q, &format!("T{}", t.id), &mut used);
+                }
+            }
+        }
+        if ground {
+            p.circle_filled(own, 4.0, Color32::WHITE);
+        } else {
+            p.add(egui::Shape::convex_polygon(vec![own + vec2(0.0, -8.0), own + vec2(6.0, 7.0), own + vec2(-6.0, 7.0)], Color32::WHITE, Stroke::NONE));
+        }
+        s.border();
+        let plot = s.plot;
+        let resp = ui.interact(plot, ui.id().with("map"), Sense::click());
+        if let Some(q) = resp.interact_pointer_pos()
+            && resp.clicked()
+        {
+            let d = (q - own) / k;
+            let (x, y) = (f64::from(d.x) * NM, -f64::from(d.y) * NM);
+            if sar {
+                self.spotlight(v.own[0] + x, v.own[1] + y);
+            } else {
+                let (az, r) = (wrap(x.atan2(y)), x.hypot(y));
+                self.send(if ui.input(|i| i.modifiers.shift) { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
+            }
+        }
+    }
+
+    /// The ground below the map: sea, land, woods and towns, or hills for the ground radar.
+    /// `m`: metres for each pixel. `below`: pixels below the radar.
+    fn map_ground(&mut self, s: &Scope, m: f64, below: f64, own: [f64; 3], ground: bool) {
+        let g = &mut self.ground;
+        let key = (m.to_bits(), s.w, s.h, ground);
+        // The rows have fixed places on the ground, so the picture moves by whole pixels.
+        let top = (own[1] / m - below).floor() as i64 + s.h as i64;
+        let same = g.map_key == Some(key);
+        if same && top == g.map_top {
+            g.map.draw(&s.painter(), s.plot);
+            return;
+        }
+        let row = |j: i64| -> Vec<Color32> {
+            (0..s.w)
+                .map(|i| {
+                    let (x, y) = (own[0] + (i as f64 + 0.5 - s.w as f64 / 2.0) * m, (j as f64 + 0.5) * m);
+                    let rgb = |r: f64, g: f64, b: f64| Color32::from_rgb(r as u8, g as u8, b as u8);
+                    if ground {
+                        let h = (crate::clutter::hill(x, y) / 300.0).min(1.0);
+                        return rgb(20.0 + 58.0 * h, 24.0 + 44.0 * h, 24.0 + 16.0 * h);
+                    }
+                    let q = scene::coarse(x, y);
+                    match q {
+                        q if q < 0.01 => rgb(14.0, 26.0, 40.0),
+                        q if q > 0.4 => rgb(92.0, 84.0, 72.0),
+                        q if q > 0.12 => rgb(24.0, 50.0, 32.0),
+                        q if q < 0.02 => rgb(70.0, 74.0, 80.0),
+                        q => rgb(30.0 + 160.0 * q, 36.0 + 160.0 * q, 26.0 + 80.0 * q),
+                    }
+                })
+                .collect()
+        };
+        let new = top - g.map_top;
+        if !same || !(0..s.h as i64).contains(&new) {
+            g.map_rows = (0..s.h as i64).map(|i| row(top - 1 - i)).collect();
+        } else {
+            for i in 0..new {
+                g.map_rows.push_front(row(g.map_top + i));
+            }
+            g.map_rows.truncate(s.h);
+        }
+        g.map_key = Some(key);
+        g.map_top = top;
+        let px = g.map_rows.iter().flatten().copied().collect();
+        g.map.set(s.ui, "map", s.w, s.h, px);
+        g.map.draw(&s.painter(), s.plot);
+    }
+
+    /// The titles of the display that shows the map or the height.
+    pub(super) fn side_titles(&mut self, ui: &Ui, rect: Rect) {
+        let mut x = rect.min.x + 4.0;
+        for (name, on) in [("MAP", true), ("HEIGHT", false)] {
+            if self.c.mapping() && !on {
+                continue;
+            }
+            let g = ui.painter().layout_no_wrap(name.into(), font(12.0), Color32::PLACEHOLDER);
+            let r = Rect::from_min_size(pos2(x, rect.min.y + 3.0), g.size());
+            let resp = ui.interact(r.expand2(vec2(4.0, 2.0)), ui.id().with(name), Sense::click());
+            let c = if self.map_side == on { AMBER } else if resp.hovered() { Color32::WHITE } else { MUTED };
+            ui.painter().galley(r.min, g, c);
+            if self.map_side != on {
+                ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, c));
+            }
+            if resp.on_hover_text("Show the map or the height display here (N)").clicked() {
+                self.map_side = on;
+            }
+            x = r.max.x + 14.0;
+        }
+    }
+
+    /// The settings of the ground map modes.
+    pub(super) fn sar_settings(&mut self, ui: &mut Ui) {
+        heading(ui, "GROUND MAP");
+        let s = &mut self.c.sar;
+        let old = s.kind;
+        choice(ui, "Type", &mut s.kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS")]);
+        if s.kind != old {
+            s.spot = None;
+            s.res = if s.kind == Type::Spot { 1.0 } else { s.res.max(3.0) };
+        }
+        match s.kind {
+            Type::Strip => {
+                choice(ui, "Detail", &mut s.res, &[(10.0, "10 m"), (3.0, "3 m"), (1.0, "1 m")]);
+                choice(ui, "Looks", &mut s.looks, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]);
+            }
+            Type::Spot => choice(ui, "Detail", &mut s.res, &[(3.0, "3 m"), (1.0, "1 m"), (0.3, "0.3 m")]),
+            Type::Dbs => {}
+        }
+        if s.kind != Type::Dbs {
+            let side = s.right;
+            choice(ui, "Look", &mut s.right, &[(false, "Left, sea"), (true, "Right, land")]);
+            if side != s.right {
+                s.spot = None;
+            }
+        }
+        slide(ui, "Range", &mut s.range, 5.0..=40.0, 0.5, " nm");
+        if s.kind == Type::Spot && ui.button("Next place").on_hover_text("Make an image of the next airfield, town, depot or lake").clicked() {
+            s.spot = None;
+            let v = self.view.as_ref().map(|v| v.own);
+            if let Some(own) = v {
+                let side = if s.right { 1.0 } else { -1.0 };
+                let d = ((s.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
+                s.spot = Some(scene::landmark(own[0] + side * d, own[1] + 9000.0));
+            }
+        }
+    }
+}

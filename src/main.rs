@@ -3,7 +3,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use decradar::engine::{Cmd, Engine};
-use decradar::gui::{self, Options};
+use decradar::gui::{self, Options, Tab};
+use decradar::sar::Type;
 use decradar::sound::Synth;
 use decradar::wave::Mode;
 use decradar::servo::Drive;
@@ -31,10 +32,18 @@ Options:
   --centre N         middle of the scan, degrees from boresight
   --tilt N           antenna elevation in degrees
   --velocity         HPRF velocity search
+  --sar T            map the ground: strip | spot | dbs (airborne radar)
+  --res N            SAR resolution in metres
+  --range N          SAR range in nautical miles, 5 to 40
+  --looks N          strip map looks, 1 to 4
+  --left             SAR looks to the left (the sea)
   --mti              Pulse mode: subtract the last scan from the B-scope
   --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
   --hint             mark where the targets are
+  --tab T            settings tab: radar | dish | target | sound | view
+  --height           show the height display in place of the map
+  --keys             show the list of keys
   --fighter FT,NM    spawn a fighter: altitude and distance
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
@@ -67,7 +76,7 @@ fn parse() -> Result<Args, String> {
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
             s.parse().map_err(|_| format!("'{s}' is not a correct number"))
         }
-        any |= !matches!(arg.as_str(), "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed");
+        any |= !matches!(arg.as_str(), "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
         match arg.as_str() {
             "--render" => a.render = Some(val()?),
             "--mode" => {
@@ -120,6 +129,26 @@ fn parse() -> Result<Args, String> {
             "--scan" => scan = Some(num::<f64>(val()?)?.clamp(5.0, 180.0)),
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,
+            "--sar" => {
+                c.sar.on = true;
+                c.sar.kind = match val()?.as_str() {
+                    "strip" => Type::Strip,
+                    "spot" => Type::Spot,
+                    "dbs" => Type::Dbs,
+                    o => return Err(format!("unknown SAR type '{o}'")),
+                };
+                c.sar.res = if c.sar.kind == Type::Spot { 1.0 } else { 3.0 };
+            }
+            "--res" => c.sar.res = num::<f64>(val()?)?.clamp(0.3, 30.0),
+            "--range" => c.sar.range = num::<f64>(val()?)?.clamp(5.0, 40.0),
+            "--looks" => c.sar.looks = num::<usize>(val()?)?.clamp(1, 4),
+            "--left" => c.sar.right = false,
+            "--tab" => {
+                let v = val()?;
+                a.opt.tab = Tab::ALL.iter().find(|t| t.1.eq_ignore_ascii_case(&v)).ok_or(format!("unknown tab '{v}'"))?.0;
+            }
+            "--height" => a.opt.height = true,
+            "--keys" => a.opt.keys = true,
             "--mti" => c.mti = true,
             "--auto-prf" => c.auto_prf = true,
             "--truth" => a.opt.truth = true,

@@ -43,6 +43,8 @@ pub struct Shared {
     pub view: Mutex<Option<View>>,
     pub video: Mutex<Vec<f32>>,
     pub rows: Mutex<VecDeque<WfRow>>,
+    /// Parts of the ground map.
+    pub sar: Mutex<Vec<crate::sar::Out>>,
     pub audio_error: Mutex<Option<String>>,
     pub quit: AtomicBool,
 }
@@ -56,6 +58,7 @@ impl Shared {
             view: Mutex::default(),
             video: Mutex::new(vec![0.0; VIDEO_AZ * VIDEO_R]),
             rows: Mutex::default(),
+            sar: Mutex::default(),
             audio_error: Mutex::default(),
             quit: AtomicBool::new(false),
         })
@@ -131,6 +134,7 @@ pub fn run(sh: Arc<Shared>, seed: u64) {
             rows.extend(e.rows.drain(..));
             let extra = rows.len().saturating_sub(1200);
             rows.drain(..extra);
+            sh.sar.lock().unwrap().append(&mut e.sar.out);
         }
         if published.elapsed().as_millis() >= 14 {
             published = Instant::now();

@@ -2,6 +2,8 @@
 //! waterfall. The look is the DecSAT look. Each picture has one texel for one physical
 //! pixel (see `dsp::resample`), so nothing aliases.
 
+mod ground;
+
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
 use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
@@ -71,6 +73,11 @@ pub struct Options {
     pub size: Option<[f32; 2]>,
     /// Open the dish selection screen first.
     pub select: bool,
+    pub tab: Tab,
+    /// Show the height display in place of the map.
+    pub height: bool,
+    /// Show the list of keys.
+    pub keys: bool,
 }
 
 /// The dishes on the selection screen.
@@ -112,6 +119,21 @@ impl Picture {
     }
 }
 
+/// The tabs of the settings column.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Radar,
+    Dish,
+    Target,
+    Sound,
+    View,
+}
+
+impl Tab {
+    pub const ALL: [(Tab, &'static str); 5] = [(Tab::Radar, "Radar"), (Tab::Dish, "Dish"), (Tab::Target, "Target"), (Tab::Sound, "Sound"), (Tab::View, "View")];
+}
+
 /// A dish picture, and the pose and size that it shows.
 type DishPicture = (Picture, Option<(Pose, usize, usize)>);
 
@@ -150,7 +172,14 @@ struct App {
     edit_track: bool,
     /// Place of the cursor while an arrow key is down.
     cursor: Option<(f64, f64)>,
+    /// Movement by Ctrl and the arrow keys that is smaller than one step.
+    owed_move: (f64, f64),
     dish_pics: Vec<DishPicture>,
+    tab: Tab,
+    /// The side display shows the map, not the height.
+    map_side: bool,
+    help: bool,
+    ground: ground::Ground,
 }
 
 fn style(ctx: &egui::Context) {
@@ -367,7 +396,12 @@ impl App {
             held: false,
             edit_track: false,
             cursor: None,
+            owed_move: (0.0, 0.0),
             dish_pics: (0..DISHES.len() + 2).map(|_| Default::default()).collect(),
+            tab: opt.tab,
+            map_side: !opt.height,
+            help: opt.keys,
+            ground: Default::default(),
             opt,
             started: Instant::now(),
             asked: None,
@@ -577,7 +611,8 @@ impl App {
         ui.painter().rect_filled(rect, 0.0, SCOPE);
         let Some((az, el, d0, d1)) = self.view.as_ref().map(|v| (v.az, v.el, v.dish.0, v.dish.1)) else { return };
         let ground = self.c.platform == Platform::Ground;
-        let (az, el) = if ground { (d0.dish, d1.dish) } else { (az, el) };
+        let map = self.view.as_ref().and_then(|v| v.sar.map(|m| (m.0, -(v.own[2] / (self.c.sar.range * NM)).min(1.0).asin())));
+        let (az, el) = if ground { (d0.dish, d1.dish) } else { map.unwrap_or((az, el)) };
         // The antenna in use: the track antenna only after the lock changes to it.
         let narrow = self.view.as_ref().and_then(|v| v.stt).is_some_and(|s| s.narrow);
         let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
@@ -621,6 +656,7 @@ impl App {
 
     /// Select a mode by hand. In a lock, this stops Auto PRF.
     fn set_mode(&mut self, m: Mode) {
+        self.c.sar.on = false;
         self.c.mode = m;
         if self.view.as_ref().is_some_and(|v| v.stt.is_some()) {
             self.c.auto_prf = false;
@@ -635,47 +671,61 @@ impl App {
         self.pal[(((db + self.gain - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as usize]
     }
 
+    /// The tabs of the settings column.
     fn settings(&mut self, ui: &mut Ui) {
-        heading(ui, "MODE");
-        let mut m = self.shown();
-        choice(ui, "", &mut m, &[(Mode::Pulse, "Pulse"), (Mode::Hprf, "HPRF"), (Mode::Mprf, "MPRF"), (Mode::Lprf, "LPRF")]);
-        if m != self.shown() {
-            self.set_mode(m);
+        let ground = self.c.platform == Platform::Ground;
+        if self.tab == Tab::Dish && !ground {
+            self.tab = Tab::Radar;
         }
-        if self.c.mode == Mode::Hprf {
-            choice(ui, "Search", &mut self.c.velocity, &[(false, "Range (FM)"), (true, "Velocity")]);
-        }
-        if self.c.mode == Mode::Pulse {
-            ui.horizontal(|ui| {
-                let on = self.c.mti;
-                let t = RichText::new("MTI").color(if on { Color32::WHITE } else { TEXT });
-                let b = ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR }));
-                if b.on_hover_text("Moving target indicator: subtract the last scan from the B-scope.").clicked() {
-                    self.c.mti = !on;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let tabs: Vec<_> = Tab::ALL.into_iter().filter(|t| t.0 != Tab::Dish || ground).collect();
+            let w = (ui.available_width() + 2.0) / tabs.len() as f32 - 2.0;
+            for (t, name) in tabs {
+                let on = self.tab == t;
+                let text = RichText::new(name).color(if on { Color32::WHITE } else { MUTED });
+                if ui.add_sized([w, 24.0], egui::Button::new(text).fill(if on { SELECT } else { BAR })).clicked() {
+                    self.tab = t;
                 }
-                ui.label(RichText::new(if on && self.view.as_ref().is_some_and(|v| v.stt.is_some()) { "steady echoes cancelled" } else if on { "last scan subtracted" } else { "full video" }).color(MUTED));
-            });
+            }
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt(self.tab).show(ui, |ui| {
+            ui.set_min_width(262.0);
+            match self.tab {
+                Tab::Radar => self.radar_tab(ui),
+                Tab::Dish => self.dish_tab(ui),
+                Tab::Target => self.target_tab(ui),
+                Tab::Sound => self.sound_tab(ui),
+                Tab::View => self.view_tab(ui),
+            }
+        });
+    }
+
+    fn radar_tab(&mut self, ui: &mut Ui) {
+        if self.c.mapping() {
+            self.sar_settings(ui);
         } else {
-            ui.horizontal(|ui| {
-                let on = self.c.auto_prf;
-                let t = RichText::new("Auto PRF").color(if on { Color32::WHITE } else { TEXT });
-                let b = ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR }));
-                if b.on_hover_text("After the lock, the radar selects HPRF, MPRF or LPRF for the target.").clicked() {
-                    self.c.auto_prf = !on;
-                }
-                let (text, c) = match self.view.as_ref().and_then(|v| v.stt.filter(|s| !s.hold).map(|s| (v, s))) {
-                    Some((v, s)) => {
-                        let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
-                        let (t, c) = if blind { ("blind range", AMBER) } else if s.memory || s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
-                        (format!("{:.2} kHz · {t}", v.wave.prf() / 1e3), c)
-                    }
-                    None if on => ("selects after the lock".into(), MUTED),
-                    None => (String::new(), MUTED),
-                };
-                ui.label(RichText::new(text).color(c));
-            });
+            heading(ui, "SCAN");
+            self.mode_state(ui);
+            choice(ui, "Scale nm", &mut self.c.scale, &[(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")]);
+            choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
+            if self.c.scan < 180.0 {
+                let limit = self.c.centre_limit();
+                self.c.centre = self.c.middle();
+                slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
+            }
+            choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
+            // The dish on the ground can look almost straight up.
+            let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
+            slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
         }
-        heading(ui, "RADAR");
+        if self.c.platform == Platform::Airborne {
+            heading(ui, "AIRCRAFT");
+            slide(ui, "Altitude", &mut self.c.alt, 1000.0..=45_000.0, 500.0, " ft");
+            slide(ui, "Speed", &mut self.c.speed, 100.0..=900.0, 10.0, " kt");
+        }
+        heading(ui, "ANTENNA");
         let mut p = self.c.platform;
         ui.horizontal(|ui| {
             choice(ui, "", &mut p, &[(Platform::Airborne, "Airborne"), (Platform::Ground, "Ground dish")]);
@@ -686,42 +736,56 @@ impl App {
             }
         });
         if p != self.c.platform {
+            self.c.sar.on = false;
             self.set_antenna(p, Antenna::of(p));
         }
         self.builder(ui);
-        ui.horizontal(|ui| {
-            tag(ui, "Scenario");
-            let name = Scenario::ALL.iter().find(|s| s.0 == self.c.scenario).unwrap().1;
-            egui::ComboBox::from_id_salt("scenario").width(150.0).selected_text(name).show_ui(ui, |ui| {
-                for (s, n) in Scenario::ALL {
-                    ui.selectable_value(&mut self.c.scenario, s, n);
-                }
-            });
-        });
-        choice(ui, "Scale nm", &mut self.c.scale, &[(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")]);
-        choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
-        if self.c.scan < 180.0 {
-            let limit = self.c.centre_limit();
-            self.c.centre = self.c.middle();
-            slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
+    }
+
+    /// The setting that belongs to the mode, and what the radar does with it.
+    fn mode_state(&mut self, ui: &mut Ui) {
+        if self.c.mode == Mode::Hprf {
+            choice(ui, "Search", &mut self.c.velocity, &[(false, "Range (FM)"), (true, "Velocity")]);
         }
-        choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
-        // The dish on the ground can look almost straight up.
-        let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
-        slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
-        if self.c.platform == Platform::Airborne {
-            slide(ui, "Altitude", &mut self.c.alt, 1000.0..=45_000.0, 500.0, " ft");
-            slide(ui, "Speed", &mut self.c.speed, 100.0..=900.0, 10.0, " kt");
+        let lock = self.view.as_ref().and_then(|v| v.stt.filter(|s| !s.hold).map(|s| (v, s)));
+        let (name, text, c) = if self.c.mode == Mode::Pulse {
+            ("MTI", if !self.c.mti { "off" } else if lock.is_some() { "steady echoes cancelled" } else { "last scan subtracted" }.to_string(), MUTED)
         } else {
-            heading(ui, "DISH STEPPERS");
-            let d = &mut self.c.drive;
-            choice(ui, "Gear", &mut d.gear, &[(18.0, "18:1"), (36.0, "36:1"), (72.0, "72:1")]);
-            choice(ui, "Microstep", &mut d.micro, &[(1.0, "1"), (2.0, "2"), (8.0, "8")]);
-            slide(ui, "Max speed", &mut d.speed, 5.0..=180.0, 1.0, "°/s");
-            slide(ui, "Accel", &mut d.accel, 20.0..=800.0, 10.0, "°/s²");
-            self.dish(ui);
+            match lock {
+                Some((v, s)) => {
+                    let blind = v.wave.clear(v.wave.fold(s.range)) < 0.5;
+                    let (t, c) = if blind { ("blind range", AMBER) } else if s.memory || s.notched { ("in clutter", AMBER) } else if s.coast > 0.15 { ("no echo", AMBER) } else { ("echo clear", OK) };
+                    ("PRF", format!("{:.2} kHz · {t}", v.wave.prf() / 1e3), c)
+                }
+                None => ("Auto PRF", if self.c.auto_prf { "selects after the lock" } else { "off" }.into(), MUTED),
+            }
+        };
+        ui.horizontal(|ui| {
+            tag(ui, name);
+            ui.label(RichText::new(text).color(c));
+        });
+    }
+
+    fn dish_tab(&mut self, ui: &mut Ui) {
+        heading(ui, "DISH STEPPERS");
+        let d = &mut self.c.drive;
+        choice(ui, "Gear", &mut d.gear, &[(18.0, "18:1"), (36.0, "36:1"), (72.0, "72:1")]);
+        choice(ui, "Microstep", &mut d.micro, &[(1.0, "1"), (2.0, "2"), (8.0, "8")]);
+        slide(ui, "Max speed", &mut d.speed, 5.0..=180.0, 1.0, "°/s");
+        slide(ui, "Accel", &mut d.accel, 20.0..=800.0, 10.0, "°/s²");
+        self.dish(ui);
+    }
+
+    fn target_tab(&mut self, ui: &mut Ui) {
+        heading(ui, "SCENARIO");
+        for (s, n) in Scenario::ALL {
+            let on = self.c.scenario == s;
+            let t = RichText::new(n).color(if on { Color32::WHITE } else { TEXT });
+            if ui.add_sized([ui.available_width(), 20.0], egui::Button::new(t).fill(if on { SELECT } else { BAR })).clicked() {
+                self.c.scenario = s;
+            }
         }
-        heading(ui, "TARGET");
+        heading(ui, "ORDER THE TARGET");
         ui.horizontal(|ui| {
             for (n, t) in [("Hot", Turn::Hot), ("Beam", Turn::Beam), ("Cold", Turn::Cold)] {
                 if ui.button(n).clicked() {
@@ -735,12 +799,16 @@ impl App {
                 self.send(Cmd::Reset);
             }
         });
+        heading(ui, "FIGHTER");
         slide(ui, "Altitude", &mut self.fighter.0, 500.0..=60_000.0, 500.0, " ft");
         slide(ui, "Distance", &mut self.fighter.1, 2.0..=100.0, 1.0, " nm");
         let b = ui.button("Spawn fighter").on_hover_text("A fighter appears in the direction of the beam and flies to the radar.");
         if b.clicked() {
             self.send(Cmd::Fighter(self.fighter.0 * FT, self.fighter.1 * NM));
         }
+    }
+
+    fn sound_tab(&mut self, ui: &mut Ui) {
         heading(ui, "SOUND");
         let mut v = (f64::from(self.mix.volume) * 100.0).round();
         slide(ui, "Volume", &mut v, 0.0..=100.0, 1.0, " %");
@@ -751,24 +819,114 @@ impl App {
             level(ui, "Motors", &mut self.mix.motor);
         }
         let div = self.shown().tone_div();
-        if div > 1.0 {
+        if div > 1.0 && !self.c.mapping() {
             ui.label(RichText::new(format!("PRF tone is PRF / {div:.0}")).color(MUTED).small());
         }
         if let Some(e) = &*self.sh.audio_error.lock().unwrap() {
             ui.label(RichText::new(e).color(FAULT).small());
         }
+    }
+
+    fn view_tab(&mut self, ui: &mut Ui) {
         heading(ui, "DISPLAY");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.hint, "Hint");
-            ui.checkbox(&mut self.truth, "Truth");
-            ui.checkbox(&mut self.c.clutter, "Clutter");
-            ui.checkbox(&mut self.mix.mute, "Mute");
-        });
+        ui.checkbox(&mut self.hint, "Hint: mark where the targets are");
+        ui.checkbox(&mut self.truth, "Truth: red crosses");
+        ui.checkbox(&mut self.c.clutter, "Clutter: echoes of the ground");
         choice(ui, "Waterfall", &mut self.wf_range, &[(false, "Doppler"), (true, "Range")]);
+        choice(ui, "Side", &mut self.map_side, &[(true, "Map"), (false, "Height")]);
         let mut g = f64::from(self.gain);
         slide(ui, "Gain", &mut g, -20.0..=20.0, 1.0, " dB");
         self.gain = g as f32;
         self.chain(ui);
+    }
+
+    /// The bar at the top: modes and the switches that are used most.
+    fn bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.set_height(24.0);
+            ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
+            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
+            if self.select {
+                return;
+            }
+            let button = |ui: &mut Ui, name: &str, on: bool, w: f32, tip: &str| {
+                let t = RichText::new(name).color(if on { Color32::WHITE } else { TEXT });
+                ui.add_sized([w, 24.0], egui::Button::new(t).fill(if on { SELECT } else { BG })).on_hover_text(tip).clicked()
+            };
+            ui.add_space(10.0);
+            let sar = self.c.mapping();
+            for (i, (m, name)) in [(Mode::Pulse, "Pulse"), (Mode::Hprf, "HPRF"), (Mode::Mprf, "MPRF"), (Mode::Lprf, "LPRF")].into_iter().enumerate() {
+                if button(ui, name, !sar && self.shown() == m, 58.0, &format!("{} (key {})", m.name(), i + 1)) {
+                    self.set_mode(m);
+                }
+            }
+            if button(ui, "SAR", sar, 58.0, "Map the ground with a synthetic aperture, airborne radar (key 5)") {
+                self.set_sar();
+            }
+            ui.add_space(10.0);
+            if !sar {
+                if self.c.mode == Mode::Pulse {
+                    if button(ui, "MTI", self.c.mti, 74.0, "Moving target indicator: subtract the last scan from the B-scope (I)") {
+                        self.c.mti = !self.c.mti;
+                    }
+                } else if button(ui, "Auto PRF", self.c.auto_prf, 74.0, "After the lock, the radar selects HPRF, MPRF or LPRF for the target (P)") {
+                    self.c.auto_prf = !self.c.auto_prf;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Keys", self.help, 46.0, "Show the keys and the mouse actions (F1)") {
+                    self.help = !self.help;
+                }
+                if button(ui, "Mute", self.mix.mute, 46.0, "No sound (M)") {
+                    self.mix.mute = !self.mix.mute;
+                }
+                if button(ui, "Pause", self.c.paused, 50.0, "Stop the time (Space)") {
+                    self.c.paused = !self.c.paused;
+                }
+                if button(ui, "Truth", self.truth, 50.0, "Red crosses at the true positions (T)") {
+                    self.truth = !self.truth;
+                }
+                if button(ui, "Hint", self.hint, 46.0, "Mark where the targets are (H)") {
+                    self.hint = !self.hint;
+                }
+            });
+        });
+    }
+
+    /// Change to the ground map. Only the airborne radar has it.
+    fn set_sar(&mut self) {
+        if self.c.platform == Platform::Ground {
+            self.set_antenna(Platform::Airborne, Antenna::of(Platform::Airborne));
+        }
+        self.c.sar.on = true;
+    }
+
+    fn keys_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.help;
+        egui::Window::new("Keys").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
+                for (k, t) in [
+                    ("Click", "lock the target there. SAR: a spotlight image of the place"),
+                    ("Shift + click", "hold this place"),
+                    ("Right click", "move the cursor"),
+                    ("Drag on RANGE-DOPPLER or A-SCOPE", "lock the signal in the box"),
+                    ("Arrows, Enter", "move the cursor, lock at the cursor"),
+                    ("Ctrl + arrows", "move the scan centre and the tilt. SAR: the range"),
+                    ("1 2 3 4 5", "Pulse, HPRF, MPRF, LPRF, SAR"),
+                    ("L", "lock the best track"),
+                    ("Esc", "release the lock. SAR: back to the strip map"),
+                    ("Space", "pause"),
+                    ("I, P", "MTI, Auto PRF"),
+                    ("N", "map or height display"),
+                    ("H, T, M", "hint, truth, mute"),
+                ] {
+                    ui.label(RichText::new(k).color(Color32::WHITE));
+                    ui.label(RichText::new(t).color(MUTED));
+                    ui.end_row();
+                }
+            });
+        });
+        self.help = open;
     }
 
     /// Dish state: angles, lost steps and the pointing error on the locked target.
@@ -823,6 +981,20 @@ impl App {
                 ui.label(RichText::new(text).color(MUTED));
             });
         };
+        let load = |ui: &mut Ui| {
+            let c = if v.load < 0.6 { OK } else if v.load < 0.9 { AMBER } else { FAULT };
+            row(ui, c, "Engine", format!("{:.0} % of real time", v.load * 100.0));
+        };
+        if self.c.mapping() {
+            let Some(p) = self.ground.plan() else { return };
+            row(ui, OK, "Pulses", format!("{:.0} Hz after presum", v.wf_span));
+            if p.time > 0.0 {
+                row(ui, OK, "Aperture", format!("{:.0} m · {:.1} s", p.aperture, p.time));
+            }
+            row(ui, if p.limited { AMBER } else { OK }, "Image", if p.res > 0.0 { format!("{:.2} m · {} looks", p.res, p.looks) } else { format!("{:.0} m rows · 2 looks", p.px) });
+            load(ui);
+            return;
+        }
         let prf = w.prf();
         row(ui, OK, "Pulse", format!("{:.2} kHz · {:.1} µs · {:.1} %", prf / 1e3, w.tx as f64 * w.tg * 1e6, 100.0 * w.tx as f64 / w.gates as f64));
         let ghost = |x: f64, unit: &str| format!("{x:.1} {unit}");
@@ -833,29 +1005,43 @@ impl App {
             row(ui, OK, "FFT", format!("{} pts · {:.0} Hz", w.pulses, prf / w.pulses as f64));
         }
         row(ui, OK, "CFAR", format!("{} plots · {} tracks", v.plots.len(), v.tracks.len()));
-        let c = if v.load < 0.6 { OK } else if v.load < 0.9 { AMBER } else { FAULT };
-        row(ui, c, "Engine", format!("{:.0} % of one core", v.load * 100.0));
+        load(ui);
     }
 
-    fn strip(&self, ui: &mut Ui) {
+    /// Release the lock, or the place of the spotlight.
+    fn release(&mut self) {
+        if self.c.mapping() {
+            if self.c.sar.kind == crate::sar::Type::Spot {
+                (self.c.sar.kind, self.c.sar.spot, self.c.sar.res) = (crate::sar::Type::Strip, None, 3.0);
+            }
+        } else {
+            self.send(Cmd::Unlock);
+        }
+    }
+
+    fn strip(&mut self, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         let p = ui.painter();
         let Some(v) = &self.view else { return };
-        let mode = self.shown().name();
+        let sar = self.c.mapping();
+        let kind = self.c.sar.kind;
+        let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING"][kind as usize] } else { self.shown().name() };
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
             Some(s) if s.locked() => (if s.memory { "MEMORY" } else if s.notched { "NOTCH" } else { "COAST" }, AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             Some(_) => ("ACQUIRE", AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             None if self.c.paused => ("PAUSED", AMBER, BAR),
+            None if sar => ("MAP", TRACE, BAR),
             None => ("SEARCH", TRACE, BAR),
         };
         p.rect(rect, 1.0, bg, Stroke::new(1.0, if v.stt.is_some() { c } else { BORDER }), StrokeKind::Inside);
         p.text(rect.min + vec2(10.0, 9.0), Align2::LEFT_TOP, name, font(16.0), c);
         p.text(rect.min + vec2(10.0, 30.0), Align2::LEFT_TOP, mode, font(11.0), TEXT);
-        let mut x = rect.min.x + 100.0;
+        let mut x = rect.min.x + if sar { 124.0 } else { 100.0 };
         // The unlock button and a short message need the right end.
-        let end = rect.max.x - if v.stt.is_some() { 94.0 } else { 10.0 };
+        let spot = sar && kind == crate::sar::Type::Spot;
+        let end = rect.max.x - if v.stt.is_some() || spot { 94.0 } else { 10.0 };
         let mut item = |value: String, unit: &str, size: f32| {
             let v = p.layout_no_wrap(value, font(size), Color32::WHITE);
             let u = p.layout_no_wrap(unit.into(), font(11.0), MUTED);
@@ -878,9 +1064,16 @@ impl App {
             format!("{:5.0}", (h / FT / 100.0).round().max(0.0) * 100.0)
         };
         let (az, el) = v.stt.map_or((v.az, v.el), |s| (s.az, s.el));
+        let (az, el) = v.sar.map_or((az, el), |m| (m.0, -(v.own[2] / (self.c.sar.range * NM)).min(1.0).asin()));
         item(format!("{:+6.1}°", crate::dsp::wrap(az).to_degrees()), "az", BIG);
         item(format!("{:+5.1}°", el.to_degrees()), "el", BIG);
         match &v.stt {
+            _ if sar => {
+                item(format!("{:3.0} %", v.sar.map_or(0.0, |m| m.1) * 100.0), if kind == crate::sar::Type::Dbs { "sector" } else { "aperture" }, BIG);
+                item(format!("{:.1}", self.c.sar.range), "nm range", 20.0);
+                item(format!("{:.0}", v.own[2] / FT), "ft", 20.0);
+                item(format!("{:.0}", v.own_vel[1] / KT), "kt", 20.0);
+            }
             Some(s) => {
                 item(feet(s.range, s.el), "ft", BIG);
                 item(format!("{:5.1}", s.range / NM), "nm", 20.0);
@@ -898,20 +1091,24 @@ impl App {
         let still = v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
         let text = if v.message.is_empty() && still { "STATIONARY ECHO" } else { &v.message };
         let mut right = rect.max.x - 10.0;
-        if v.stt.is_some() {
+        let mut release = false;
+        if v.stt.is_some() || spot {
             let place = Rect::from_min_max(pos2(right - 70.0, rect.min.y + 14.0), pos2(right, rect.max.y - 14.0));
             right = place.min.x - 14.0;
-            let b = egui::Button::new(RichText::new("Unlock").color(Color32::WHITE)).fill(SELECT);
+            let b = egui::Button::new(RichText::new(if spot { "Strip" } else { "Unlock" }).color(Color32::WHITE)).fill(SELECT);
             // A child, so that the button does not move the displays below.
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
-            if child.put(place, b).on_hover_text("Release the lock and scan again (Esc)").clicked() {
-                self.send(Cmd::Unlock);
+            if child.put(place, b).on_hover_text(if spot { "Back to the strip map (Esc)" } else { "Release the lock and scan again (Esc)" }).clicked() {
+                release = true;
             }
         }
         let t = ui.painter().layout_no_wrap(text.into(), font(13.0), AMBER);
         // Do not write over the values: use the free line at the bottom of the strip.
         let y = if right - t.size().x < used { rect.max.y - t.size().y } else { rect.center().y - t.size().y / 2.0 };
         ui.painter().galley(pos2(right - t.size().x, y), t, AMBER);
+        if release {
+            self.release();
+        }
     }
 
     fn b_scope(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1187,7 +1384,8 @@ impl App {
         // Where the radar believes that the beam is.
         let (az, el) = if ground { (v.dish.0.count, v.dish.1.count) } else { (v.az, v.el) };
         let deg = f64::to_degrees;
-        let s = Scope::new(ui, rect, "HEIGHT", &format!("thousand ft / distance nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
+        let s = Scope::new(ui, rect, "", &format!("thousand ft / distance nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
+        self.side_titles(ui, rect);
         let scale = self.c.scale;
         let top = if scale <= 20.0 { 20.0 } else if scale <= 40.0 { 30.0 } else if scale <= 80.0 { 40.0 } else { 50.0 };
         // A high target or a steep beam needs a taller display.
@@ -1272,10 +1470,11 @@ impl App {
 
     fn waterfall(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
         let Some(v) = self.view.clone() else { return };
-        let range = self.wf_range || self.c.mode == Mode::Pulse;
+        let sar = self.c.mapping();
+        let range = self.wf_range || self.c.mode == Mode::Pulse && !sar;
         let low = matches!(self.shown(), Mode::Pulse | Mode::Lprf);
         let title = if range { "RANGE WATERFALL" } else { "DOPPLER WATERFALL" };
-        let what = if v.stt.is_some() && !range { "tracked gate" } else { "all gates" };
+        let what = if sar { "after presum" } else if v.stt.is_some() && !range { "tracked gate" } else { "all gates" };
         let s = Scope::new(ui, rect, title, &format!("{} · {what}", if range { "nm" } else { "kHz" }));
         // Rows come in groups (one CPI): give them out at a steady rate.
         if !self.c.paused {
@@ -1291,7 +1490,7 @@ impl App {
         self.rows.truncate(s.h);
         let mut px = Vec::with_capacity(s.w * s.h);
         // Near ground clutter is much stronger for the ground radar.
-        let top = if self.c.platform == Platform::Ground { 72.0 } else { 50.0 };
+        let top = if sar { 36.0 } else if self.c.platform == Platform::Ground { 72.0 } else { 50.0 };
         let mut last: Option<(*const Vec<f32>, usize)> = None;
         for r in &self.rows {
             let d = if range { &r.range } else { &r.doppler };
@@ -1308,7 +1507,9 @@ impl App {
         px.resize(s.w * s.h, self.pal[0]);
         self.pics[2].set(ui, "wf", s.w, s.h, px);
         self.pics[2].draw(&s.painter(), s.plot);
-        if range {
+        if range && sar {
+            s.x_ticks(s.x(0.0, 1.0), &[(0.0, "near".into()), (0.96, "far".into())], false);
+        } else if range {
             let top = if low { self.c.scale } else { v.wave.ru() / NM };
             s.x_ticks(s.x(0.0, top), &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.0}") }), false);
         } else {
@@ -1320,6 +1521,37 @@ impl App {
         s.border();
     }
 
+    /// Ctrl and the arrow keys move the middle of the scan and the tilt. SAR: the range.
+    fn steer_boresight(&mut self, ui: &Ui, x: f64, y: f64, dt: f64) {
+        if x == 0.0 && y == 0.0 {
+            self.owed_move = (0.0, 0.0);
+            return;
+        }
+        let c = &mut self.c;
+        // The sliders round to their steps, so keep the rest for the next frame.
+        let take = |owed: f64, speed: f64, step: f64| {
+            let whole = ((owed + speed * dt) / step).trunc() * step;
+            (whole, owed + speed * dt - whole)
+        };
+        let (mut a, mut b) = self.owed_move;
+        if c.mapping() {
+            let d;
+            (d, b) = take(b, 6.0 * y, 0.5);
+            c.sar.range = (c.sar.range + d).clamp(5.0, 40.0);
+        } else {
+            let (limit, ground) = (c.centre_limit(), c.platform == Platform::Ground);
+            let (d, e);
+            (d, a) = take(a, 30.0 * x, 1.0);
+            (e, b) = take(b, 12.0 * y, 0.5);
+            // A dish on the ground can go around.
+            c.centre = if limit >= 180.0 { circ(c.middle() + d, 360.0) } else { (c.middle() + d).clamp(-limit, limit) };
+            let (lo, hi) = if ground { (-2.0, 85.0) } else { (-15.0, 20.0) };
+            c.tilt = (c.tilt + e).clamp(lo, hi);
+        }
+        self.owed_move = (a, b);
+        ui.ctx().request_repaint();
+    }
+
     /// The arrow keys move the cursor of the B-scope, slowly with Shift. Enter locks there.
     fn steer(&mut self, ui: &Ui) {
         let Some(v) = &self.view else { return };
@@ -1328,6 +1560,11 @@ impl App {
             let (x, y) = (k(Key::ArrowRight, Key::ArrowLeft), k(Key::ArrowUp, Key::ArrowDown));
             (x, y, i.modifiers.shift, i.key_pressed(Key::Enter), f64::from(i.stable_dt.min(0.1)))
         });
+        if ui.input(|i| i.modifiers.ctrl) {
+            self.cursor = None;
+            self.steer_boresight(ui, x, y, dt * if slow { 0.2 } else { 1.0 });
+            return;
+        }
         // The view is late, so the keys work on their own copy.
         let (mut az, mut r) = self.cursor.unwrap_or(v.cursor);
         if x != 0.0 || y != 0.0 {
@@ -1367,8 +1604,17 @@ impl App {
                 self.set_mode(m);
             }
         }
+        if hit(Key::Num5) {
+            self.set_sar();
+        }
         if hit(Key::Escape) {
-            self.send(Cmd::Unlock);
+            self.release();
+        }
+        if hit(Key::N) {
+            self.map_side = !self.map_side;
+        }
+        if hit(Key::F1) {
+            self.help = !self.help;
         }
         if hit(Key::L) {
             self.send(Cmd::LockBest);
@@ -1424,7 +1670,7 @@ impl eframe::App for App {
         }
         // The HPRF axis changes with the band also.
         let span = self.view.as_ref().map_or(0.0, |v| v.wf_span);
-        let key = (self.shown(), self.c.scale.to_bits(), span.to_bits());
+        let key = (self.shown(), if self.c.mapping() { 1 + self.c.sar.kind as u64 } else { self.c.scale.to_bits() }, span.to_bits());
         if key != self.wf_mode {
             // The axis changes: start the waterfall again.
             self.wf_mode = key;
@@ -1432,6 +1678,8 @@ impl eframe::App for App {
             self.pending.clear();
             self.sh.rows.lock().unwrap().clear();
         }
+        let out = std::mem::take(&mut *self.sh.sar.lock().unwrap());
+        self.ground.take(out);
         self.pending.extend(self.sh.rows.lock().unwrap().drain(..));
         if self.view.is_some()
             && let Some((ft, nm)) = self.opt.fighter.take()
@@ -1456,12 +1704,7 @@ impl eframe::App for App {
         let dt = ui.input(|i| i.stable_dt).min(0.1);
         let plain = |fill: Color32, m: i8| Frame::new().fill(fill).inner_margin(Margin::same(m));
         egui::Panel::top("top").frame(plain(BAR, 6)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
-                ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
-                ui.add_space(12.0);
-                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Arrows: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · I: MTI · P: auto PRF · H: hint · T: truth · M: mute").color(MUTED));
-            });
+            self.bar(ui);
         });
         if self.select {
             egui::CentralPanel::default().frame(plain(BG, 10)).show(ui, |ui| self.selection(ui));
@@ -1470,21 +1713,28 @@ impl eframe::App for App {
         }
         egui::Panel::left("settings").frame(plain(BG, 8)).resizable(false).exact_size(286.0).show(ui, |ui| {
             egui::Panel::bottom("dish").frame(plain(BG, 0)).resizable(false).show_separator_line(false).show(ui, |ui| self.small_dish(ui));
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_min_width(262.0);
-                self.settings(ui);
-            });
+            self.settings(ui);
         });
         egui::CentralPanel::default().frame(plain(BG, 6)).show(ui, |ui| {
             self.strip(ui);
             let r = ui.available_rect_before_wrap();
             let c = r.center();
             let gap = 2.0;
+            if self.c.mapping() {
+                // A large image, with the map and the waterfall beside it.
+                let x = (r.min.x + r.width() * 0.66).round();
+                self.sar_image(ui, Rect::from_min_max(r.min, pos2(x - gap, r.max.y)), dt);
+                self.map(ui, Rect::from_min_max(pos2(x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
+                self.waterfall(ui, Rect::from_min_max(pos2(x + gap, c.y + gap), r.max), dt);
+                return;
+            }
             self.b_scope(ui, Rect::from_min_max(r.min, c - vec2(gap, gap)));
             self.range_doppler(ui, Rect::from_min_max(pos2(c.x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
-            self.height(ui, Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y)));
+            let side = Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y));
+            if self.map_side { self.map(ui, side) } else { self.height(ui, side) }
             self.waterfall(ui, Rect::from_min_max(c + vec2(gap, gap), r.max), dt);
         });
+        self.keys_window(ui.ctx());
         *self.sh.controls.lock().unwrap() = self.c;
         *self.sh.mix.lock().unwrap() = self.mix;
     }

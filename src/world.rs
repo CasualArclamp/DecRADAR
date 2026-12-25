@@ -145,7 +145,7 @@ impl Antenna {
 }
 
 /// The hardware values of a radar.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Hardware {
     pub lambda: f64,
     /// Beam widths at -3 dB (one way), radians.

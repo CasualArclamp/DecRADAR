@@ -1,0 +1,186 @@
+//! The ground map modes: the image comes from the I/Q samples, so places, widths, levels and
+//! the wrong places of moving objects must agree with the theory.
+
+use decradar::dsp::Rng;
+use decradar::sar::{DBS_COLS, DBS_HALF, Mark, Out, Plan, Sar, Setup, Type, test_points};
+use decradar::scene;
+use decradar::world::{Antenna, Band, Hardware, Platform, RE, Scenario, World};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+struct Shot {
+    plan: Arc<Plan>,
+    cols: BTreeMap<usize, Vec<f32>>,
+    marks: Vec<Mark>,
+    load: f64,
+}
+
+fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
+    let hw = Hardware::new(Platform::Airborne, &Antenna::new(Platform::Airborne, band, 0.65), false);
+    let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
+    let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
+    let (mut plan, mut cols, mut marks) = (None, BTreeMap::new(), vec![]);
+    let t = std::time::Instant::now();
+    while w.time < secs {
+        let dt = s.step(&w, &hw, Setup { on: true, ..set });
+        w.step(dt, &mut rng);
+        for o in s.out.drain(..) {
+            match o {
+                Out::Start(p) => {
+                    marks.clear();
+                    cols.clear();
+                    plan = Some(p);
+                }
+                Out::Column(i, c) => {
+                    cols.insert(i, c);
+                }
+                Out::Image(v, _) => cols = v.chunks(set.rows).map(<[f32]>::to_vec).enumerate().collect(),
+                Out::Mark(m) => marks.push(m),
+            }
+        }
+    }
+    Shot { plan: plan.expect("a plan"), cols, marks, load: t.elapsed().as_secs_f64() / secs }
+}
+
+impl Shot {
+    /// The strongest pixel near a place: column, row, dB.
+    fn peak(&self, c: f64, r: f64, reach: i64) -> (f64, f64, f32) {
+        let mut best = (0.0, 0.0, f32::MIN);
+        for i in c.round() as i64 - reach..=c.round() as i64 + reach {
+            for j in r.round() as i64 - reach..=r.round() as i64 + reach {
+                if let Some(v) = self.cols.get(&(i.max(0) as usize)).and_then(|v| v.get(j.max(0) as usize))
+                    && *v > best.2
+                {
+                    best = (i as f64, j as f64, *v);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Each reflector must be at its place. A high object is nearer in range (layover).
+fn reflectors(band: Band, set: Setup, secs: f64) -> usize {
+    const ALT: f64 = 6096.0;
+    let s = shoot(band, set, secs);
+    println!("{band:?} {:?} {} m: {} columns, {:.0} % load", set.kind, s.plan.res, s.cols.len(), s.load * 100.0);
+    let mut n = 0;
+    for p in test_points(0.0) {
+        let from = if set.kind == Type::Strip { (0.0, p.pos[1]) } else { (s.plan.origin.0 - s.plan.look.0 * s.plan.near, s.plan.origin.1 - s.plan.look.1 * s.plan.near) };
+        let d = (p.pos[0] - from.0).hypot(p.pos[1] - from.1);
+        let high = ALT + d * d / (2.0 * RE);
+        let up = d - p.pos[2] * high / d;
+        let k = up / d;
+        let (c, r) = s.plan.pixel(from.0 + (p.pos[0] - from.0) * k, from.1 + (p.pos[1] - from.1) * k);
+        let edge = 8.0;
+        if c < *s.cols.keys().next().unwrap() as f64 + edge || c > *s.cols.keys().last().unwrap() as f64 - edge || r < edge || r > set.rows as f64 - edge {
+            continue;
+        }
+        let (a, b, v) = s.peak(c - 0.5, r - 0.5, 6);
+        println!("  expected {c:.1},{r:.1}  found {a:.0},{b:.0}  {v:.1} dB");
+        assert!((a + 0.5 - c).abs() < 1.6 && (b + 0.5 - r).abs() < 1.6);
+        // Three pixels (2.4 times the resolution) to the side, the echo is weak.
+        let side = |i: f64, j: f64| s.cols[&((a + i) as usize)][(b + j) as usize];
+        for (i, j) in [(3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)] {
+            assert!(side(i, j) < v - 14.0, "{i} {j}: {} of {v}", side(i, j));
+        }
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn strip_puts_reflectors_at_their_place() {
+    assert!(reflectors(Band::X, Setup::default(), 14.0) >= 3);
+}
+
+/// In L band the echo of one point moves through many gates.
+#[test]
+fn strip_focuses_in_l_band() {
+    assert!(reflectors(Band::L, Setup { looks: 1, ..Setup::default() }, 18.0) >= 3);
+}
+
+#[test]
+fn spotlight_puts_reflectors_at_their_place() {
+    assert!(reflectors(Band::X, Setup { kind: Type::Spot, res: 1.0, ..Setup::default() }, 3.6) >= 2);
+    let p = test_points(0.0)[2].pos;
+    assert!(reflectors(Band::Ku, Setup { kind: Type::Spot, res: 0.3, spot: Some((p[0], p[1])), ..Setup::default() }, 6.0) >= 1);
+}
+
+/// The level of flat grass is sigma zero: gamma times the sine of the grazing angle.
+#[test]
+fn levels_are_sigma_zero() {
+    let s = shoot(Band::X, Setup::default(), 14.0);
+    let (mut got, mut want, mut n) = (0.0, 0.0, 0);
+    let p = test_points(0.0)[1].pos;
+    for i in -12..12 {
+        for j in -12..12 {
+            let (x, y) = (p[0] + 60.0 + f64::from(i) * 2.0, p[1] + f64::from(j) * 2.0);
+            let (c, r) = s.plan.pixel(x, y);
+            let Some(col) = s.cols.get(&(c as usize)) else { continue };
+            got += 10f64.powf(f64::from(col[r as usize]) / 10.0);
+            want += f64::from(scene::at(x, y).gamma) * 6250.0 / x.hypot(6250.0);
+            n += 1;
+        }
+    }
+    let e = 10.0 * (got / want).log10();
+    println!("{n} pixels, error {e:.2} dB");
+    assert!(n > 300 && e.abs() < 1.0);
+}
+
+/// A vehicle that drives to the radar is in the image, but at a wrong place along the flight.
+#[test]
+fn movers_are_at_a_wrong_place() {
+    let s = shoot(Band::X, Setup { range: 12.5, ..Setup::default() }, 45.0);
+    let mid = s.cols.values().flat_map(|c| c.iter().step_by(37)).copied().collect::<Vec<_>>();
+    let mean = mid.iter().sum::<f32>() / mid.len() as f32;
+    let (mut seen, mut all) = (0, 0);
+    for m in &s.marks {
+        let (c, r) = s.plan.pixel(m.image.0, m.image.1);
+        let (d, k) = (m.image.1 - m.real.1, scene::at(m.real.0, m.real.1).h);
+        let (_, _, v) = s.peak(c, r - f64::from(k) * 0.27 / s.plan.px, 6);
+        println!("{} {:.0} m/s: moved {d:.0} m, {v:.1} dB, mean {mean:.1} dB", m.kind.name(), m.speed);
+        all += 1;
+        seen += usize::from(v > mean + 9.0);
+    }
+    assert!(all >= 4 && seen * 4 >= all * 3, "{seen} of {all}");
+    assert!(s.marks.iter().any(|m| (m.image.1 - m.real.1).abs() > 150.0));
+}
+
+/// The beam-sharpened map shows a lake at the correct angle and range.
+#[test]
+fn beam_sharpening_shows_lakes() {
+    let s = shoot(Band::X, Setup { kind: Type::Dbs, range: 20.0, ..Setup::default() }, 7.0);
+    println!("{} columns, {:.0} % load", s.cols.len(), s.load * 100.0);
+    assert!(s.cols.len() == DBS_COLS);
+    let mut n = 0;
+    for i in -3..5 {
+        for j in 0..6 {
+            if scene::site(i, j) != scene::Site::Lake {
+                continue;
+            }
+            // The sweep of 6 s goes from left to right while the aircraft flies.
+            let (x, y) = scene::centre(i, j);
+            let y = y - 247.0 * 6.0 * (x.atan2(y) / DBS_HALF + 1.0) / 2.0;
+            let r = (x * x + y * y + 6096f64 * 6096.0).sqrt();
+            let (c, g) = ((x.atan2(y) / DBS_HALF + 1.0) / 2.0 * DBS_COLS as f64, (r - s.plan.near) / s.plan.px);
+            if !(20.0..DBS_COLS as f64 - 20.0).contains(&c) || !(20.0..425.0).contains(&g) || x.atan2(y).abs() < 0.2 {
+                continue;
+            }
+            let mean = |dg: f64| (0..40).map(|k| f64::from(s.cols[&(c as usize + k % 8 - 4)][(g + dg) as usize + k / 8])).sum::<f64>() / 40.0;
+            println!("lake at {:.0} deg {:.0} km: {:.1} dB, near it {:.1} dB", x.atan2(y).to_degrees(), r / 1e3, mean(0.0), mean(45.0));
+            assert!(mean(0.0) < mean(45.0) - 6.0);
+            n += 1;
+        }
+    }
+    assert!(n >= 1);
+}
+
+#[test]
+fn sar_is_faster_than_real_time() {
+    for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0)] {
+        let s = shoot(Band::X, Setup { kind, res, rows: 1000, ..Setup::default() }, 6.0);
+        println!("{kind:?} {res} m: {:.0} % of the time", s.load * 100.0);
+        assert!(s.load < 0.75);
+    }
+}
