@@ -68,6 +68,18 @@ corrects a speed that is wrong by complete folds, because such a speed makes a c
 
 `MTI` in Pulse mode subtracts the level of the last scan, in dB, from the level of this scan. It
 uses the highest level of the near cells, so that the wind and small beam errors leave no edges.
+Each bar has its own map, because each bar sees other ground.
+
+In a lock, `MTI` removes the slow part of the I/Q samples of each gate: a constant, a line, a parabola and more
+curves when the ground has more speeds. A target is blind when its Doppler is near a multiple of the PRF. The PRF
+changes from CPI to CPI, so that the other PRF sees it. The B-scope also subtracts what the locked beam saw in
+the last four seconds.
+
+## Plots and tracks in a scan
+
+The dish turns while it sends the PRFs of one dwell. Each PRF has its own beam angle, and the plot has the mean
+angle of all PRFs with the echo. Two plots of one target in the same pass become one. A plot on the B-scope is
+as wide as its angle error, and not as wide as the beam. In the Doppler modes, a Kalman filter makes the tracks.
 
 ## Dish
 

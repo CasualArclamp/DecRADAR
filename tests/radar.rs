@@ -1,7 +1,7 @@
 //! Each mode must find, resolve and track targets from the samples alone.
-use decradar::engine::{Box2, Cmd, Controls, Engine};
+use decradar::engine::{Box2, Cmd, Controls, Engine, VIDEO_AZ, VIDEO_R};
 use decradar::wave::Mode;
-use decradar::world::{Antenna, Band, Kind, NM, Platform, Scenario, Turn};
+use decradar::world::{Antenna, Band, FT, Kind, NM, Platform, Scenario, Turn};
 
 fn run(e: &mut Engine, secs: f64) {
     let end = e.world.time + secs;
@@ -886,6 +886,131 @@ fn lock_survives_a_beam_turn() {
                 let (s, l) = (e.stt.unwrap(), e.world.look(&e.world.targets[0]));
                 println!("{band:?} auto {auto} seed {seed}: memory {memory:.1} s, elevation error {worst:.2} deg, range error {:.0} m", s.range - l.range);
                 assert!(memory > 3.0 && worst < 1.0 && (s.range - l.range).abs() < 100.0 && s.coast < 0.5);
+            });
+        }
+    });
+}
+
+/// A dish that turns during the dwell must not move the plots or swing the track.
+#[test]
+fn scan_direction_does_not_move_the_plots() {
+    let p = Platform::Ground;
+    std::thread::scope(|s| {
+        for (mode, band, size) in [(Mode::Mprf, Band::Ku, 0.6), (Mode::Hprf, Band::Ku, 0.6), (Mode::Mprf, Band::C, 2.5)] {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: p, antenna: Antenna::new(p, band, size), scan: 20.0, bars: 1, tilt: 3.0, scale: 40.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, 1);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = 16.0 * NM / t.pos[0].hypot(t.pos[1]);
+                t.pos = [t.pos[0] * k, t.pos[1] * k, 2500.0];
+                let (mut sum, mut speed, mut n, mut last) = (0f64, 0f64, 0, 0.0);
+                while e.world.time < 25.0 {
+                    e.step();
+                    let v = e.view(0.0);
+                    let l = e.world.look(&e.world.targets[0]);
+                    for q in v.plots.iter().filter(|q| q.time > last && q.range.is_some_and(|r| (r - l.range).abs() < 400.0)) {
+                        sum += (q.az - l.az).to_degrees().powi(2);
+                        n += 1;
+                    }
+                    last = v.time;
+                    if v.time > 12.0 {
+                        assert_eq!(v.tracks.len(), 1);
+                        let t = &e.world.targets[0];
+                        let (x, y) = (t.speed * t.heading.sin(), t.speed * t.heading.cos());
+                        speed = speed.max((v.tracks[0].vel[0] - x).hypot(v.tracks[0].vel[1] - y));
+                    }
+                }
+                let rms = (sum / f64::from(n)).sqrt();
+                println!("{mode:?} {band:?}: {n} plots, azimuth error {rms:.3} deg, worst track speed error {speed:.0} m/s");
+                assert!(n > 10 && rms < 0.05 * e.hw.bw_az.to_degrees() && speed < 40.0);
+            });
+        }
+    });
+}
+
+/// MTI in a lock: the ground is dark, and the lock stays on the target and not on the ground.
+#[test]
+fn mti_lock_ignores_the_ground() {
+    let sets = [(Platform::Ground, 3000.0, 5.0, 1), (Platform::Ground, 12000.0, 5.0, 4), (Platform::Airborne, 12000.0, -5.4, 0), (Platform::Airborne, 19000.0, -1.0, 2)];
+    std::thread::scope(|s| {
+        for (p, alt, tilt, seed) in sets {
+            s.spawn(move || {
+                let mut c = Controls { mode: Mode::Pulse, platform: p, antenna: Antenna::of(p), mti: true, scan: 20.0, bars: 1, tilt, scale: 40.0, ..Default::default() };
+                if p == Platform::Ground {
+                    c.drive = decradar::servo::Drive::of(c.mass_size());
+                }
+                let mut e = Engine::new(c, seed);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = 14.0 * NM / t.pos[0].hypot(t.pos[1]);
+                t.pos = [t.pos[0] * k, t.pos[1] * k, alt * FT];
+                run(&mut e, 5.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                run(&mut e, 20.0);
+                let l = e.world.look(&e.world.targets[0]);
+                let s = e.stt.unwrap_or_else(|| panic!("{p:?} {alt} ft: no lock"));
+                let col = (((c.from_middle(s.az) / c.scan.to_radians() + 1.0) / 2.0 * VIDEO_AZ as f64) as usize).min(VIDEO_AZ - 1);
+                let col = &e.video[col * VIDEO_R..(col + 1) * VIDEO_R];
+                let at = l.range / (c.scale * NM) * VIDEO_R as f64;
+                let bright = col.iter().enumerate().filter(|(i, v)| (*i as f64 - at).abs() > 12.0 && **v > 5.0).count();
+                println!("{p:?} {alt} ft: range error {:.0} m, bright ground {bright} of {VIDEO_R}", s.range - l.range);
+                assert!((s.range - l.range).abs() < 200.0 && bright < VIDEO_R / 20);
+            });
+        }
+    });
+}
+
+/// Two bars see different ground. MTI must not subtract one bar from the other.
+#[test]
+fn mti_with_two_bars_is_dark() {
+    let c = Controls { mode: Mode::Pulse, mti: true, scan: 20.0, bars: 2, tilt: 0.0, scale: 40.0, ..Default::default() };
+    let mut e = Engine::new(c, 3);
+    run(&mut e, 14.0);
+    let bright = e.video.iter().filter(|v| **v > 5.0).count() as f64 / e.video.len() as f64;
+    println!("bright {:.1} %, {} tracks", 100.0 * bright, e.view(0.0).tracks.len());
+    assert!(bright < 0.05);
+}
+
+/// Two aircraft that fly near each other have two tracks, and no track jumps between them.
+#[test]
+fn a_pair_has_two_steady_tracks() {
+    let p = Platform::Ground;
+    std::thread::scope(|s| {
+        for (mode, scan, seed) in [(Mode::Mprf, 20.0, 1), (Mode::Mprf, 20.0, 2), (Mode::Hprf, 20.0, 3), (Mode::Mprf, 60.0, 4)] {
+            s.spawn(move || {
+                let mut c = Controls { mode, platform: p, antenna: Antenna::new(p, Band::Ku, 0.6), scan, bars: 1, tilt: 3.0, scale: 80.0, ..Default::default() };
+                c.drive = decradar::servo::Drive::of(c.mass_size());
+                let mut e = Engine::new(c, seed);
+                for (t, r) in e.world.targets.iter_mut().zip([20.0, 20.5]) {
+                    let k = r * NM / t.pos[0].hypot(t.pos[1]);
+                    t.pos = [t.pos[0] * k, t.pos[1] * k, 2400.0];
+                }
+                run(&mut e, 12.0);
+                let (mut looks, mut good) = (0, 0);
+                while e.world.time < 30.0 {
+                    e.step();
+                    let v = e.view(0.0);
+                    let on = |q: &decradar::engine::Track, t: &decradar::world::Target| {
+                        let dt = v.time - q.last;
+                        let off = (0..2).map(|i| q.pos[i] + q.vel[i] * dt - t.pos[i]).fold(0f64, |a, b| a.hypot(b));
+                        let (x, y) = (t.speed * t.heading.sin(), t.speed * t.heading.cos());
+                        off < 500.0 && (q.vel[0] - x).hypot(q.vel[1] - y) < 60.0
+                    };
+                    let targets = &e.world.targets;
+                    looks += 1;
+                    // In HPRF, two aircraft at one speed are one line at times. A track can then have
+                    // a gap, but no track is at a wrong place.
+                    good += usize::from(if mode == Mode::Hprf {
+                        v.tracks.len() <= 2 && v.tracks.iter().all(|q| targets.iter().any(|t| on(q, t)))
+                    } else {
+                        v.tracks.len() == 2 && targets.iter().all(|t| v.tracks.iter().any(|q| on(q, t)))
+                    });
+                }
+                println!("{mode:?} scan {scan}: correct tracks for {} % of the time", 100 * good / looks);
+                assert!(good * 100 > 85 * looks);
             });
         }
     });

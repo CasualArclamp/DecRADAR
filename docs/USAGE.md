@@ -127,6 +127,9 @@ stays bright. The first scan shows all echoes, because there is no scan before i
 strong ground stays hidden when its echo is weaker than the ground. If you see no target, set `Tilt`
 to the elevation that `Hint` shows.
 
+In a lock, `MTI` cancels the steady echoes from pulse to pulse. The lock then follows only echoes that move,
+and it does not go to the ground. To lock the ground, set `MTI` to off.
+
 ## Small dish
 
 The picture at the bottom left shows the true position of the dish. The two dials show the motor
