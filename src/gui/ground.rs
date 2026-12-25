@@ -240,6 +240,10 @@ impl App {
     /// direction to or from the radar, and a thin line to the place where the image shows it.
     fn draw_movers(&self, p: &Painter, plan: &Plan, v: &View, at: impl Fn(f64, f64) -> egui::Pos2) {
         let mut used: Vec<Rect> = vec![];
+        // A spotlight image can be smaller than its display.
+        let side = plan.rows as f64;
+        let area = if plan.kind == Type::Spot { Rect::from_two_pos(at(0.0, 0.0), at(side, side)) } else { p.clip_rect() };
+        let p = &p.with_clip_rect(area.intersect(p.clip_rect()));
         let own = v.own_vel[1];
         for m in &self.ground.found.movers {
             let place = |q: (f64, f64)| {
