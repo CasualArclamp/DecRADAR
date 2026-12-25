@@ -33,26 +33,60 @@ impl Band {
     pub fn name(self) -> &'static str {
         Self::ALL.iter().find(|b| b.0 == self).unwrap().1
     }
-    /// Wavelength (m), transmitter peak power (W) and loss in air at sea level (dB/km, one way).
-    fn values(self) -> (f64, f64, f64) {
+    /// Transmitter peak power (W) and loss in air at sea level (dB/km, one way).
+    fn values(self) -> (f64, f64) {
         match self {
-            Band::L => (0.230, 100e3, 0.005),
-            Band::S => (0.100, 80e3, 0.006),
-            Band::C => (0.0535, 60e3, 0.008),
-            Band::X => (0.030, 40e3, 0.012),
-            Band::Ku => (0.0187, 20e3, 0.025),
-            Band::Ka => (0.0086, 8e3, 0.09),
+            Band::L => (100e3, 0.005),
+            Band::S => (80e3, 0.006),
+            Band::C => (60e3, 0.008),
+            Band::X => (40e3, 0.012),
+            Band::Ku => (20e3, 0.025),
+            Band::Ka => (8e3, 0.09),
         }
     }
-    pub fn lambda(self) -> f64 {
-        self.values().0
+    /// Carrier frequency: lowest, usual and highest, GHz.
+    pub fn ghz(self) -> [f64; 3] {
+        match self {
+            Band::L => [1.0, 1.3, 2.0],
+            Band::S => [2.0, 3.0, 4.0],
+            Band::C => [4.0, 5.6, 8.0],
+            Band::X => [8.0, 10.0, 12.0],
+            Band::Ku => [12.0, 16.0, 18.0],
+            Band::Ka => [26.0, 35.0, 40.0],
+        }
+    }
+}
+
+/// The type of an antenna.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A parabolic dish with the feed in front of it.
+    Dish,
+    /// A dish with a second small reflector. It lights the dish more evenly.
+    Cassegrain,
+    /// A flat plate with slots. It has low sidelobes.
+    Flat,
+}
+
+impl Kind {
+    pub const ALL: [(Kind, &'static str); 3] = [(Kind::Dish, "Dish"), (Kind::Cassegrain, "Cassegrain"), (Kind::Flat, "Flat")];
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|k| k.0 == self).unwrap().1
+    }
+    /// Beam factor (degrees), aperture efficiency, and sidelobes near and far (dB, one way).
+    fn values(self) -> (f64, f64, [f64; 2]) {
+        match self {
+            Kind::Dish => (70.0, 0.60, [-30.0, -40.0]),
+            Kind::Cassegrain => (65.0, 0.66, [-26.0, -38.0]),
+            Kind::Flat => (70.0, 0.61, [-35.0, -48.0]),
+        }
     }
 }
 
 /// The feed that the ground dish uses for search. A track always uses the pencil beam.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Feed {
-    /// A second feed makes the beam 8 degrees high.
+    /// A second feed lights one fifth of the dish height, so the beam is five times as high.
     Wide,
     Pencil,
 }
@@ -61,6 +95,9 @@ pub enum Feed {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Antenna {
     pub band: Band,
+    /// Carrier frequency, GHz.
+    pub ghz: f64,
+    pub kind: Kind,
     /// Diameter, metres.
     pub size: f64,
     pub feed: Feed,
@@ -69,13 +106,22 @@ pub struct Antenna {
 impl Antenna {
     pub fn of(p: Platform) -> Self {
         match p {
-            Platform::Airborne => Self { band: Band::X, size: 0.65, feed: Feed::Pencil },
-            Platform::Ground => Self { band: Band::C, size: 2.5, feed: Feed::Wide },
+            Platform::Airborne => Self::new(p, Band::X, 0.65),
+            Platform::Ground => Self::new(p, Band::C, 2.5),
         }
+    }
+    /// An antenna with the usual frequency, type and feed.
+    pub fn new(p: Platform, band: Band, size: f64) -> Self {
+        let (kind, feed) = if p == Platform::Ground { (Kind::Dish, Feed::Wide) } else { (Kind::Flat, Feed::Pencil) };
+        Self { band, ghz: band.ghz()[1], kind, size, feed }
+    }
+    /// Wavelength of the carrier, metres.
+    pub fn lambda(&self) -> f64 {
+        C / (self.ghz * 1e9)
     }
     /// Beam width of the full dish at -3 dB, degrees.
     pub fn beam(&self) -> f64 {
-        70.0 * self.band.lambda() / self.size
+        self.kind.values().0 * self.lambda() / self.size
     }
     /// Half of the scan width at the start, degrees. A narrow beam turns slowly, so it gets
     /// a sector.
@@ -83,14 +129,16 @@ impl Antenna {
         if p == Platform::Ground && self.beam() > 1.4 { 180.0 } else { 60.0 }
     }
     /// Smallest and largest diameter: the beam stays between 0.3 and 12 degrees.
-    pub fn limits(band: Band, p: Platform) -> (f64, f64) {
-        let l = 70.0 * band.lambda();
+    pub fn limits(&self, p: Platform) -> (f64, f64) {
+        let l = self.kind.values().0 * self.lambda();
         let max = if p == Platform::Ground { 9.0 } else { 1.5 };
         let round = |v: f64| (v * 20.0).ceil() / 20.0;
         (round((l / 12.0).max(0.3)), round(l / 0.3).min(max))
     }
     pub fn fit(mut self, p: Platform) -> Self {
-        let (a, b) = Self::limits(self.band, p);
+        let [lo, _, hi] = self.band.ghz();
+        self.ghz = self.ghz.clamp(lo, hi);
+        let (a, b) = self.limits(p);
         self.size = self.size.clamp(a, b);
         self
     }
@@ -116,15 +164,17 @@ pub struct Hardware {
 impl Hardware {
     /// The values for an antenna. `track`: the pencil beam of a dish with a wide search feed.
     pub fn new(p: Platform, a: &Antenna, track: bool) -> Self {
-        let (lambda, power, air_db) = a.band.values();
+        let (power, air_db) = a.band.values();
+        let (_, eff, lobes_db) = a.kind.values();
+        let lambda = a.lambda();
         let bw = a.beam().to_radians();
-        let (eff, lobes_db, peak_w, loss_db) = match p {
-            Platform::Airborne => (0.61, [-35.0, -48.0], power / 2.0, 6.0),
-            Platform::Ground => (0.60, [-30.0, -40.0], power, 8.0),
+        let (peak_w, loss_db) = match p {
+            Platform::Airborne => (power / 2.0, 6.0),
+            Platform::Ground => (power, 8.0),
         };
         let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
         let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
-        let bw_el = if wide { bw.max(8f64.to_radians()) } else { bw };
+        let bw_el = if wide { (5.0 * bw).min(30f64.to_radians()) } else { bw };
         Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db }
     }
     /// Loss in the air on the way out and back, as a power factor. The air gets thin with

@@ -8,7 +8,7 @@ use crate::engine::{Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
-use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Look, NM, Platform, RE, Scenario, Turn, World};
+use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Kind, Look, NM, Platform, RE, Scenario, Turn, World};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke,
     StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -138,7 +138,9 @@ struct App {
     /// The selection screen is open. `held`: the pause state from before.
     select: bool,
     held: bool,
-    chosen: Option<usize>,
+    edit_track: bool,
+    /// Place of the cursor while an arrow key is down.
+    cursor: Option<(f64, f64)>,
     dish_pics: Vec<DishPicture>,
 }
 
@@ -351,7 +353,8 @@ impl App {
             rd_seen: None,
             select: opt.select,
             held: false,
-            chosen: DISHES.iter().position(|d| (d.1, d.2, d.3) == (opt.controls.platform, opt.controls.antenna.band, opt.controls.antenna.size)),
+            edit_track: false,
+            cursor: None,
             dish_pics: (0..DISHES.len() + 2).map(|_| Default::default()).collect(),
             opt,
             started: Instant::now(),
@@ -388,17 +391,34 @@ impl App {
         pic.draw(ui.painter(), r);
     }
 
-    /// Select another antenna: the drive limits and the scan follow it.
+    /// The antenna that the builder shows: search, or track.
+    fn edited(&self) -> Antenna {
+        self.c.track.filter(|_| self.edit_track).unwrap_or(self.c.antenna)
+    }
+
+    /// The motor limits follow the largest antenna.
+    fn set_drive(&mut self, before: f64) {
+        let size = self.c.mass_size();
+        if before != size {
+            let d = Drive::of(size);
+            self.c.drive = Drive { speed: d.speed, accel: d.accel, size, ..self.c.drive };
+        }
+    }
+
+    /// Give the lock its own antenna, or None: the search antenna.
+    fn set_track(&mut self, a: Option<Antenna>) {
+        let before = self.c.mass_size();
+        self.c.track = a.map(|a| a.fit(self.c.platform));
+        self.set_drive(before);
+    }
+
+    /// Select another search antenna: the drive limits and the scan follow it.
     fn set_antenna(&mut self, p: Platform, a: Antenna) {
         let a = a.fit(p);
         if self.c.platform != p {
             let ground = p == Platform::Ground;
             self.c.tilt = if ground { 3.0 } else { 0.0 };
             self.c.bars = if ground { 1 } else { 2 };
-        }
-        if self.c.platform != p || self.c.antenna.size != a.size {
-            let d = Drive::of(a.size);
-            self.c.drive = Drive { speed: d.speed, accel: d.accel, size: a.size, ..self.c.drive };
         }
         if self.select || self.c.platform != p {
             self.c.scan = a.scan(p);
@@ -408,23 +428,48 @@ impl App {
             let nm = 48.0 * World::near(p, Hardware::new(p, &a, false).reach());
             self.c.scale = if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 };
         }
+        let before = if self.c.platform == p { self.c.mass_size() } else { 0.0 };
+        if self.c.platform != p {
+            self.c.track = None;
+        }
         self.c.platform = p;
         self.c.antenna = a;
-        self.chosen = DISHES.iter().position(|d| (d.1, d.2) == (p, a.band) && (d.3 - a.size).abs() < 1e-6);
+        self.set_drive(before);
     }
 
     /// Band, diameter and feed.
     fn builder(&mut self, ui: &mut Ui) {
-        let (p, mut a) = (self.c.platform, self.c.antenna);
+        let p = self.c.platform;
+        choice(ui, "Antenna", &mut self.edit_track, &[(false, "SRC search"), (true, "TRK track")]);
+        if self.edit_track {
+            let mut own = self.c.track.is_some();
+            choice(ui, "Track with", &mut own, &[(false, "SRC antenna"), (true, "Own antenna")]);
+            if own != self.c.track.is_some() {
+                let usual = if p == Platform::Ground { Antenna::new(p, Band::Ku, 1.0) } else { Antenna::new(p, Band::Ka, 0.4) };
+                self.set_track(own.then_some(usual));
+            }
+            if !own {
+                ui.label(RichText::new("The lock uses the SRC antenna with its pencil beam.").color(MUTED).size(11.0));
+                return;
+            }
+        }
+        let old = self.edited();
+        let mut a = old;
         choice(ui, "Band", &mut a.band, &Band::ALL);
-        let (lo, hi) = Antenna::limits(a.band, p);
+        let [lo, usual, hi] = a.band.ghz();
+        if a.band != old.band {
+            a.ghz = usual;
+        }
+        slide(ui, "Carrier", &mut a.ghz, lo..=hi, 0.05, " GHz");
+        choice(ui, "Type", &mut a.kind, &Kind::ALL);
         a = a.fit(p);
+        let (lo, hi) = a.limits(p);
         slide(ui, "Diameter", &mut a.size, lo..=hi, 0.05, " m");
-        if p == Platform::Ground {
+        if p == Platform::Ground && !self.edit_track {
             choice(ui, "Feed", &mut a.feed, &[(Feed::Wide, "Wide search"), (Feed::Pencil, "Pencil")]);
         }
-        if a != self.c.antenna {
-            self.set_antenna(p, a);
+        if a != old {
+            if self.edit_track { self.set_track(Some(a)) } else { self.set_antenna(p, a) }
         }
     }
 
@@ -433,7 +478,7 @@ impl App {
         let full = ui.available_rect_before_wrap();
         let t = self.started.elapsed().as_secs_f32();
         ui.add_space(4.0);
-        ui.label(RichText::new("SELECT A DISH").color(AMBER).strong().size(14.0));
+        ui.label(RichText::new(if self.edit_track { "SELECT THE TRACK ANTENNA" } else { "SELECT THE SEARCH ANTENNA" }).color(AMBER).strong().size(14.0));
         ui.add_space(4.0);
         let (gap, n) = (6.0, DISHES.len() as f32);
         let (row, _) = ui.allocate_exact_size(vec2(full.width(), (full.height() * 0.36).clamp(190.0, 330.0)), Sense::hover());
@@ -442,18 +487,26 @@ impl App {
         for (i, (name, p, band, size)) in DISHES.into_iter().enumerate() {
             let r = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
             let resp = ui.interact(r, ui.id().with(("dish", i)), Sense::click());
-            let on = self.chosen == Some(i);
+            let is = |a: Antenna| p == self.c.platform && band == a.band && (size - a.size).abs() < 1e-6;
+            let (src, trk) = (is(self.c.antenna), self.c.track.is_some_and(is));
+            let on = if self.edit_track { trk } else { src };
             ui.painter().rect_filled(r, 2.0, SCOPE);
-            let pose = Pose { az: 2.2, el: if p == Platform::Ground { 0.62 } else { 0.1 }, mast: size > 1.5, plate: p == Platform::Airborne };
+            let pose = Pose { az: 2.2, el: if p == Platform::Ground { 0.62 } else { 0.1 }, mast: size > 1.5, plate: p == Platform::Airborne, kind: Kind::Dish };
             let pose = if pose.plate { Pose { az: -0.5, ..pose } } else { pose };
             self.draw_dish(ui, i, Rect::from_min_max(r.min + vec2(3.0, 3.0), r.max - vec2(3.0, 44.0)), pose, if pose.plate { 1.0 } else { (6.0 / size as f32).powf(0.15) });
             let edge = if on { TRACE } else if resp.hovered() { MUTED } else { BORDER };
             ui.painter().rect_stroke(r, 2.0, Stroke::new(if on { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
             ui.painter().text(pos2(r.center().x, r.max.y - 30.0), Align2::CENTER_CENTER, name, font(13.0), Color32::WHITE);
             ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, format!("{} · {size} m", band.name()), font(11.0), MUTED);
+            for (mark, show, y) in [("SRC", src, 6.0), ("TRK", trk, 21.0)] {
+                if show {
+                    ui.painter().text(r.min + vec2(8.0, y), Align2::LEFT_TOP, mark, font(12.0), if mark == "SRC" { TRACE } else { OK });
+                }
+            }
             if resp.clicked() || resp.double_clicked() {
-                let feed = self.c.antenna.feed;
-                self.set_antenna(p, Antenna { band, size, feed });
+                let a = Antenna { feed: self.c.antenna.feed, ..Antenna::new(p, band, size) };
+                // The two antennas are on one mount: the track antenna goes on the same platform.
+                if self.edit_track && p == self.c.platform { self.set_track(Some(a)) } else { self.set_antenna(p, a) }
             }
             go |= resp.double_clicked();
         }
@@ -466,9 +519,7 @@ impl App {
         heading(ui2, "BUILD YOUR OWN");
         self.builder(ui2);
         heading(ui2, "RESULT");
-        let hw = Hardware::new(self.c.platform, &self.c.antenna, false);
-        let hw2 = Hardware::new(self.c.platform, &self.c.antenna, true);
-        let reach = hw.reach() / NM;
+        let [hw, hw2] = self.c.beams();
         let line = |ui: &mut Ui, name: &str, v: String, unit: &str| {
             ui.horizontal(|ui| {
                 tag(ui, name);
@@ -477,11 +528,10 @@ impl App {
             });
         };
         let deg = f64::to_degrees;
-        line(ui2, "Search", format!("{:.2}° × {:.2}°", deg(hw.bw_az), deg(hw.bw_el)), "beam, azimuth × elevation");
-        line(ui2, "Track", format!("{:.2}°", deg(hw2.bw_az)), "pencil beam");
-        line(ui2, "Gain", format!("{:.1} dB", hw2.gain_db), &format!("pencil · {:.1} dB in search", hw.gain_db));
-        line(ui2, "Power", format!("{:.0} kW", hw.peak_w / 1e3), &format!("peak · {:.1} cm wavelength", hw.lambda * 100.0));
-        line(ui2, "Range", format!("{reach:.0} nm"), "LPRF search, 5 m² target, clear air");
+        for (name, range, hw) in [("SRC beam", "SRC range", &hw), ("TRK beam", "TRK range", &hw2)] {
+            line(ui2, name, format!("{:.2}° × {:.2}°", deg(hw.bw_az), deg(hw.bw_el)), &format!("{:.2} cm wave · {:.1} dB gain", hw.lambda * 100.0, hw.gain_db));
+            line(ui2, range, format!("{:.0} nm", hw.reach() / NM), &format!("5 m² target · {:.0} kW peak", hw.peak_w / 1e3));
+        }
         if self.c.platform == Platform::Ground {
             line(ui2, "Motors", format!("{:.0}°/s", self.c.drive.speed), &format!("· {:.0}°/s²", self.c.drive.accel));
         }
@@ -490,18 +540,18 @@ impl App {
         let b = egui::Button::new(RichText::new(word).color(OK).size(14.0)).fill(OK_BG).stroke(Stroke::new(1.0, OK));
         go |= ui2.add_sized([150.0, 32.0], b).clicked() || ui2.input(|i| i.key_pressed(Key::Enter));
         // The large turning dish.
+        let a = self.edited();
         let r = Rect::from_min_max(pos2(mid, rest.min.y), rest.max);
         ui.painter().rect_filled(r, 0.0, SCOPE);
         let plate = self.c.platform == Platform::Airborne;
         let pose = if plate {
-            Pose { az: 0.9 * (t * 0.7).sin(), el: 0.2 * (t * 0.45).sin(), mast: false, plate }
+            Pose { az: 0.9 * (t * 0.7).sin(), el: 0.2 * (t * 0.45).sin(), mast: false, plate, kind: a.kind }
         } else {
-            Pose { az: (2.2 + t * 0.35).rem_euclid(std::f32::consts::TAU), el: 0.55 + 0.35 * (t * 0.5).sin(), mast: self.c.antenna.size > 1.5, plate }
+            Pose { az: (2.2 + t * 0.35).rem_euclid(std::f32::consts::TAU), el: 0.55 + 0.35 * (t * 0.5).sin(), mast: a.size > 1.5, plate, kind: a.kind }
         };
         self.draw_dish(ui, DISHES.len(), r.shrink(4.0), pose, 1.0);
-        let a = self.c.antenna;
         ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        ui.painter().text(r.min + vec2(8.0, 6.0), Align2::LEFT_TOP, format!("{} band · {:.2} m · {:.2}°", a.band.name(), a.size, a.beam()), font(12.0), TEXT);
+        ui.painter().text(r.min + vec2(8.0, 6.0), Align2::LEFT_TOP, format!("{} · {} · {:.2} GHz · {:.2} m · {:.2}°", if self.edit_track { "TRK" } else { "SRC" }, a.kind.name(), a.ghz, a.size, a.beam()), font(12.0), TEXT);
         if go {
             self.select = false;
             self.c.paused = self.held;
@@ -516,12 +566,14 @@ impl App {
         let Some((az, el, d0, d1)) = self.view.as_ref().map(|v| (v.az, v.el, v.dish.0, v.dish.1)) else { return };
         let ground = self.c.platform == Platform::Ground;
         let (az, el) = if ground { (d0.dish, d1.dish) } else { (az, el) };
-        let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: self.c.antenna.size > 1.5, plate: !ground };
+        // The antenna in use: the track antenna only after the lock changes to it.
+        let narrow = self.view.as_ref().and_then(|v| v.stt).is_some_and(|s| s.narrow);
+        let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
+        let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: a.size > 1.5, plate: !ground, kind: a.kind };
         let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
         self.draw_dish(ui, DISHES.len() + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
         let p = ui.painter();
-        let a = self.c.antenna;
-        p.text(rect.min + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{} band · {:.2} m", a.band.name(), a.size), font(11.0), MUTED);
+        p.text(rect.min + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{} · {:.1} GHz · {:.2} m", if narrow { "TRK" } else { "SRC" }, a.ghz, a.size), font(11.0), MUTED);
         p.text(pos2(rect.min.x + 6.0, rect.max.y - 4.0), Align2::LEFT_BOTTOM, format!("az {:+.2}°", crate::dsp::wrap(az).to_degrees()), font(11.0), Color32::WHITE);
         p.text(pos2(split - 6.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("el {:+.2}°", el.to_degrees()), font(11.0), Color32::WHITE);
         if ground {
@@ -1115,10 +1167,47 @@ impl App {
         s.border();
     }
 
+    /// The arrow keys move the cursor of the B-scope, slowly with Shift. Enter locks there.
+    fn steer(&mut self, ui: &Ui) {
+        let Some(v) = &self.view else { return };
+        let (x, y, slow, enter, dt) = ui.input(|i| {
+            let k = |a, b| f64::from(i8::from(i.key_down(a)) - i8::from(i.key_down(b)));
+            let (x, y) = (k(Key::ArrowRight, Key::ArrowLeft), k(Key::ArrowUp, Key::ArrowDown));
+            (x, y, i.modifiers.shift, i.key_pressed(Key::Enter), f64::from(i.stable_dt.min(0.1)))
+        });
+        // The view is late, so the keys work on their own copy.
+        let (mut az, mut r) = self.cursor.unwrap_or(v.cursor);
+        if x != 0.0 || y != 0.0 {
+            // From one side to the other in four seconds.
+            let k = dt * if slow { 0.05 } else { 0.25 };
+            let span = self.c.scan.to_radians();
+            az += x * k * 2.0 * span;
+            az = if self.c.scan >= 180.0 { crate::dsp::wrap(az) } else { az.clamp(-span, span) };
+            r = (r + y * k * self.c.scale * NM).clamp(0.2 * NM, self.c.scale * NM);
+            self.cursor = Some((az, r));
+            self.send(Cmd::Cursor(az, r));
+            ui.ctx().request_repaint();
+        } else {
+            self.cursor = None;
+        }
+        if enter {
+            self.send(if slow { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
+        }
+    }
+
     fn keys(&mut self, ui: &Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
+        // A slider keeps the keyboard after a click. Give it back, but not from a text field.
+        let ctx = ui.ctx();
+        if ui.input(|i| i.pointer.any_released())
+            && !ctx.text_edit_focused()
+            && let Some(id) = ctx.memory(|m| m.focused())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
+        self.steer(ui);
         let hit = |k| ui.input(|i| i.key_pressed(k));
         for (k, m) in [(Key::Num1, Mode::Pulse), (Key::Num2, Mode::Hprf), (Key::Num3, Mode::Mprf), (Key::Num4, Mode::Lprf)] {
             if hit(k) {
@@ -1211,7 +1300,7 @@ impl eframe::App for App {
                 ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
                 ui.add_space(12.0);
-                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Right click: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · I: MTI · P: auto PRF · H: hint · T: truth · M: mute").color(MUTED));
+                ui.label(RichText::new("Click: lock · Shift + click: hold a place · Arrows: move the cursor · L: lock best · Esc: release · 1-4: mode · Space: pause · I: MTI · P: auto PRF · H: hint · T: truth · M: mute").color(MUTED));
             });
         });
         if self.select {

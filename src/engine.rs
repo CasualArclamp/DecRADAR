@@ -25,6 +25,8 @@ pub struct Controls {
     pub mode: Mode,
     pub platform: Platform,
     pub antenna: Antenna,
+    /// The antenna for a lock, on the same mount. None: the search antenna, with its pencil beam.
+    pub track: Option<Antenna>,
     pub scenario: Scenario,
     /// Range scale, nautical miles.
     pub scale: f64,
@@ -48,12 +50,25 @@ pub struct Controls {
     pub paused: bool,
 }
 
+impl Controls {
+    /// The hardware in search and in a lock.
+    pub fn beams(&self) -> [Hardware; 2] {
+        let track = self.track.unwrap_or(self.antenna);
+        [Hardware::new(self.platform, &self.antenna, false), Hardware::new(self.platform, &track, true)]
+    }
+    /// The largest antenna sets the inertia of the mount.
+    pub fn mass_size(&self) -> f64 {
+        self.track.map_or(0.0, |t| t.size).max(self.antenna.size)
+    }
+}
+
 impl Default for Controls {
     fn default() -> Self {
         Self {
             mode: Mode::Mprf,
             platform: Platform::Airborne,
             antenna: Antenna::of(Platform::Airborne),
+            track: None,
             scenario: Scenario::Pair,
             scale: 80.0,
             scan: 60.0,
@@ -334,7 +349,7 @@ struct Cpi {
 
 impl Engine {
     pub fn new(ctl: Controls, seed: u64) -> Self {
-        let beams = [false, true].map(|t| Hardware::new(ctl.platform, &ctl.antenna, t));
+        let beams = ctl.beams();
         let mut e = Self {
             ctl,
             world: World::new(ctl.platform, ctl.scenario, beams[0].reach(), 0.0),
@@ -387,17 +402,28 @@ impl Engine {
         }
     }
 
+    /// The echo level that the track antenna will have, dB: the level now, and the difference of
+    /// the two radars.
+    fn track_snr(&self, s: &Stt) -> f64 {
+        let high = self.world.own[2] + s.range * s.el.sin();
+        let level = |h: &Hardware| 10.0 * (h.snr1(1e-6) * h.air(self.world.own[2], high, s.range)).log10();
+        f64::from(s.snr_db) + level(&self.beams[1]) - level(&self.hw)
+    }
+
     pub fn control(&mut self, c: Controls) {
         let old = std::mem::replace(&mut self.ctl, c);
         if old.platform != c.platform {
             self.dish = (Axis::at(self.az), Axis::at(0.0));
         }
         if old.platform != c.platform || old.antenna != c.antenna {
-            self.beams = [false, true].map(|t| Hardware::new(c.platform, &c.antenna, t));
+            self.beams = c.beams();
             self.hw = self.beams[0];
             self.patch_time = -1.0;
             self.world = World::new(c.platform, c.scenario, self.hw.reach(), self.world.time);
             self.clear();
+        } else if old.track != c.track {
+            self.beams = c.beams();
+            self.patch_time = -1.0;
         } else if old.scenario != c.scenario {
             self.world.load(c.scenario);
             self.clear();
@@ -491,7 +517,14 @@ impl Engine {
                     self.dwell = None;
                 }
             }
-            Cmd::Cursor(az, range) => self.cursor = (az, range),
+            Cmd::Cursor(az, range) => {
+                self.cursor = (az, range);
+                // A held dish follows the cursor.
+                let still = self.still(az);
+                if let Some(s) = self.stt.as_mut().filter(|s| s.hold) {
+                    (s.az, s.range, s.closure) = (az, range, still);
+                }
+            }
             Cmd::Turn(turn) => {
                 let id = self.stt.and_then(|s| self.nearest(&s)).map(|t| t.id);
                 for t in &mut self.world.targets {
@@ -1231,7 +1264,7 @@ impl Engine {
 
     /// Drive the dish for the time of one CPI: scan, or follow the locked target.
     fn order(&mut self, el: f64, dur: f64) {
-        let d = Drive { size: self.ctl.antenna.size, ..self.ctl.drive };
+        let d = Drive { size: self.ctl.mass_size(), ..self.ctl.drive };
         let el = el.clamp(-2f64.to_radians(), 88f64.to_radians());
         let (a, e) = &mut self.dish;
         let mut clicks = std::mem::take(&mut self.clicks);
@@ -1447,8 +1480,10 @@ impl Engine {
             // One noise peak does not end a coast: only a continuous echo does.
             s.coast = (s.coast - dt).max(0.0);
             // When the angle is good, change from the wide feed to the pencil beam.
+            // An own track antenna must also see the target in azimuth, and get a good echo.
             let pencil = self.beams[1].bw_el;
-            s.narrow |= s.good > 12 && de.abs() < 0.25 * pencil && miss.1.abs() < 0.25 * pencil;
+            let own = self.ctl.track.is_none() || da.abs() < 0.25 * self.beams[1].bw_az && self.track_snr(&s) > 14.0;
+            s.narrow |= s.good > 12 && de.abs() < 0.25 * pencil && miss.1.abs() < 0.25 * pencil && own;
             if s.good == 5 {
                 self.say("LOCK");
             }

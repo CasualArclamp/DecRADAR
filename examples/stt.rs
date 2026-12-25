@@ -5,14 +5,16 @@ fn main() {
     let mode = [Mode::Pulse, Mode::Hprf, Mode::Mprf, Mode::Lprf][a[0].parse::<usize>().unwrap()];
     let ground = a[1] == "ground";
     let mut held = 0;
+    let band = |b: &str| Band::ALL.iter().find(|x| x.1 == b).unwrap().0;
     for seed in 0..12 {
         let platform = if ground { Platform::Ground } else { Platform::Airborne };
         let mut antenna = Antenna::of(platform);
         if let (Some(b), Some(d)) = (a.get(2), a.get(3)) {
-            antenna.band = Band::ALL.iter().find(|x| x.1 == b).unwrap().0;
-            antenna.size = d.parse().unwrap();
+            antenna = Antenna::new(platform, band(b), d.parse().unwrap());
         }
-        let c = Controls { mode, platform, antenna, drive: decradar::servo::Drive::of(antenna.size), scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
+        // Two more arguments: band and metres of an own track antenna.
+        let track = a.get(4).zip(a.get(5)).map(|(b, d)| Antenna::new(platform, band(b), d.parse().unwrap()));
+        let c = Controls { mode, platform, antenna, track, drive: decradar::servo::Drive::of(track.map_or(0.0, |t| t.size).max(antenna.size)), scan: 30.0, bars: 1, tilt: if ground { 3.0 } else { 0.5 }, ..Default::default() };
         let mut e = Engine::new(c, seed);
         while e.world.time < 10.0 { e.step(); }
         let l = e.world.look(&e.world.targets[0]);

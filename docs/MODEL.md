@@ -34,9 +34,20 @@ and the phase of its place. Some patches have a building or a mast of 300 to 30 
 | Ku | 1.87 cm | 20 kW | 0.025 dB/km |
 | Ka | 0.86 cm | 8 kW | 0.09 dB/km |
 
-The beam width in degrees is 70 × wavelength / diameter, from 0.3° to 12°. The aperture efficiency is
-0.6. The wide feed makes the beam 8° high, with less gain. A track starts with the wide feed and
-changes to the pencil beam when the angle is good. The nose antenna has half of the power.
+The beam width in degrees is k × wavelength / diameter, from 0.3° to 12°. The wavelength comes from the
+carrier frequency; the table shows it for the usual frequency of the band. The gain is
+efficiency × (π × diameter / wavelength)².
+
+| Type | k | Efficiency | Sidelobes, near and far |
+|---|---|---|---|
+| Dish | 70 | 0.60 | -30 and -40 dB |
+| Cassegrain | 65 | 0.66 | -26 and -38 dB |
+| Flat | 70 | 0.61 | -35 and -48 dB |
+
+The wide search feed lights one fifth of the dish height. So the beam is five times as high (30°
+maximum), and the gain is 7 dB lower. A lock starts with the search beam and changes to the pencil
+beam, or to the track antenna, when the angle is good. The track antenna must also get an echo of
+14 dB or more. The nose antenna has half of the power.
 
 ## Modes
 

@@ -13,8 +13,8 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 - It shows a B-scope, a range-Doppler map, a height display and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.
-- You select the dish at the start: band, diameter and feed. They set the beam, the gain and the
-  inertia.
+- You select the antennas at the start: frequency, diameter and type. They set the beam, the gain and
+  the inertia. Search and track can use different antennas.
 - The ground radar has a dish with stepper motors, which can ring and lose steps. A small dish in
   the window shows its movement.
 - In Pulse mode the dish can also lock the ground, as a real dish can.

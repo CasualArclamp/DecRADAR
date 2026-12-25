@@ -7,7 +7,7 @@ use decradar::gui::{self, Options};
 use decradar::sound::Synth;
 use decradar::wave::Mode;
 use decradar::servo::Drive;
-use decradar::world::{Antenna, Band, Feed, NM, Platform, Scenario};
+use decradar::world::{Antenna, Band, Feed, Kind, NM, Platform, Scenario};
 
 const HELP: &str = "\
 DecRADAR - radar search and track simulator
@@ -19,7 +19,10 @@ Options:
   --mode M           pulse | hprf | mprf | lprf (default mprf)
   --ground           ground radar with the stepper-driven dish
   --band B           L, S, C, X, Ku or Ka
+  --freq GHZ         carrier frequency in the band
   --dish N           antenna diameter in metres
+  --type T           dish | cassegrain | flat
+  --track B,N        own antenna for the lock: band and diameter in metres
   --feed F           wide | pencil: the search beam of the ground dish
   --select           open the dish selection screen (the default with no radar options)
   --scenario N       1 pair, 2 low intruder, 3 beam turns, 4 tail chase, 5 raid
@@ -56,6 +59,7 @@ fn parse() -> Result<Args, String> {
     let c = &mut a.opt.controls;
     let (mut tilt, mut scan, mut select, mut any) = (None, None, false, false);
     let (mut band, mut size, mut feed) = (None, None, None);
+    let (mut ghz, mut kind, mut track) = (None, None, None);
     while let Some(arg) = it.next() {
         let mut val = || it.next().ok_or(format!("{arg} needs a value"));
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
@@ -80,6 +84,21 @@ fn parse() -> Result<Args, String> {
             "--band" => {
                 let b = val()?;
                 band = Some(Band::ALL.iter().find(|x| x.1.eq_ignore_ascii_case(&b)).ok_or(format!("unknown band '{b}'"))?.0);
+            }
+            "--freq" => ghz = Some(num::<f64>(val()?)?),
+            "--type" => {
+                kind = Some(match val()?.as_str() {
+                    "dish" => Kind::Dish,
+                    "cassegrain" => Kind::Cassegrain,
+                    "flat" => Kind::Flat,
+                    o => return Err(format!("unknown antenna type '{o}'")),
+                });
+            }
+            "--track" => {
+                let v = val()?;
+                let (b, n) = v.split_once(',').ok_or("--track needs a band and a diameter, for example Ku,1")?;
+                let b = Band::ALL.iter().find(|x| x.1.eq_ignore_ascii_case(b)).ok_or(format!("unknown band '{b}'"))?.0;
+                track = Some((b, num::<f64>(n.into())?));
             }
             "--dish" => size = Some(num::<f64>(val()?)?),
             "--feed" => {
@@ -136,8 +155,10 @@ fn parse() -> Result<Args, String> {
         (c.bars, c.tilt) = (1, 3.0);
     }
     let base = Antenna::of(c.platform);
-    c.antenna = Antenna { band: band.unwrap_or(base.band), size: size.unwrap_or(base.size), feed: feed.unwrap_or(base.feed) }.fit(c.platform);
-    c.drive = Drive::of(c.antenna.size);
+    let new = Antenna::new(c.platform, band.unwrap_or(base.band), size.unwrap_or(base.size));
+    c.antenna = Antenna { ghz: ghz.unwrap_or(new.ghz), kind: kind.unwrap_or(new.kind), feed: feed.unwrap_or(new.feed), ..new }.fit(c.platform);
+    c.track = track.map(|(b, n)| Antenna::new(c.platform, b, n).fit(c.platform));
+    c.drive = Drive::of(c.mass_size());
     c.scan = scan.unwrap_or(c.antenna.scan(c.platform));
     a.opt.select = select || !any;
     Ok(a)
