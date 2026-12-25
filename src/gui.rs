@@ -4,7 +4,7 @@
 
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
-use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, hprf_span};
+use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -653,7 +653,7 @@ impl App {
                 if b.on_hover_text("Moving target indicator: subtract the last scan from the B-scope.").clicked() {
                     self.c.mti = !on;
                 }
-                ui.label(RichText::new(if on { "last scan subtracted" } else { "full video" }).color(MUTED));
+                ui.label(RichText::new(if on && self.view.as_ref().is_some_and(|v| v.stt.is_some()) { "steady echoes cancelled" } else if on { "last scan subtracted" } else { "full video" }).color(MUTED));
             });
         } else {
             ui.horizontal(|ui| {
@@ -920,7 +920,7 @@ impl App {
         // In a Doppler lock the range is clear, so the live echo can be drawn.
         let low = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
         let video = low || v.stt.is_some() && !vs;
-        let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { "video - last scan" } else if low { "video + plots" } else if video { "echo in the beam" } else { "plots + tracks" };
+        let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { if v.stt.is_some() { "moving echoes" } else { "video - last scan" } } else if low { "video + plots" } else if video { "echo in the beam" } else { "plots + tracks" };
         let s = Scope::new(ui, rect, "B-SCOPE", note);
         let span = self.c.scan;
         // The middle of the scope is the middle of the scan.
@@ -954,8 +954,9 @@ impl App {
             };
             let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
-            let half = if video { 3.0 } else { (deg(spread(v.hw.bw_az, q.el)) * 0.5) as f32 / (2.0 * span) as f32 * s.plot.width() };
-            let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(3.0), 4.0));
+            // As wide as the angle error (two sigma each side), not as wide as the beam.
+            let half = if video { 3.0 } else { (deg(spread(accuracy(v.hw.bw_az, q.snr_db), q.el)) * 2.0) as f32 / (2.0 * span) as f32 * s.plot.width() };
+            let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(4.0), 4.0));
             p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
         }
         if !vs {
