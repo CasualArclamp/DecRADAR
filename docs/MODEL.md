@@ -206,7 +206,9 @@ The scene is only for SAR and the map. The clutter of the other modes uses the p
 GMTI knows the height of the ground from a terrain map. Without it, a fixed object on a hill looks like an
 object that moves.
 
-In a spotlight image, GMTI also corrects the objects that move. The program removes the measured motion
+In a spotlight image, GMTI also corrects the objects that move. Buildings are as strong as vehicles, so the
+program first compares two halves of the antenna, which pass the same point one after the other. Fixed ground
+is equal in both and goes away (35 dB). Objects that move stay. The program removes the measured motion
 from the raw samples and tries near values of the speed, and keeps the sharpest result. The object is then
 compact. The program takes it out of the raw samples and puts it at its true place. A strip image has no
 such correction.

@@ -13,7 +13,7 @@
 mod focus;
 
 use crate::dsp::{C32, Rng, db, wrap};
-use crate::gmti::{self, Beam, Found, Gmti};
+use crate::gmti::{self, Beam, Found, Gmti, Mover};
 use crate::scene::{self, Kind, Point};
 use crate::sound::{Echo, Tone};
 use crate::world::{Hardware, NM, RE, World};
@@ -337,6 +337,10 @@ struct Spot {
     lines: Vec<C32>,
     cast: usize,
     raw: Vec<C32>,
+    /// Difference of two parts of the antenna that pass the same point one after the other: without
+    /// the fixed ground. `lag`: phase between the two for each m/s, radians.
+    diff: Vec<C32>,
+    lag: f64,
     done: usize,
     shown: f64,
     /// The image is complete.
@@ -344,8 +348,8 @@ struct Spot {
     noise: f32,
     /// Distance on the ground at the middle of the aperture, the speed, and the time of that middle.
     mid: (f64, f64, f64),
-    /// Movers that the focus step has seen, their power in the image, and an image to send.
-    seen: Vec<u32>,
+    /// The focus step has started, the power of the movers in the image, and an image to send.
+    tried: bool,
     moved: Vec<f32>,
     due: bool,
     /// Output that goes out together with that image, so that the image before it stays until then.
@@ -380,7 +384,11 @@ enum Job {
     Wide(Box<Wide>),
 }
 
-type Focus = std::thread::JoinHandle<(u32, Option<(f64, f64)>, Box<Spot>)>;
+type Focus = std::thread::JoinHandle<focus::Fixed>;
+/// Fixed ground that stays in the difference of the channels: 35 dB below its echo.
+const LEAK: f32 = 0.018;
+/// Most movers that one image puts in focus.
+const MOST: usize = 32;
 
 pub struct Sar {
     job: Job,
@@ -404,7 +412,7 @@ pub struct Sar {
     pub gmti: Gmti,
     /// Time of the next GMTI dwell beside a strip or a spotlight.
     look: f64,
-    /// The mover that another thread puts in focus: its number, its place and the new samples.
+    /// Another thread puts the movers in focus.
     focus: Option<Focus>,
 }
 
@@ -913,12 +921,15 @@ impl Sar {
             lines: vec![C32::default(); cells],
             cast: 0,
             raw: vec![],
+            diff: vec![],
+            // The parts are half of the antenna, so their phase centres are a quarter apart.
+            lag: 2.0 * TAU * cos * 1.15 / n.hw.bw_az / 4.0 / v,
             done: 0,
             shown: 0.0,
             end: None,
             noise: noise as f32,
             mid: (dx.hypot(centre.1 - middle), v, 0.0),
-            seen: vec![],
+            tried: false,
             moved: vec![0.0; g_n * rows],
             due: false,
             late: vec![],
@@ -931,10 +942,10 @@ impl Sar {
         self.az = (s.centre.0 - own[0]).atan2(s.centre.1 - own[1]);
         if let Some(t) = s.end {
             // Look at the complete image for a moment, and then make it again.
-            self.message = None;
             // First the movers, and then the image.
             let last = n.w.time >= t + 1.5;
-            let busy = n.set.gmti && self.focus_next(n.hw.lambda, s, last);
+            let busy = n.set.gmti && self.focus_movers(n.hw.lambda, s);
+            self.message = busy.then_some("FOCUS");
             if !busy && std::mem::take(&mut s.due) {
                 self.out.append(&mut s.late);
                 self.spot_image(s);
@@ -976,6 +987,7 @@ impl Sar {
                         f.process_with_scratch(row, &mut scratch);
                     }
                 });
+                s.diff = raw.iter().map(|v| v * LEAK).collect();
                 s.raw = raw;
                 s.lines = vec![];
             }
@@ -997,7 +1009,24 @@ impl Sar {
         let sight = (phi(0.0), phi(DT));
         let mut iq = vec![];
         if to > from {
-            let pts = scene::points(n.w.time, area(s.centre.0), area(s.centre.1));
+            // The motion in this step goes from one true place to the next, also over hills and bends.
+            // A jump between two steps would give copies of the object.
+            let mut pts = scene::points(n.w.time, area(s.centre.0), area(s.centre.1));
+            let next = scene::points(n.w.time + DT, area(s.centre.0), area(s.centre.1));
+            let mut k = 0;
+            let rise: Vec<f64> = pts
+                .iter_mut()
+                .map(|q| {
+                    if q.vel == [0.0; 2] {
+                        return 0.0;
+                    }
+                    let same = |r: &scene::Point| r.kind == q.kind && r.rcs == q.rcs && (r.pos[0] - q.pos[0]).hypot(r.pos[1] - q.pos[1]) < 1.0;
+                    let Some(i) = (k..next.len()).chain(0..k).find(|i| same(&next[*i])) else { return 0.0 };
+                    k = i + 1;
+                    q.vel = [(next[i].pos[0] - q.pos[0]) / DT, (next[i].pos[1] - q.pos[1]) / DT];
+                    (next[i].pos[2] - q.pos[2]) / DT
+                })
+                .collect();
             for p in from..to {
                 let ph = (half - p as f64) * s.dphi;
                 // The time at which the line of sight has this angle.
@@ -1005,17 +1034,23 @@ impl Sar {
                 let at = s.column(p);
                 let column = |g: usize| g * SPOT_N + at;
                 for g in 0..gates {
-                    s.raw[column(g)] += self.rng.cn() * s.noise;
+                    let noise = self.rng.cn() * s.noise;
+                    s.raw[column(g)] += noise;
+                    s.diff[column(g)] += noise + self.rng.cn() * s.noise;
                 }
-                for q in &pts {
+                for (q, rise) in pts.iter().zip(&rise) {
                     let (a, b) = (q.pos[0] + q.vel[0] * t - s.centre.0, q.pos[1] + q.vel[1] * t - s.centre.1);
                     let (u, v) = (a * s.plan.look.0 + b * s.plan.look.1, a * along.0 + b * along.1);
                     if v.abs() > 0.49 * SPOT_N as f64 * s.dv {
                         continue;
                     }
-                    let dr = u * s.cos - q.pos[2] * s.alt / s.rc;
+                    let dr = u * s.cos - (q.pos[2] + rise * t) * s.alt / s.rc;
                     let phase = -2.0 * TAU / lambda * (dr + s.cos * v * ph);
-                    s.g.add(column, &mut s.raw, s.rc + dr, C32::from_polar(q.rcs.sqrt() as f32, (phase % TAU) as f32));
+                    let echo = C32::from_polar(q.rcs.sqrt() as f32, (phase % TAU) as f32);
+                    s.g.add(column, &mut s.raw, s.rc + dr, echo);
+                    let away = q.vel[0] * s.plan.look.0 + q.vel[1] * s.plan.look.1 + ph * (q.vel[0] * along.0 + q.vel[1] * along.1);
+                    let part = s.differ(away) + LEAK;
+                    s.g.add(column, &mut s.diff, s.rc + dr, echo * part);
                 }
                 iq.push(s.raw[column(gates / 2)]);
             }
@@ -1030,8 +1065,8 @@ impl Sar {
                 s.mid.2 = n.w.time - s.plan.time / 2.0;
             }
             if s.done == s.m || !self.again {
-                // With GMTI, the complete image waits for the focus of the movers.
-                s.due = s.done == s.m && n.set.gmti;
+                // With GMTI, a repeated image waits for the focus of the movers. The first one does not.
+                s.due = s.done == s.m && n.set.gmti && self.again;
                 if self.again {
                     s.late.push(Out::Start(s.plan.clone()));
                 }
@@ -1096,40 +1131,42 @@ impl Sar {
         self.out.push(Out::Image(Arc::new(img), m as f32 / s.m as f32));
     }
 
-    /// Take the next mover out of the raw samples, focus it, and put it at its true place.
-    /// This needs about 0.3 s, so another thread does it. `wait`: do not go on without the result.
-    /// False: there is no mover left.
-    fn focus_next(&mut self, lambda: f64, s: &mut Spot, wait: bool) -> bool {
+    /// Take the movers out of the samples, focus them, and put them at their true places. Another
+    /// thread does this, and the radar does not wait for it. False: the work is complete.
+    fn focus_movers(&mut self, lambda: f64, s: &mut Spot) -> bool {
         if let Some(task) = self.focus.take() {
-            if !wait && !task.is_finished() {
+            if !task.is_finished() {
                 self.focus = Some(task);
                 return true;
             }
-            if let Ok((id, Some(at), new)) = task.join() {
-                (s.raw, s.moved) = (new.raw, new.moved);
-                s.late.push(Out::Focus(id, at));
+            if let Ok(f) = task.join() {
+                let echo = &f.echo;
+                share(&mut s.raw, SPOT_N, |a, part| part.iter_mut().zip(&echo[a * SPOT_N..]).for_each(|(v, e)| *v -= e));
+                s.moved = f.moved;
+                s.late.extend(f.at.into_iter().map(|(id, at)| Out::Focus(id, at)));
                 s.due = true;
             }
         }
+        if std::mem::replace(&mut s.tried, true) {
+            return false;
+        }
         let side = s.plan.rows as f64;
-        let next = self
-            .gmti
-            .movers
-            .iter()
-            .filter(|m| m.n >= 2 && !s.seen.contains(&m.id))
-            .filter(|m| {
-                let (c, r) = s.plan.pixel(m.pos.0, m.pos.1);
-                (0.0..side).contains(&c) && (0.0..side).contains(&r)
-            })
-            .max_by(|a, b| a.snr_db.total_cmp(&b.snr_db))
-            .cloned();
-        let Some(m) = next else { return false };
-        s.seen.push(m.id);
-        let mut copy = Box::new(s.clone());
-        self.focus = Some(std::thread::spawn(move || {
-            let at = focus::focus(lambda, &mut copy, &m);
-            (m.id, at, copy)
-        }));
+        let inside = |m: &&Mover| {
+            let (c, r) = s.plan.pixel(m.pos.0, m.pos.1);
+            m.n >= 2 && (0.0..side).contains(&c) && (0.0..side).contains(&r)
+        };
+        let mut movers: Vec<Mover> = self.gmti.movers.iter().filter(inside).cloned().collect();
+        if movers.is_empty() {
+            return false;
+        }
+        movers.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+        movers.truncate(MOST);
+        // The thread gets the difference of the channels, and not the samples of the image.
+        let (diff, raw, moved, late) = (std::mem::take(&mut s.diff), std::mem::take(&mut s.raw), std::mem::take(&mut s.moved), std::mem::take(&mut s.late));
+        let mut copy = s.clone();
+        (s.raw, s.moved, s.late) = (raw, moved, late);
+        copy.diff = diff;
+        self.focus = Some(std::thread::spawn(move || focus::all(lambda, &mut copy, &movers)));
         true
     }
 
@@ -1434,6 +1471,10 @@ impl Spot {
     /// FFT bin of a pulse. The first pulse has the largest angle.
     fn column(&self, p: usize) -> usize {
         (SPOT_N + self.m / 2 - p) % SPOT_N
+    }
+    /// Part of an echo in the difference of the channels, for a radial speed.
+    fn differ(&self, away: f64) -> C32 {
+        C32::new(1.0, 0.0) - C32::from_polar(1.0, (-self.lag * away) as f32)
     }
 }
 

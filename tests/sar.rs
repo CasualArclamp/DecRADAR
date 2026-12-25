@@ -17,9 +17,20 @@ struct Shot {
     /// Movers in focus, and their places.
     focus: Vec<(u32, (f64, f64))>,
     load: f64,
+    /// The longest step, seconds.
+    longest: f64,
 }
 
 fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
+    run(band, set, secs, false)
+}
+
+/// The same, but it waits for the focus of the movers, which another thread makes.
+fn live(band: Band, set: Setup, secs: f64) -> Shot {
+    run(band, set, secs, true)
+}
+
+fn run(band: Band, set: Setup, secs: f64, clock: bool) -> Shot {
     let hw = Hardware::new(Platform::Airborne, &Antenna::new(Platform::Airborne, band, 0.65), false);
     let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
     let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
@@ -27,9 +38,19 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
     let mut found = Arc::default();
     let mut focus = vec![];
     let t = std::time::Instant::now();
+    let mut longest = 0f64;
     while w.time < secs {
+        let t = std::time::Instant::now();
         let dt = s.step(&w, &hw, Setup { on: true, ..set });
+        // The first steps load the models.
+        if w.time > 0.5 {
+            longest = longest.max(t.elapsed().as_secs_f64());
+        }
         w.step(dt, &mut rng);
+        if clock {
+            let wait = if s.message == Some("FOCUS") { 300 } else { 0 };
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
         for o in s.out.drain(..) {
             match o {
                 Out::Start(p) => {
@@ -48,7 +69,7 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
             }
         }
     }
-    Shot { plan: plan.expect("a plan"), cols, marks, found, focus, load: t.elapsed().as_secs_f64() / secs }
+    Shot { plan: plan.expect("a plan"), cols, marks, found, focus, load: t.elapsed().as_secs_f64() / secs, longest }
 }
 
 impl Shot {
@@ -189,7 +210,9 @@ fn beam_sharpening_shows_lakes() {
 fn sar_is_faster_than_real_time() {
     for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0), (Type::Gmti, 0.0)] {
         let s = shoot(Band::X, Setup { kind, res, gmti: true, rows: 1000, ..Setup::default() }, 6.0);
-        println!("{kind:?} {res} m: {:.0} % of the time", s.load * 100.0);
+        println!("{kind:?} {res} m: {:.0} % of the time, longest step {:.0} ms", s.load * 100.0, s.longest * 1000.0);
+        // The sound card has 90 ms of sound.
+        assert!(s.longest < 0.08);
         assert!(s.load < 0.75);
     }
 }
@@ -261,7 +284,7 @@ fn gmti_focuses_ships() {
     let set = Setup { kind: Type::Spot, res: 2.0, right: false, spot: Some((ship.pos[0], ship.pos[1])), rows: 1000, ..Setup::default() };
     let (fixed, raw) = std::thread::scope(|s| {
         let raw = s.spawn(|| shoot(Band::X, set, 6.5));
-        (shoot(Band::X, Setup { gmti: true, ..set }, 6.5), raw.join().unwrap())
+        (live(Band::X, Setup { gmti: true, ..set }, 6.5), raw.join().unwrap())
     });
     let mark = raw.marks.iter().find(|m| m.kind == scene::Kind::Ship).expect("the ship");
     // Strongest pixel near the true place and near the wrong place.
@@ -277,4 +300,36 @@ fn gmti_focuses_ships() {
     assert!(e < 110.0 && e < 0.6 * off);
     assert!(look(&fixed, mark.real) > look(&raw, mark.real) + 15.0);
     assert!(look(&fixed, mark.image) < look(&raw, mark.image) - 15.0);
+}
+
+/// On land the buildings and fences are as strong as the vehicles, and they must stay at their places.
+#[test]
+fn gmti_focuses_on_land() {
+    let spot = (16_500.0, 15_000.0);
+    let set = Setup { kind: Type::Spot, res: 1.0, spot: Some(spot), rows: 1000, ..Setup::default() };
+    let (fixed, raw) = std::thread::scope(|s| {
+        let raw = s.spawn(|| shoot(Band::X, set, 6.7));
+        (live(Band::X, Setup { gmti: true, ..set }, 6.7), raw.join().unwrap())
+    });
+    println!("{} movers in focus: {:?}", fixed.focus.len(), fixed.focus.iter().map(|f| ((f.1.0 - spot.0) as i32, (f.1.1 - spot.1) as i32)).collect::<Vec<_>>());
+    let (mut n, mut good) = (0, 0);
+    for m in raw.marks.iter().filter(|m| m.speed > 2.5) {
+        let (c, r) = raw.plan.pixel(m.real.0, m.real.1);
+        let (a, b) = (raw.peak(c, r, 20).2, fixed.peak(c, r, 20).2);
+        println!("{} {:.0} m/s: true place {a:.0} dB, then {b:.0} dB", m.kind.name(), m.speed);
+        (n, good) = (n + 1, good + i32::from(b > a + 10.0 || b > 18.0));
+    }
+    println!("{good} of {n} in focus");
+    assert!(n >= 4 && good * 10 >= n * 7);
+    // Bright ground that the movers do not touch is the same in both images.
+    let (mut n, mut other) = (0, 0);
+    for (c, col) in &raw.cols {
+        for (a, b) in col.iter().zip(&fixed.cols[c]) {
+            // Blocks of new bright pixels were the fault.
+            n += 1;
+            other += i32::from(*b > 0.0 && *a < *b - 8.0);
+        }
+    }
+    println!("{other} of {n} pixels are new and bright");
+    assert!(other < 1500);
 }
