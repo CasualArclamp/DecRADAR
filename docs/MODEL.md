@@ -110,6 +110,9 @@ When the lock has no echo, but an echo with the usual strength is near in range 
 lock was on a wrong line. After 6 CPIs the radar moves the lock to that echo. In MPRF the range rate then
 shows the correct fold of the speed in less than 1 s.
 
+An LPRF lock starts from a plot that has no speed, so its first range gate is wide. For the first echo,
+an echo near the range of the plot is better than a stronger aircraft far from it.
+
 ## Speed in LPRF
 
 In LPRF, the Doppler repeats many times, for example each 15.6 kt in Ka band at 1.9 kHz. The change of
