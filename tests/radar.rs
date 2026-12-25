@@ -288,3 +288,41 @@ fn bands_and_sizes() {
         assert_eq!(e.dish.0.lost + e.dish.1.lost, 0);
     }
 }
+
+/// A fast manual movement of the dish must paint the same ground as the search scan.
+#[test]
+fn fast_movement_keeps_the_picture_sharp() {
+    use decradar::engine::{VIDEO_AZ, VIDEO_R};
+    let antenna = Antenna { band: Band::Ku, size: 0.6, feed: Feed::Wide };
+    let c = Controls {
+        mode: Mode::Pulse,
+        platform: Platform::Ground,
+        antenna,
+        drive: decradar::servo::Drive::of(0.6),
+        scale: 20.0,
+        scan: 180.0,
+        bars: 1,
+        tilt: 3.0,
+        ..Default::default()
+    };
+    let mut e = Engine::new(c, 1);
+    run(&mut e, 10.0);
+    let scan = e.video.clone();
+    let from = e.dish.0.dish;
+    e.command(Cmd::Hold(decradar::dsp::wrap(from + 2.6), 8.0 * NM));
+    run(&mut e, 3.0);
+    let (mut sum, mut n) = (0.0, 0);
+    for deg in 20..130 {
+        let az = decradar::dsp::wrap(from + f64::from(deg).to_radians()).to_degrees();
+        let col = ((az + 180.0) / 360.0 * VIDEO_AZ as f64) as usize % VIDEO_AZ;
+        for i in col * VIDEO_R..(col + 1) * VIDEO_R {
+            if scan[i] > 15.0 {
+                sum += (scan[i] - e.video[i]).abs();
+                n += 1;
+            }
+        }
+    }
+    let error = sum / n as f32;
+    println!("mean difference {error:.1} dB in {n} cells");
+    assert!(error < 5.0);
+}
