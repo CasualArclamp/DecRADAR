@@ -28,6 +28,7 @@ Options:
   --scenario N       1 pair, 2 low intruder, 3 beam turns, 4 tail chase, 5 raid
   --scale N          range scale: 20, 40, 80 or 160 nm
   --scan N           half of the scan width in degrees; 180 is a full turn
+  --centre N         middle of the scan, degrees from boresight
   --tilt N           antenna elevation in degrees
   --velocity         HPRF velocity search
   --mti              Pulse mode: subtract the last scan from the B-scope
@@ -114,6 +115,7 @@ fn parse() -> Result<Args, String> {
                 c.scenario = Scenario::ALL.get(n.wrapping_sub(1)).ok_or("--scenario needs 1 to 5")?.0;
             }
             "--scale" => c.scale = num::<f64>(val()?)?.clamp(20.0, 160.0),
+            "--centre" => c.centre = num::<f64>(val()?)?.clamp(-180.0, 180.0),
             "--scan" => scan = Some(num::<f64>(val()?)?.clamp(5.0, 180.0)),
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,

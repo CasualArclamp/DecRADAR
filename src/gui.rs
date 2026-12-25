@@ -4,7 +4,7 @@
 
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, resample};
-use crate::engine::{Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
+use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -131,6 +131,9 @@ struct App {
     wf_mode: (Mode, u64),
     pics: [Picture; 3],
     rd_seen: Option<(Arc<RdMap>, usize, usize, f32)>,
+    /// The mouse draws a box on the range-Doppler map: its map, beam azimuth, first corner and
+    /// last corner.
+    boxing: Option<(Option<Arc<RdMap>>, f64, egui::Pos2, egui::Pos2)>,
     opt: Options,
     started: Instant,
     asked: Option<Instant>,
@@ -351,6 +354,7 @@ impl App {
             wf_mode: (opt.controls.mode, 0),
             pics: Default::default(),
             rd_seen: None,
+            boxing: None,
             select: opt.select,
             held: false,
             edit_track: false,
@@ -688,6 +692,11 @@ impl App {
         });
         choice(ui, "Scale nm", &mut self.c.scale, &[(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")]);
         choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
+        if self.c.scan < 180.0 {
+            let limit = self.c.centre_limit();
+            self.c.centre = self.c.middle();
+            slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
+        }
         choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
         slide(ui, "Tilt", &mut self.c.tilt, -15.0..=20.0, 0.5, "°");
         if self.c.platform == Platform::Airborne {
@@ -892,11 +901,16 @@ impl App {
     fn b_scope(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(v) = self.view.clone() else { return };
         let vs = self.c.mode == Mode::Hprf && self.c.velocity;
-        let video = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
-        let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { "video - last scan" } else if video { "video + plots" } else { "plots + tracks" };
+        // In a Doppler lock the range is clear, so the live echo can be drawn.
+        let low = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
+        let video = low || v.stt.is_some() && !vs;
+        let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { "video - last scan" } else if low { "video + plots" } else if video { "echo in the beam" } else { "plots + tracks" };
         let s = Scope::new(ui, rect, "B-SCOPE", note);
         let span = self.c.scan;
-        let ax = s.x(-span, span);
+        // The middle of the scope is the middle of the scan.
+        let (c, mid) = (self.c, self.c.middle());
+        let ax = s.x(mid - span, mid + span);
+        let at = |az: f64| ax.at(mid + c.from_middle(az).to_degrees());
         let ay = if vs { s.y(V_AXIS.0 / KT, V_AXIS.1 / KT) } else { s.y(0.0, self.c.scale) };
         if video {
             let top = if self.c.mode == Mode::Pulse && self.c.mti { 10.0 } else if self.c.mode == Mode::Pulse { 62.0 } else { 34.0 };
@@ -910,7 +924,7 @@ impl App {
             self.pics[0].set(ui, "b", s.w, s.h, px);
             self.pics[0].draw(&s.painter(), s.plot);
         }
-        s.x_ticks(ax, &even(-span, span, 4, |v| format!("{v:+.0}°")), true);
+        s.x_ticks(ax, &even(mid - span, mid + span, 4, |v| format!("{:+.0}°", if v.abs() > 180.0 { crate::dsp::circ(v, 360.0) } else { v })), true);
         let marks = if vs { even(-500.0, 1500.0, 4, |v| format!("{v:.0}")) } else { even(0.0, self.c.scale, 4, |v| format!("{v:.0}")) };
         s.y_ticks(ay, &marks, true);
         let p = s.painter();
@@ -925,14 +939,14 @@ impl App {
             let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
             let half = if video { 3.0 } else { (deg(v.hw.bw_az) * 0.5) as f32 / (2.0 * span) as f32 * s.plot.width() };
-            let r = Rect::from_center_size(pos2(ax.at(deg(q.az)), y), vec2(2.0 * half.max(3.0), 4.0));
+            let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(3.0), 4.0));
             p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
         }
         if !vs {
             for t in &v.tracks {
                 let dt = v.time - t.last;
                 let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt - v.own[i]);
-                let place = |q: [f64; 3]| pos2(ax.at(deg(q[0].atan2(q[1]))), ay.at(q[0].hypot(q[1]) / NM));
+                let place = |q: [f64; 3]| pos2(at(q[0].atan2(q[1])), ay.at(q[0].hypot(q[1]) / NM));
                 let a = place(pos);
                 // Where the target goes in 30 seconds, relative to the radar.
                 let b = place(std::array::from_fn(|i| pos[i] + (t.vel[i] - v.own_vel[i]) * 30.0));
@@ -949,7 +963,7 @@ impl App {
         if self.truth {
             for t in v.truth.iter().filter(|t| t.look.visible) {
                 let y = if vs { t.look.closure / KT } else { t.look.range / NM };
-                cross(&p, ax.at(deg(t.look.az)), ay.at(y), FAULT);
+                cross(&p, at(t.look.az), ay.at(y), FAULT);
             }
         }
         if self.hint {
@@ -958,23 +972,23 @@ impl App {
                 let l = t.look;
                 let y = if vs { l.closure / KT } else { l.range / NM };
                 let place = if l.visible { format!("el {:+.1}°", deg(l.el)) } else { "below horizon".into() };
-                hint(&p, s.plot, pos2(ax.at(deg(l.az)), ay.at(y)), &format!("T{} {:.0} nm {place}", t.id, l.range / NM), &mut used);
+                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("T{} {:.0} nm {place}", t.id, l.range / NM), &mut used);
             }
         }
-        p.vline(ax.at(deg(v.az)), s.plot.y_range(), Stroke::new(1.0, TRACE));
+        p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, TRACE));
         if v.dish.0.lost > 0 {
             // Where the dish really points.
-            p.vline(ax.at(deg(crate::dsp::wrap(v.dish.0.dish))), s.plot.y_range(), Stroke::new(1.0, FAULT));
+            p.vline(at(v.dish.0.dish), s.plot.y_range(), Stroke::new(1.0, FAULT));
         }
         if let Some(t) = &v.stt {
             let y = if vs { t.closure / KT } else { t.range / NM };
-            let c = pos2(ax.at(deg(t.az)), ay.at(y));
+            let c = pos2(at(t.az), ay.at(y));
             let col = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
             p.circle_stroke(c, 9.0, Stroke::new(1.5, col));
             p.hline(s.plot.x_range(), c.y, Stroke::new(1.0, col.gamma_multiply(0.35)));
         } else if !vs {
             // Acquisition cursor: two bars.
-            let c = pos2(ax.at(deg(v.cursor.0)), ay.at(v.cursor.1 / NM));
+            let c = pos2(at(v.cursor.0), ay.at(v.cursor.1 / NM));
             for d in [-6.0, 6.0] {
                 p.vline(c.x + d, c.y - 7.0..=c.y + 7.0, Stroke::new(1.5, AMBER));
             }
@@ -988,7 +1002,7 @@ impl App {
         if let Some(q) = resp.interact_pointer_pos()
             && !vs
         {
-            let (az, r) = (ax.inv(q.x).to_radians(), ay.inv(q.y) * NM);
+            let (az, r) = (crate::dsp::wrap(ax.inv(q.x).to_radians()), ay.inv(q.y) * NM);
             if resp.clicked() {
                 self.send(if ui.input(|i| i.modifiers.shift) { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
             } else if resp.secondary_clicked() {
@@ -997,11 +1011,40 @@ impl App {
         }
     }
 
+    /// Read and draw a box on a display. It gives the box when the button goes up. A click makes
+    /// a small box.
+    fn read_box(&mut self, s: &Scope, map: Option<Arc<RdMap>>, az: f64) -> Option<(f64, Rect)> {
+        let resp = s.ui.interact(s.plot, s.ui.id().with("box"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
+        let (down, origin, now) = s.ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos()));
+        let around = |a: egui::Pos2, b: egui::Pos2| {
+            let r = Rect::from_two_pos(a, b);
+            Rect::from_center_size(r.center(), r.size().max(vec2(16.0, 12.0))).intersect(s.plot)
+        };
+        if down && self.boxing.is_none() && resp.is_pointer_button_down_on() {
+            self.boxing = origin.map(|p| (map, az, p, p));
+        }
+        let Some((_, az, from, to)) = self.boxing.as_mut() else {
+            // A press and a release in one frame.
+            return resp.interact_pointer_pos().filter(|_| resp.clicked()).map(|p| (az, around(p, p)));
+        };
+        // The pointer can leave the window: keep its last place.
+        *to = now.unwrap_or(*to);
+        let (az, area) = (*az, around(*from, *to));
+        if down {
+            s.painter().rect(area, 0.0, Color32::from_white_alpha(18), Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+            return None;
+        }
+        self.boxing = None;
+        Some((az, area))
+    }
+
     fn range_doppler(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(v) = self.view.clone() else { return };
-        let Some(rd) = v.rd.clone() else {
+        // The map stands still while the mouse draws a box on it.
+        let shown = self.boxing.as_ref().map_or_else(|| v.rd.clone(), |b| b.0.clone());
+        let Some(rd) = shown else {
             // Pulse mode has no Doppler: an A-scope (echo level against range).
-            let s = Scope::new(ui, rect, "A-SCOPE", "echo level dB / range nm");
+            let s = Scope::new(ui, rect, "A-SCOPE", if rect.width() > 560.0 { "drag a box to lock an echo · echo level dB / range nm" } else { "echo level dB / range nm" });
             let (ax, ay) = (s.x(0.0, self.c.scale), s.y(-5.0, 60.0));
             s.x_ticks(ax, &even(0.0, self.c.scale, 4, |v| format!("{v:.0}")), true);
             s.y_ticks(ay, &even(0.0, 60.0, 4, |v| format!("{v:.0}")), true);
@@ -1018,11 +1061,15 @@ impl App {
             for t in v.truth.iter().filter(|t| self.hint && t.look.visible && near(&t.look)) {
                 hint(&s.painter(), s.plot, pos2(ax.at(t.look.range / NM), ay.at(50.0)), &format!("T{}", t.id), &mut used);
             }
+            if let Some((az, b)) = self.read_box(&s, None, v.az) {
+                let gate = |x: f32| ax.inv(x) * NM / v.wave.gate_m() - 0.5;
+                self.send(Cmd::Pick(Box2 { wave: v.wave, az, gates: (gate(b.min.x), gate(b.max.x)), doppler: (0.0, 0.0) }));
+            }
             s.border();
             return;
         };
         let w = rd.wave;
-        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("folded nm / kHz · {} gates × {}", rd.gates, rd.bins));
+        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}folded nm / kHz · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, rd.gates, rd.bins));
         // Low PRF: only the gates of the range scale.
         let gates = if rd.gates > 200 { ((self.c.scale * NM / w.gate_m()) as usize).min(rd.gates) } else { rd.gates };
         let old = self.rd_seen.as_ref().is_some_and(|(m, a, b, g)| Arc::ptr_eq(m, &rd) && (*a, *b, *g) == (s.w, s.h, self.gain));
@@ -1043,14 +1090,16 @@ impl App {
         }
         self.pics[1].draw(&s.painter(), s.plot);
         let half = w.prf() / 2e3;
+        let bin = w.prf() / w.pulses as f64;
         let top = gates as f64 * w.gate_m() / NM;
         let (ax, ay) = (s.x(-half, half), s.y(0.0, top));
         s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
         s.y_ticks(ay, &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
         let p = s.painter();
         let spot = |range: f64, rel: f64| {
-            let f = circ(2.0 * rel / v.hw.lambda, w.prf()) / 1e3;
-            pos2(ax.at(f), ay.at(w.fold(range) * w.gate_m() / NM))
+            // The picture shows gate and filter n from n to n + 1.
+            let f = (circ(2.0 * rel / v.hw.lambda, w.prf()) + bin / 2.0) / 1e3;
+            pos2(ax.at(f), ay.at((w.fold(range) + 0.5) * w.gate_m() / NM))
         };
         if self.truth {
             for t in v.truth.iter().filter(|t| t.look.visible) {
@@ -1064,12 +1113,18 @@ impl App {
                 hint(&p, s.plot, spot(t.look.range, t.clutter_rel), &format!("T{}", t.id), &mut used);
             }
         }
-        if let Some(t) = &v.stt {
+        // The live marker does not agree with a map that stands still.
+        if let Some(t) = v.stt.as_ref().filter(|_| self.boxing.is_none()) {
             let r = Rect::from_center_size(spot(t.range, t.closure - v.vm), vec2(16.0, 12.0));
             p.rect_stroke(r, 0.0, Stroke::new(1.0, OK), StrokeKind::Middle);
         }
         for x in [-v.notch, v.notch] {
             p.vline(ax.at(x / 1e3), s.plot.y_range(), Stroke::new(1.0, TRACE.gamma_multiply(0.5)));
+        }
+        if let Some((az, b)) = self.read_box(&s, Some(rd.clone()), v.az) {
+            let gate = |y: f32| ay.inv(y) * NM / w.gate_m() - 0.5;
+            let hz = |x: f32| ax.inv(x) * 1e3 - bin / 2.0;
+            self.send(Cmd::Pick(Box2 { wave: w, az, gates: (gate(b.max.y), gate(b.min.y)), doppler: (hz(b.min.x), hz(b.max.x)) }));
         }
         s.border();
     }
@@ -1225,7 +1280,7 @@ impl App {
             let k = dt * if slow { 0.05 } else { 0.25 };
             let span = self.c.scan.to_radians();
             az += x * k * 2.0 * span;
-            az = if self.c.scan >= 180.0 { crate::dsp::wrap(az) } else { az.clamp(-span, span) };
+            az = if self.c.scan >= 180.0 { crate::dsp::wrap(az) } else { crate::dsp::wrap(self.c.middle().to_radians() + self.c.from_middle(az).clamp(-span, span)) };
             r = (r + y * k * self.c.scale * NM).clamp(0.2 * NM, self.c.scale * NM);
             self.cursor = Some((az, r));
             self.send(Cmd::Cursor(az, r));
