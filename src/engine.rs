@@ -284,6 +284,8 @@ pub struct Engine {
     plans: Plans,
     patches: Vec<Patch>,
     patch_time: f64,
+    /// The beam for which the patches are correct: azimuth, elevation, pencil beam.
+    patch_beam: (f64, f64, bool),
     /// Phase of the oscillator that puts main-lobe clutter at zero Doppler.
     nco: f64,
     az: f64,
@@ -334,6 +336,7 @@ impl Engine {
             plans: Plans::default(),
             patches: vec![],
             patch_time: -1.0,
+            patch_beam: (0.0, 0.0, false),
             nco: 0.0,
             az: 0.0,
             dir: 1.0,
@@ -823,8 +826,14 @@ impl Engine {
             (az, el) = (wrap(a.count), e.count);
             (true_az, true_el) = (wrap(a.dish), e.dish);
         }
-        if index == 0 && self.ctl.clutter && (self.stt.is_none() || self.world.time >= self.patch_time + 0.1) {
+        // A steady beam sees the same ground for some time. A beam that moves does not: old
+        // ground would make wide bands on the B-scope and the waterfall.
+        let narrow = self.stt.is_some_and(|s| s.narrow);
+        let (a, e, n) = self.patch_beam;
+        let moved = (wrap(true_az - a) / self.hw.bw_az).hypot((true_el - e) / self.hw.bw_el) > 0.1 || n != narrow;
+        if index == 0 && self.ctl.clutter && (self.stt.is_none() || moved || self.world.time >= self.patch_time + 0.1) {
             self.patch_time = self.world.time;
+            self.patch_beam = (true_az, true_el, narrow);
             let mut p = std::mem::take(&mut self.patches);
             clutter::patches(&self.world, &self.hw, true_az, true_el, &mut self.rng, &mut p);
             self.patches = p;
