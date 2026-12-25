@@ -31,7 +31,7 @@ column at the left has these tabs:
 |---|---|
 | `Radar` | Scan or ground map settings, the aircraft and the antenna |
 | `Dish` | The stepper motors, ground dish only |
-| `Target` | The scenario, orders for the target, and `Spawn fighter` |
+| `Target` | The scenario, orders for the target, and a new aircraft |
 | `Sound` | The volume and the level of each sound |
 | `View` | Marks, clutter, waterfall type, gain and the signal chain |
 
@@ -67,8 +67,9 @@ height is that of the beam centre at the range of the cursor. In a lock, it is t
 The dish on the ground can look up to 85° with `Tilt`. High up, the beam covers much more azimuth, so a
 scan needs fewer beam positions.
 
-`Spawn fighter` puts a fighter in the direction of the beam, at the `Altitude` and `Distance` of the two
-sliders. The distance is over the ground. The fighter flies to the radar and stays at its altitude. To
+Select a type below `NEW AIRCRAFT`. `Spawn` puts it in the direction of the beam, at the `Altitude` and `Distance` of the two
+sliders. The distance is over the ground. `Flies` selects its direction: to the radar, away from it, or a compass `Course` (0° is north, the top of
+the map). The aircraft flies to the radar by default and stays at its altitude. To
 see it, set `Tilt` to the elevation that `Hint` shows.
 
 On the HEIGHT display, a track in the direction of the beam is white, and the other tracks are grey.
@@ -86,7 +87,8 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | `Enter` | Lock at the cursor. `Shift` + `Enter` holds the place |
 | `Ctrl` + arrow keys | Move the scan centre and the tilt. SAR: up and down change the range |
 | `1` to `5` | Pulse, HPRF, MPRF, LPRF, SAR |
-| `N` | Map or height display |
+| `N` | Map or height display, and in a lock also the type (ID) |
+| `R` | In a lock: the large ISAR page |
 | `F1` | Show the keys |
 | `L` | Lock the best track |
 | `Esc` or `Unlock` | Release the lock or the hold, and scan again. SAR spotlight: back to the strip map |
@@ -142,6 +144,25 @@ yourself, drag a box over it. A click makes a small box.
 - In a lock or a hold, the lock moves to the strongest echo in the box. The ground line does not count.
 - In a scan, the radar locks the track or plot in the box. Push `Space` first, because the map changes fast.
 - In Pulse mode, drag the box on the A-SCOPE.
+
+## Type of the target
+
+Each target is one of 11 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72 or UH-60.
+In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in its title to go back.
+
+- NCTR gives the type with its probability. Green is a safe decision, and `UNKNOWN` is not safe.
+- `ENGINE LINES` shows the lines of the compressor, the propeller or the rotor. The radar sees a compressor
+  only near the nose or the tail.
+- A box marks each group of lines that the type must have. Green: the radar found lines there. Amber
+  (`fold`): the group is farther than half the burst PRF, so it shows at a wrong place. Grey: no line.
+- The part at the right is one group, cut out and made wide. Its thin lines show where the type must have
+  lines.
+- `RANGE PROFILE` shows the echo along the aircraft. Blue is the measurement, and amber is the library.
+- ISAR makes an image of the target, but only while the radar sees it turn. A target that flies to the radar
+  gives no image. To get one, use `Beam` or `Cold` in the `Target` tab, or the scenario `Beam turns`.
+- Click the ID display or push `R` for the large page. A click, `R` or `Esc` goes back to the scopes.
+- The amber arrow at the edge of the image shows the direction of the nose.
+- Pulse mode has no Doppler, so it has no ISAR image and no engine lines.
 
 ## A target that turns across the beam
 
@@ -215,3 +236,5 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 `--sar strip`, `spot`, `dbs` or `gmti` starts a ground map, with `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
+`--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
+`--course` gives the aircraft of `--fighter` a compass course in degrees.

@@ -45,7 +45,9 @@ Options:
   --tab T            settings tab: radar | dish | target | sound | view
   --height           show the height display in place of the map
   --keys             show the list of keys
-  --fighter FT,NM    spawn a fighter: altitude and distance
+  --fighter FT,NM    spawn an aircraft: altitude and distance
+  --course DEG       its compass course. Without this, it flies to the radar
+  --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --hold-at AZ,NM    with --lock: hold this place
@@ -168,6 +170,12 @@ fn parse() -> Result<Args, String> {
                 let (az, r) = (num::<f64>(az.into())?.to_radians(), num::<f64>(nm.into())? * NM);
                 a.opt.place = Some(if arg == "--lock-at" { Cmd::Lock(az, r) } else { Cmd::Hold(az, r) });
             }
+            "--isar" => a.opt.isar = true,
+            "--aircraft" => {
+                let v = val()?;
+                a.opt.kind = decradar::ident::find(&v).ok_or(format!("unknown aircraft '{v}'"))?;
+            }
+            "--course" => a.opt.course = Some(num::<f64>(val()?)?.rem_euclid(360.0)),
             "--fighter" => {
                 let s = val()?;
                 let (ft, nm) = s.split_once(',').ok_or("--fighter needs FT,NM")?;
@@ -217,7 +225,7 @@ fn render(path: &str, a: &Args) -> Result<(), String> {
     let mut buf = vec![];
     let mut locked = false;
     if let Some((ft, nm)) = a.opt.fighter {
-        e.command(Cmd::Fighter(ft * decradar::world::FT, nm * NM));
+        e.command(Cmd::Spawn(ft * decradar::world::FT, nm * NM, a.opt.kind, a.opt.course.map_or(decradar::world::Turn::Hot, |c| decradar::world::Turn::Course(c.to_radians()))));
     }
     while e.world.time < a.secs {
         if let Some(t) = a.opt.lock

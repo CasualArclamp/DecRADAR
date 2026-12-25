@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod engine;
 pub mod gmti;
 pub mod gui;
+pub mod ident;
 pub mod sar;
 pub mod models;
 pub mod scene;

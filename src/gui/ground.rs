@@ -648,23 +648,28 @@ impl App {
         g.map.draw(&s.painter(), s.plot);
     }
 
-    /// The titles of the display that shows the map or the height.
+    /// The titles of the side display: the map, the height, and the type in a lock.
     pub(super) fn side_titles(&mut self, ui: &Ui, rect: Rect) {
         let mut x = rect.min.x + 4.0;
-        for (name, on) in [("MAP", true), ("HEIGHT", false)] {
-            if self.c.mapping() && !on {
+        let now = if self.shows_id() { "ID" } else if self.map_side { "MAP" } else { "HEIGHT" };
+        for name in ["ID", "MAP", "HEIGHT"] {
+            if name == "ID" && !self.locked_on() || name == "HEIGHT" && self.c.mapping() {
                 continue;
             }
+            let on = name == now;
             let g = ui.painter().layout_no_wrap(name.into(), font(12.0), Color32::PLACEHOLDER);
             let r = Rect::from_min_size(pos2(x, rect.min.y + 3.0), g.size());
             let resp = ui.interact(r.expand2(vec2(4.0, 2.0)), ui.id().with(name), Sense::click());
-            let c = if self.map_side == on { AMBER } else if resp.hovered() { Color32::WHITE } else { MUTED };
+            let c = if on { AMBER } else if resp.hovered() { Color32::WHITE } else { MUTED };
             ui.painter().galley(r.min, g, c);
-            if self.map_side != on {
+            if !on {
                 ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, c));
             }
-            if resp.on_hover_text("Show the map or the height display here (N)").clicked() {
-                self.map_side = on;
+            if resp.on_hover_text("Show this display here (N)").clicked() {
+                self.id_side = name == "ID";
+                if name != "ID" {
+                    self.map_side = name == "MAP";
+                }
             }
             x = r.max.x + 14.0;
         }

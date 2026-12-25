@@ -1,5 +1,6 @@
 //! The air picture: the radar platform, the targets and their geometry.
 
+use crate::ident::{A10, B52, B747, B757, F15, F16, KC135, TYPES};
 use crate::dsp::{C32, Rng, wrap};
 use std::f64::consts::FRAC_PI_2;
 
@@ -213,6 +214,8 @@ pub enum Turn {
     Hot,
     Beam,
     Cold,
+    /// A constant compass course, rad from north.
+    Course(f64),
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +230,8 @@ pub struct Target {
     /// Change between hot and beam with this period, seconds (0: off).
     pub cycle: f64,
     pub rcs: f64,
+    /// The aircraft, a place in `ident::TYPES`.
+    pub kind: usize,
     /// Engine compressor blade rate, Hz.
     pub jem: f64,
     /// Slow complex fading (Swerling) state.
@@ -305,30 +310,30 @@ impl World {
         self.scenario = s;
         self.start = self.time;
         self.targets.clear();
-        // range nm, azimuth deg, altitude ft, speed kt, aspect, cycle s, RCS m2
-        let list: &[(f64, f64, f64, f64, Turn, f64, f64)] = match s {
-            Scenario::Pair => &[(45.0, -8.0, 24e3, 480.0, Turn::Hot, 0.0, 4.0), (46.5, -5.5, 25e3, 480.0, Turn::Hot, 0.0, 4.0)],
-            Scenario::LookDown => &[(30.0, 12.0, 1500.0, 450.0, Turn::Hot, 0.0, 5.0)],
-            Scenario::Beam => &[(30.0, 10.0, 18e3, 460.0, Turn::Hot, 25.0, 5.0)],
-            Scenario::Chase => &[(12.0, 3.0, 19e3, 430.0, Turn::Cold, 0.0, 6.0)],
+        // range nm, azimuth deg, altitude ft, speed kt, aspect, cycle s, aircraft
+        let list: &[(f64, f64, f64, f64, Turn, f64, usize)] = match s {
+            Scenario::Pair => &[(45.0, -8.0, 24e3, 480.0, Turn::Hot, 0.0, F16), (46.5, -5.5, 25e3, 480.0, Turn::Hot, 0.0, F15)],
+            Scenario::LookDown => &[(30.0, 12.0, 1500.0, 450.0, Turn::Hot, 0.0, F16)],
+            Scenario::Beam => &[(30.0, 10.0, 18e3, 460.0, Turn::Hot, 25.0, F15)],
+            Scenario::Chase => &[(12.0, 3.0, 19e3, 430.0, Turn::Cold, 0.0, F15)],
             Scenario::Raid => &[
-                (38.0, -40.0, 26e3, 480.0, Turn::Hot, 0.0, 4.0),
-                (40.0, -30.0, 22e3, 500.0, Turn::Hot, 0.0, 4.0),
-                (52.0, -12.0, 30e3, 520.0, Turn::Hot, 0.0, 8.0),
-                (33.0, 0.0, 12e3, 440.0, Turn::Hot, 30.0, 5.0),
-                (27.0, 14.0, 20e3, 400.0, Turn::Beam, 0.0, 10.0),
-                (36.0, 26.0, 3e3, 460.0, Turn::Hot, 0.0, 5.0),
-                (60.0, 34.0, 33e3, 470.0, Turn::Hot, 0.0, 40.0),
-                (22.0, 45.0, 17e3, 420.0, Turn::Cold, 0.0, 8.0),
+                (38.0, -40.0, 26e3, 480.0, Turn::Hot, 0.0, F16),
+                (40.0, -30.0, 22e3, 500.0, Turn::Hot, 0.0, F15),
+                (52.0, -12.0, 30e3, 450.0, Turn::Hot, 0.0, B52),
+                (33.0, 0.0, 12e3, 440.0, Turn::Hot, 30.0, F16),
+                (27.0, 14.0, 20e3, 440.0, Turn::Beam, 0.0, B757),
+                (36.0, 26.0, 3e3, 320.0, Turn::Hot, 0.0, A10),
+                (60.0, 34.0, 33e3, 470.0, Turn::Hot, 0.0, B747),
+                (22.0, 45.0, 17e3, 420.0, Turn::Cold, 0.0, KC135),
             ],
         };
-        for &(r, az, alt, spd, turn, cycle, rcs) in list {
-            self.spawn(r * NM * self.near, az.to_radians(), alt * FT * self.near, spd * KT, turn, cycle, rcs);
+        for &(r, az, alt, spd, turn, cycle, kind) in list {
+            self.spawn(r * NM * self.near, az.to_radians(), alt * FT * self.near, spd * KT, turn, cycle, kind);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(&mut self, r: f64, az: f64, alt: f64, speed: f64, turn: Turn, cycle: f64, rcs: f64) -> u32 {
+    pub fn spawn(&mut self, r: f64, az: f64, alt: f64, speed: f64, turn: Turn, cycle: f64, kind: usize) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         let mut t = Target {
@@ -338,8 +343,9 @@ impl World {
             heading: 0.0,
             turn,
             cycle,
-            rcs,
-            jem: 2600.0 + 370.0 * f64::from(id % 5),
+            rcs: TYPES[kind].rcs,
+            kind,
+            jem: TYPES[kind].blade_rate(),
             fade: C32::new(0.6, 0.0),
         };
         t.heading = self.steer(&t);
@@ -359,6 +365,7 @@ impl World {
                 if wrap(a - t.heading).abs() < wrap(b - t.heading).abs() { a } else { b }
             }
             Turn::Cold => to_radar + std::f64::consts::PI,
+            Turn::Course(c) => c,
         }
     }
 
@@ -370,8 +377,7 @@ impl World {
         for i in 0..self.targets.len() {
             let want = self.steer(&self.targets[i]);
             let t = &mut self.targets[i];
-            // A turn of 4 g.
-            let rate = 4.0 * 9.81 / t.speed.max(50.0);
+            let rate = TYPES[t.kind].turn * 9.81 / t.speed.max(50.0);
             t.heading += wrap(want - t.heading).clamp(-rate * dt, rate * dt);
             t.pos[0] += t.speed * t.heading.sin() * dt;
             t.pos[1] += t.speed * t.heading.cos() * dt;
@@ -388,7 +394,11 @@ impl World {
                 let r = if self.targets[i].turn == Turn::Cold { 10.0 } else { 45.0 } * NM * self.near;
                 let own = self.own;
                 let t = &mut self.targets[i];
+                // Another aircraft, of any type.
                 t.id = id;
+                t.kind = (rng.u64() % TYPES.len() as u64) as usize;
+                let ty = &TYPES[t.kind];
+                (t.rcs, t.jem, t.speed) = (ty.rcs, ty.blade_rate(), ty.speed * KT);
                 t.pos = [own[0] + r * az.sin(), own[1] + r * az.cos(), alt];
                 let h = self.steer(&self.targets[i]);
                 self.targets[i].heading = h;

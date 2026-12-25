@@ -7,11 +7,12 @@
 
 use crate::clutter::{self, Patch};
 use crate::dsp::{C32, Plans, Rng, circ, db, off_beam, on_beam, resample, spread, wrap};
+use crate::ident::{self, Id, Ident};
 use crate::sar::{self, Sar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
-use crate::world::{Antenna, C, Hardware, Look, NM, Platform, Scenario, Target, Turn, World};
+use crate::world::{Antenna, C, Hardware, KT, Look, NM, Platform, Scenario, Target, Turn, World};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -137,7 +138,7 @@ pub enum Cmd {
     Turn(Turn),
     AddTarget,
     /// A fighter in the direction of the beam: altitude and distance over the ground, metres.
-    Fighter(f64, f64),
+    Spawn(f64, f64, usize, Turn),
     /// Send the dish to its home switches: the step counts are correct again.
     Home,
     Reset,
@@ -392,6 +393,8 @@ pub struct View {
     pub tracks: Vec<Track>,
     pub truth: Vec<Truth>,
     pub stt: Option<Stt>,
+    /// What the radar knows about the type of the locked target.
+    pub id: Option<Arc<Id>>,
     pub frame_s: f64,
     pub cursor: (f64, f64),
     /// Ground map: direction of the antenna, and the part of the aperture that is complete.
@@ -569,6 +572,7 @@ pub struct Engine {
     pub clicks: Vec<Click>,
     errors: VecDeque<[f32; 2]>,
     pub sar: Sar,
+    pub ident: Ident,
 }
 
 struct Cpi {
@@ -624,6 +628,7 @@ impl Engine {
             clicks: vec![],
             errors: VecDeque::new(),
             sar: Sar::new(seed),
+            ident: Ident::new(seed),
         };
         e.fly();
         e
@@ -821,12 +826,18 @@ impl Engine {
                 let az = (f64::from(self.rng.f32()) - 0.5) * 1.4;
                 let r = (15.0 + 40.0 * f64::from(self.rng.f32())) * NM;
                 let alt = (3.0 + 30.0 * f64::from(self.rng.f32())) * 304.8;
-                self.world.spawn(r, az, alt, 230.0, Turn::Hot, 0.0, 5.0);
+                let kind = (self.rng.u64() % ident::TYPES.len() as u64) as usize;
+                self.world.spawn(r, az, alt, ident::TYPES[kind].speed * KT, Turn::Hot, 0.0, kind);
             }
-            Cmd::Fighter(alt, distance) => {
+            Cmd::Spawn(alt, distance, kind, turn) => {
                 let az = self.stt.map_or(self.az, |s| s.az);
-                self.world.spawn(distance, az, alt, 270.0, Turn::Hot, 0.0, 5.0);
-                self.say("FIGHTER IN THE BEAM DIRECTION");
+                self.world.spawn(distance, az, alt, ident::TYPES[kind].speed * KT, turn, 0.0, kind);
+                let way = match turn {
+                    Turn::Course(c) => format!("COURSE {:03.0}", c.to_degrees().rem_euclid(360.0)),
+                    Turn::Cold => "OUTBOUND".into(),
+                    _ => "INBOUND".into(),
+                };
+                self.say(&format!("{} IN THE BEAM DIRECTION, {way}", ident::TYPES[kind].name));
             }
             Cmd::Home => {
                 self.dish.0.home();
@@ -967,7 +978,8 @@ impl Engine {
             let rot = C32::from_polar(1.0, step.rem_euclid(TAU) as f32);
             let mut ph = C32::from_polar(1.0, start as f32);
             // Engine blades (JEM): lines on the two sides of the body line, nose and tail.
-            let jem = 0.11 * l.aspect.cos().abs() as f32;
+            // Propellers and rotors: their lines are near the body line.
+            let jem = if t.jem < 1000.0 { 0.04 } else { 0.11 * l.aspect.cos().abs() as f32 };
             let jrot = C32::from_polar(1.0, (TAU * t.jem * wave.pri()).rem_euclid(TAU) as f32);
             let mut jp = C32::from_polar(jem, (TAU * t.jem * (self.world.time - dur)).rem_euclid(TAU) as f32);
             let mix = |f: C32| C32::new(0.55, 0.0) + f * 0.83;
@@ -1327,6 +1339,7 @@ impl Engine {
                     self.errors.pop_front();
                 }
                 self.stt = self.follow(s, &cpi, &sp, &power, notch, (az, el));
+                self.recognise(wave.duration());
             }
             None => {
                 if self.mode() == Mode::Pulse {
@@ -1360,6 +1373,22 @@ impl Engine {
         let now = self.world.time;
         self.plots.retain(|p| now - p.time < old);
         debug_assert!(power.len() >= ng);
+    }
+
+    /// Look at the locked target with wideband pulses and a burst for its engines.
+    fn recognise(&mut self, dt: f64) {
+        let now = self.world.time;
+        let on = self.stt.filter(|s| s.locked() && !s.hold && s.coast < 0.15);
+        let found = on.and_then(|s| self.nearest(&s).map(|t| (t.clone(), self.world.look(t), s)));
+        // The pulses must be on the target, not on the ground or on another echo.
+        let hit = found.filter(|(_, l, s)| (l.range - s.range).abs() < 400.0 && (l.closure - s.closure).abs() < 60.0);
+        if let Some((t, l, _)) = hit {
+            let air = self.hw.air(self.world.own[2], t.pos[2], l.range);
+            self.ident.step(now, dt, &t, &l, &self.hw, air, self.mode() != Mode::Pulse);
+        } else if on.is_some() || self.stt.is_none_or(|s| s.hold) {
+            // The lock is on something else. A memory track keeps the last result.
+            self.ident.stop();
+        }
     }
 
     fn sounds(&mut self, cpi: &Cpi, az: f64, el: f64) {
@@ -2333,6 +2362,7 @@ impl Engine {
                 })
                 .collect(),
             stt: self.stt,
+            id: self.ident.id.clone().filter(|_| self.stt.is_some()),
             frame_s: self.frame_s,
             cursor: self.cursor,
             sar: self.ctl.mapping().then_some((self.sar.az, self.sar.fill)),

@@ -3,9 +3,11 @@
 //! pixel (see `dsp::resample`), so nothing aliases.
 
 mod ground;
+mod ident;
 
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
+use crate::ident::TYPES;
 use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
@@ -69,6 +71,12 @@ pub struct Options {
     pub place: Option<Cmd>,
     /// Spawn a fighter at the start: altitude in feet and distance in nautical miles.
     pub fighter: Option<(f64, f64)>,
+    /// Show the large ISAR page in a lock.
+    pub isar: bool,
+    /// The type of this aircraft.
+    pub kind: usize,
+    /// Its compass course, degrees. None: it flies to the radar.
+    pub course: Option<f64>,
     pub seed: u64,
     pub size: Option<[f32; 2]>,
     /// Open the dish selection screen first.
@@ -146,6 +154,11 @@ struct App {
     hint: bool,
     /// The next fighter: altitude in feet and distance in nautical miles.
     fighter: (f64, f64),
+    /// Its type, a place in `ident::TYPES`.
+    kind: usize,
+    /// Its direction: 0 to the radar, 1 away, 2 a compass course in degrees.
+    way: usize,
+    course: f64,
     gain: f32,
     wf_range: bool,
     view: Option<View>,
@@ -178,6 +191,12 @@ struct App {
     tab: Tab,
     /// The side display shows the map, not the height.
     map_side: bool,
+    /// In a lock, the side display shows the type of the target.
+    id_side: bool,
+    /// The large ISAR page is on.
+    isar_page: bool,
+    isar_pic: Picture,
+    isar_key: (usize, usize),
     help: bool,
     ground: ground::Ground,
 }
@@ -379,6 +398,9 @@ impl App {
             truth: opt.truth,
             hint: opt.hint,
             fighter: opt.fighter.unwrap_or((30_000.0, 20.0)),
+            kind: opt.kind,
+            way: if opt.course.is_some() { 2 } else { 0 },
+            course: opt.course.unwrap_or(90.0),
             gain: 0.0,
             wf_range: false,
             view: None,
@@ -400,6 +422,10 @@ impl App {
             dish_pics: (0..DISHES.len() + 2).map(|_| Default::default()).collect(),
             tab: opt.tab,
             map_side: !opt.height,
+            id_side: !opt.height,
+            isar_page: opt.isar,
+            isar_pic: Picture::default(),
+            isar_key: (0, 0),
             help: opt.keys,
             ground: Default::default(),
             opt,
@@ -799,12 +825,29 @@ impl App {
                 self.send(Cmd::Reset);
             }
         });
-        heading(ui, "FIGHTER");
+        heading(ui, "NEW AIRCRAFT");
+        for row in [0..4, 4..8, 8..11] {
+            let list: Vec<(usize, &str)> = row.map(|i| (i, TYPES[i].name)).collect();
+            choice(ui, "", &mut self.kind, &list);
+        }
         slide(ui, "Altitude", &mut self.fighter.0, 500.0..=60_000.0, 500.0, " ft");
         slide(ui, "Distance", &mut self.fighter.1, 2.0..=100.0, 1.0, " nm");
-        let b = ui.button("Spawn fighter").on_hover_text("A fighter appears in the direction of the beam and flies to the radar.");
+        choice(ui, "Flies", &mut self.way, &[(0, "To radar"), (1, "Away"), (2, "Course")]);
+        if self.way == 2 {
+            slide(ui, "Course", &mut self.course, 0.0..=359.0, 1.0, "°");
+        }
+        let b = ui.button(format!("Spawn {}", TYPES[self.kind].name)).on_hover_text("The aircraft appears in the direction of the beam. Course: 0° is north, which is the top of the map.");
         if b.clicked() {
-            self.send(Cmd::Fighter(self.fighter.0 * FT, self.fighter.1 * NM));
+            self.send(Cmd::Spawn(self.fighter.0 * FT, self.fighter.1 * NM, self.kind, self.way()));
+        }
+    }
+
+    /// The direction of flight for a new aircraft.
+    fn way(&self) -> Turn {
+        match self.way {
+            0 => Turn::Hot,
+            1 => Turn::Cold,
+            _ => Turn::Course(self.course.to_radians()),
         }
     }
 
@@ -917,7 +960,8 @@ impl App {
                     ("Esc", "release the lock. SAR: back to the strip map"),
                     ("Space", "pause"),
                     ("I, P", "MTI, Auto PRF"),
-                    ("N", "map or height display"),
+                    ("N", "map or height display, in a lock also the type (ID)"),
+                    ("R", "in a lock: the large ISAR page"),
                     ("H, T, M", "hint, truth, mute"),
                 ] {
                     ui.label(RichText::new(k).color(Color32::WHITE));
@@ -1010,6 +1054,10 @@ impl App {
 
     /// Release the lock, or the place of the spotlight.
     fn release(&mut self) {
+        if self.isar_page && self.locked_on() {
+            self.isar_page = false;
+            return;
+        }
         if self.c.mapping() {
             if self.c.sar.kind == crate::sar::Type::Spot {
                 (self.c.sar.kind, self.c.sar.spot, self.c.sar.res) = (crate::sar::Type::Strip, None, 3.0);
@@ -1079,6 +1127,9 @@ impl App {
                 item(format!("{:5.1}", s.range / NM), "nm", 20.0);
                 item(format!("{:+5.0}", s.closure / KT), "kt closure", 20.0);
                 item(format!("{:4.1}", s.snr_db), "dB SNR", 20.0);
+                if let Some(n) = v.id.as_ref().and_then(|i| i.name()) {
+                    item(n.into(), "type", 20.0);
+                }
             }
             None => {
                 item(feet(v.cursor.1, v.el), &format!("ft beam at {:.0} nm", v.cursor.1 / NM), BIG);
@@ -1611,7 +1662,17 @@ impl App {
             self.release();
         }
         if hit(Key::N) {
-            self.map_side = !self.map_side;
+            // ID, map, height, and again.
+            if self.shows_id() {
+                (self.id_side, self.map_side) = (false, true);
+            } else if self.map_side {
+                self.map_side = false;
+            } else {
+                (self.id_side, self.map_side) = (true, true);
+            }
+        }
+        if hit(Key::R) && self.locked_on() {
+            self.isar_page = !self.isar_page;
         }
         if hit(Key::F1) {
             self.help = !self.help;
@@ -1684,7 +1745,7 @@ impl eframe::App for App {
         if self.view.is_some()
             && let Some((ft, nm)) = self.opt.fighter.take()
         {
-            self.send(Cmd::Fighter(ft * FT, nm * NM));
+            self.send(Cmd::Spawn(ft * FT, nm * NM, self.kind, self.way()));
         }
         if let Some(t) = self.opt.lock
             && !self.locked
@@ -1734,10 +1795,20 @@ impl eframe::App for App {
                 self.waterfall(ui, Rect::from_min_max(pos2(x + gap, low), r.max), dt);
                 return;
             }
+            if self.isar_page && self.locked_on() {
+                self.id_page(ui, r);
+                return;
+            }
             self.b_scope(ui, Rect::from_min_max(r.min, c - vec2(gap, gap)));
             self.range_doppler(ui, Rect::from_min_max(pos2(c.x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
             let side = Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y));
-            if self.map_side { self.map(ui, side) } else { self.height(ui, side) }
+            if self.shows_id() {
+                self.id_panel(ui, side);
+            } else if self.map_side {
+                self.map(ui, side);
+            } else {
+                self.height(ui, side);
+            }
             self.waterfall(ui, Rect::from_min_max(c + vec2(gap, gap), r.max), dt);
         });
         self.keys_window(ui.ctx());

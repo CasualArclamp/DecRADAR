@@ -826,7 +826,7 @@ fn dish_tracks_a_high_fighter() {
                 c.drive = decradar::servo::Drive::of(c.mass_size());
                 let mut e = Engine::new(c, seed);
                 e.world.targets.clear();
-                e.command(Cmd::Fighter(feet * decradar::world::FT, nm * NM));
+                e.command(Cmd::Spawn(feet * decradar::world::FT, nm * NM, decradar::ident::F16, decradar::world::Turn::Hot));
                 let id = e.world.targets[0].id;
                 let find = |e: &Engine| e.world.look(e.world.targets.iter().find(|t| t.id == id).unwrap());
                 // The user follows the fighter with the Tilt control.

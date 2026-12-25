@@ -169,3 +169,25 @@ The PRF is correct for the speeds, and the program does not show the echoes from
 
 The scene is only for SAR and the map. The clutter of the other modes uses the patches in "Clutter".
 The aircraft flies exactly straight, so there is no motion error and no autofocus.
+
+## Type of the target
+
+Each aircraft is a group of points on its 3D model. An edge reflects more than smooth skin, and the body
+hides the points behind it. In a lock, the radar puts two kinds of pulses between the pulses of the track:
+
+- Wideband pulses with a resolution of 0.3 or 0.5 m (less fine in the low bands). They give the range
+  profile. While the target turns, the program adds the pulses with the correct phase for each pixel, and
+  this is the ISAR image. A turn of 2 to 4° in X band gives the same resolution in the two directions.
+- A burst of 2048 pulses at 20.48 kHz. Its spectrum shows the engine lines.
+
+NCTR compares the profile and the lines with the values of all 11 types. It does not use the true type.
+In a test of 66 looks at 10 and 25 nm, 65 gave the correct type and none gave a wrong type.
+
+These points are not as in a real radar:
+
+- The library comes from the same models as the targets, so the result is better than with real aircraft.
+- The number of blades and the engine speeds are approximate values.
+- The program removes the movement of the target exactly. A real radar needs autofocus for that.
+- A target turns with no bank angle.
+- The time for the extra pulses does not make the track weaker.
+- The track itself uses one point with a strength that changes, not the points of the model.
