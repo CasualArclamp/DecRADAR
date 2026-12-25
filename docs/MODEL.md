@@ -106,6 +106,10 @@ filters of its gate. In MPRF and LPRF, an echo must be stronger than the ground 
 On an engine blade line, the Doppler speed does not agree with the change of the range. The radar
 moves the lock when 12 CPIs show a line that is 7 dB stronger and agrees better with the range.
 
+When the lock has no echo, but an echo with the usual strength is near in range at another Doppler, the
+lock was on a wrong line. After 6 CPIs the radar moves the lock to that echo. In MPRF the range rate then
+shows the correct fold of the speed in less than 1 s.
+
 ## Speed in LPRF
 
 In LPRF, the Doppler repeats many times, for example each 15.6 kt in Ka band at 1.9 kHz. The change of
@@ -138,6 +142,10 @@ the beam from the ground when the echo is weak.
 
 The ground straight down also hides echoes. The width of this zone in Hz is larger in the high bands, and
 the PRF selection in a lock uses that width.
+
+In the memory, the angle rate grows as the target comes nearer: a straight flight keeps the product of
+range, range and angle rate constant. With a constant rate, the beam is behind the target after a long
+memory.
 
 ## SAR
 

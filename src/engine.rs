@@ -229,7 +229,7 @@ pub struct Stt {
     /// After HPRF, which measures range poorly: search for the true range.
     find: Option<Find>,
     /// MPRF: sum and number of the last range errors.
-    lag: (f64, u32),
+    lag: (f64, u32, f64),
     /// Closure minus the rate of the measured range, m/s. It is not zero on a wrong line.
     slip: f64,
     /// Move the lock to the echo in this box. The number counts the CPIs without an echo.
@@ -336,7 +336,7 @@ impl Stt {
         let find = (from == Mode::Hprf && matches!(to, Mode::Mprf | Mode::Lprf) && self.locked()).then(Find::default);
         // HPRF and MPRF measure the speed well, and LPRF continues with it.
         let doppler = matches!(from, Mode::Hprf | Mode::Mprf) && self.locked();
-        Self { doppler, off: 0, fit: Fit::default(), wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0), slip: 0.0, pick: None, votes: 0, slow: self.closure, ..self }
+        Self { doppler, off: 0, fit: Fit::default(), wave: None, turns: 0, fresh: 0, fm: ([0.0; 9], 0), find, lag: (0.0, 0, f64::NAN), slip: 0.0, pick: None, votes: 0, slow: self.closure, ..self }
     }
     pub fn locked(&self) -> bool {
         self.good >= 5
@@ -896,7 +896,7 @@ impl Engine {
             turns: 0,
             fm: ([0.0; 9], 0),
             find: None,
-            lag: (0.0, 0),
+            lag: (0.0, 0, f64::NAN),
             slip: 0.0,
             pick: None,
             votes: 0,
@@ -2111,6 +2111,32 @@ impl Engine {
                     }
                 }
             }
+            // No echo at the place of the lock, but an echo with the usual strength is near in
+            // range at another Doppler: the lock was on a wrong line. Go to that echo.
+            let aimed = (miss.0 / self.hw.bw_az).hypot(miss.1 / self.hw.bw_el) < 1.0;
+            if hit.is_none() && strict && aimed && !s.memory && s.coast > 0.25 && mode != Mode::Lprf && !ranging && s.find.is_none() {
+                let mut best: Option<(usize, usize, f32)> = None;
+                for gi in (w.tx..ng).filter(|gi| circ(*gi as f64 - g, ng as f64).abs() <= reach) {
+                    for k in 0..n {
+                        let (f, p) = (circ(k as f64 * bin, w.prf()), power[gi * n + k]);
+                        // 6 dB below the usual level, for the changes of the echo.
+                        if p > 8.0 * usual && f.abs() > notch && best.is_none_or(|b| p > b.2) && !self.altitude_line(&w, cpi.vm, gi as f64, f) {
+                            best = Some((gi, k, p));
+                        }
+                    }
+                }
+                let found = best.map(|(gi, k, _)| self.measure(&w, sp, power, gi, k)).filter(|d| (d.daz / self.hw.bw_az).hypot(d.del / self.hw.bw_el) < 0.8);
+                s.again = match found {
+                    Some(d) if (d.f - s.again.0).abs() < 3.0 * bin => (d.f, d.g, s.again.2 + 1),
+                    Some(d) => (d.f, d.g, 1),
+                    None => (0.0, 0.0, 0),
+                };
+                if s.again.2 >= 6 {
+                    let (f, gate) = (s.again.0, s.again.1);
+                    s.again.2 = 0;
+                    s.pick = Some((Box2 { wave: w, az: s.az, gates: (gate - 3.0, gate + 3.0), doppler: (f - 4.0 * bin, f + 4.0 * bin) }, 0));
+                }
+            }
         }
         // With MTI, a PRF can be blind for the target. Then the rest of the ground is not an echo.
         let hit = hit.filter(|d| mode != Mode::Pulse || !self.ctl.mti || s.good < 40 || f64::from(db(d.p)) > s.level - 12.0);
@@ -2266,18 +2292,24 @@ impl Engine {
             }
             // A wrong speed makes a constant range error. MPRF folds the speed, so correct it by
             // complete folds.
-            if mode == Mode::Mprf && s.fresh > 20 && s.coast == 0.0 {
-                s.lag = (s.lag.0 + e, s.lag.1 + 1);
-                if s.lag.1 == 100 {
+            // Two short measurements must agree: the first one after a new echo is not steady.
+            if mode == Mode::Mprf && s.fresh > 8 && s.coast < 0.5 {
+                s.lag = (s.lag.0 + e, s.lag.1 + 1, s.lag.2);
+                if s.lag.1 == 32 {
                     let fold = w.prf() * self.hw.lambda / 2.0;
-                    let wrong = (s.lag.0 / 100.0 * a / dt / fold).round() * fold;
-                    s.closure -= wrong;
-                    s.slow -= wrong;
-                    s.slip -= wrong;
-                    s.lag = (0.0, 0);
+                    let v = s.lag.0 / 32.0 * a / dt;
+                    let wrong = (v / fold).round() * fold;
+                    if wrong != 0.0 && (v - wrong).abs() < 0.3 * fold && (v - s.lag.2).abs() < 0.3 * fold {
+                        s.closure -= wrong;
+                        s.slow -= wrong;
+                        s.slip -= wrong;
+                        s.lag = (0.0, 0, f64::NAN);
+                    } else {
+                        s.lag = (0.0, 0, v);
+                    }
                 }
             } else {
-                s.lag = (0.0, 0);
+                s.lag = (0.0, 0, f64::NAN);
             }
             // A weak echo gives a poor angle: it has less weight.
             let a = gain(0.15) * f64::from(d.p / (d.p + 25.0));
@@ -2315,6 +2347,13 @@ impl Engine {
             s.narrow &= s.coast < 0.7;
             // Do not follow a noisy rate when there is no echo. Overhead, the flight goes on.
             let k = if s.el > 0.8 { 1.0 } else { (-dt / 0.4).exp() };
+            // A straight flight keeps range x range x angle rate constant: the rate grows when the
+            // target comes nearer. In a long memory, a constant rate puts the beam behind the target.
+            if s.el <= 0.8 && s.good > 40 {
+                let nearer = 1.0 + 2.0 * s.closure * dt / s.range;
+                s.usual.0 *= nearer;
+                s.az_rate *= nearer;
+            }
             s.az_rate = s.usual.0 + (s.az_rate - s.usual.0) * k;
             s.el_rate = s.usual.1 + (s.el_rate - s.usual.1) * k;
             if s.memory {
