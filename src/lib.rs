@@ -1,0 +1,11 @@
+//! DecRADAR: a radar search and track simulator that computes I/Q samples.
+pub mod audio;
+pub mod clutter;
+pub mod dsp;
+pub mod engine;
+pub mod gui;
+pub mod servo;
+pub mod sim;
+pub mod sound;
+pub mod wave;
+pub mod world;

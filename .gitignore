@@ -1,0 +1,10 @@
+/target
+# Portable executable (scripts/build-portable.ps1)
+/exe/
+/out/
+*.wav
+.vscode/
+.idea/
+Thumbs.db
+# Notes for Claude Code sessions: local only
+CLAUDE.md

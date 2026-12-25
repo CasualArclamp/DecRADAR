@@ -1,0 +1,27 @@
+[package]
+name = "decradar"
+description = "Radar search and track simulator with pulse, LPRF, MPRF and HPRF modes, computed from I/Q samples"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+
+[dependencies]
+cpal = "0.18.2"
+hound = "3.5.1"
+rustfft = "6.4"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+# DSP is unusably slow unoptimised.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

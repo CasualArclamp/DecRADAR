@@ -1,0 +1,46 @@
+# The radar model
+
+## Signal
+
+The engine calculates one complex sample for each range gate and each pulse, at the output of the
+matched filter. It does not calculate the transmitted waveform. The receiver is linear, so the
+result is the same, and the calculation is much smaller. These effects are in the samples:
+
+- the radar equation, the antenna pattern and slow target fading;
+- the echo phase from the true range, thus the Doppler shift and its folds;
+- the range folds, and the loss while the transmitter is on (eclipse);
+- lines from the engine blades at the nose and the tail;
+- receiver noise in the sum channel and in the two monopulse channels.
+
+## Clutter
+
+The ground is a set of patches with a delay, a Doppler band and a power. Their sum is a complex
+normal process. The engine adds the patch powers into a folded spectrum and makes the samples from
+it. Main-lobe clutter, sidelobe clutter and the altitude return come from the same patches. The
+ground radar sees the ground to the radio horizon, and hills behind it.
+
+## Modes
+
+| Mode | PRF | CPIs in one dwell | Range | Velocity |
+|---|---|---|---|---|
+| Pulse | 0.46 to 2 kHz | 1 × 32 pulses | Direct | From the range change |
+| LPRF | 0.46 to 2 kHz | 1 × 64 pulses | Direct | From the range change |
+| MPRF | 9.9 to 16.4 kHz | 8 × 64 pulses | 3 of 8 PRFs agree | 3 of 8 PRFs agree |
+| HPRF | 187 to 215 kHz | 3 × 2048 pulses | FM ranging | Direct |
+
+On the 160 nm scale, Pulse has 16 pulses and LPRF has 32. In a lock the engine selects a PRF that
+keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
+
+## Dish
+
+Each axis has a 1.8° motor, a gear and microsteps. The dish is a mass on an elastic gear with a
+resonance at 9 Hz. The controller counts its steps and has no encoder. A motor loses steps when the
+friction and the acceleration need more torque than it has at that speed.
+
+## Limits
+
+- The hardware values are estimates for a typical radar. They are not data of a real type.
+- The own aircraft flies straight. There is no jamming, rain or sea.
+- The compressed pulse has no range sidelobes.
+- The clutter samples of two CPIs are independent. Real ground clutter stays the same for longer.
+- Pulse mode can lose a target in front of strong clutter. This is correct for this mode.
