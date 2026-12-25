@@ -134,6 +134,14 @@ keeps the echo out of the ground.
 
 ## High elevation
 
+The monopulse antenna compares two beams that point half a beam width to each side of the axis. Their
+difference is zero on the axis, has a peak near 0.5 beam widths and falls at the edge of the beam. The
+ratio of difference and sum is a `tanh` curve. The receiver uses a calibration curve to get the angle, so
+noise makes a larger angle error at the edge of the beam than on the axis. In the sidelobes, the ratio
+stays high and does not change its sign, so the radar rejects those echoes.
+
+![Sum and difference patterns](monopulse.png)
+
 The beam pattern and the monopulse angles are angles from the beam axis, not differences of azimuth.
 At 85°, one degree across the beam is 11° of azimuth. The dish then needs a fast azimuth motor to follow
 a target that passes overhead, as a real dish does.
