@@ -38,6 +38,7 @@ Options:
   --looks N          strip map looks, 1 to 4
   --left             SAR looks to the left (the sea)
   --place X,Y        place of the spotlight image, metres east and north of the start
+  --hear             in a lock, the sound of the engine sideband
   --mti              Pulse mode: subtract the last scan from the B-scope
   --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
@@ -159,6 +160,7 @@ fn parse() -> Result<Args, String> {
             }
             "--height" => a.opt.height = true,
             "--keys" => a.opt.keys = true,
+            "--hear" => c.hear = true,
             "--mti" => c.mti = true,
             "--auto-prf" => c.auto_prf = true,
             "--truth" => a.opt.truth = true,

@@ -56,6 +56,20 @@ impl App {
         if ui.interact(s.plot, ui.id().with("id"), Sense::click()).on_hover_text("Show the large ISAR page (R)").clicked() {
             self.isar_page = true;
         }
+        // After the click area of the panel, so that the button is on top.
+        self.hear(ui, right.right_top(), v.id.as_deref());
+    }
+
+    /// The button for the sound of the engine sideband. `at`: its right top corner.
+    fn hear(&mut self, ui: &mut Ui, at: egui::Pos2, id: Option<&Id>) {
+        let Some(id) = id.filter(|i| !i.simple) else { return };
+        let on = self.c.hear;
+        let text = if !on { "Hear" } else if id.zoom.is_none() { "no lines" } else if self.mix.mute { "muted" } else { "Hearing" };
+        let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { TEXT })).fill(if on { SELECT } else { BAR });
+        let r = Rect::from_min_size(at - vec2(72.0, 0.0), vec2(72.0, 22.0));
+        if ui.put(r, b).on_hover_text("Hear the engine sideband, moved to the audio band. The PRF tone stops.").clicked() {
+            self.c.hear = !on;
+        }
     }
 
     /// The large display: ISAR at the left, and NCTR at the right.
@@ -94,6 +108,8 @@ impl App {
             bars(&p, Rect::from_min_size(at + vec2(0.0, 72.0), vec2(s.plot.width() - 24.0, 0.0)), id, n);
         }
         s.border();
+        let corner = s.plot.right_top();
+        self.hear(ui, corner + vec2(-10.0, 8.0), id);
         let s = Scope::new(ui, part(0.42, 0.71), "RANGE PROFILE", "blue: measured · amber: library");
         if let Some(id) = id {
             profile(&s.painter(), s.plot, id);

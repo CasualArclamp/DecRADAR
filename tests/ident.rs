@@ -7,6 +7,11 @@ use std::sync::Arc;
 
 /// Look at one type for some seconds. `aspect`: angle from the nose, `turn`: its change per second.
 fn look(kind: usize, nm: f64, aspect: f64, turn: f64, secs: f64, seed: u64) -> Arc<Id> {
+    watch(kind, nm, aspect, turn, secs, seed).0
+}
+
+/// The same, with the identifier and the number of the target.
+fn watch(kind: usize, nm: f64, aspect: f64, turn: f64, secs: f64, seed: u64) -> (Arc<Id>, Ident, u32) {
     let hw = Hardware::new(Platform::Airborne, &Antenna::of(Platform::Airborne), true);
     let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
     w.targets.clear();
@@ -24,7 +29,36 @@ fn look(kind: usize, nm: f64, aspect: f64, turn: f64, secs: f64, seed: u64) -> A
         let air = hw.air(w.own[2], t.pos[2], l.range);
         id.step(now, dt * (0.9 + 0.2 * f64::from(rng.f32())), &t, &l, &hw, air, true);
     }
-    id.id.clone().expect("a result")
+    (id.id.clone().expect("a result"), id, t.id)
+}
+
+/// The sideband sound has the engine lines of the target, and little between them.
+#[test]
+fn sideband_sound_has_the_engine_lines() {
+    use decradar::ident::BURST_PRF;
+    for name in ["F-16", "747", "C-130"] {
+        let kind = decradar::ident::find(name).unwrap();
+        let (id, mut radar, n) = watch(kind, 8.0, 10.0, 0.0, 4.0, 3);
+        let (lo, hi) = id.zoom.expect("a sideband");
+        let (mut iq, mut time) = (vec![], 0.0);
+        for i in 0..70 {
+            let dt = 0.013 + 0.001 * f64::from(i % 5);
+            time += dt;
+            iq.extend(radar.sideband(dt, kind, n).expect("a sound").iq);
+        }
+        assert!((iq.len() as f64 / BURST_PRF - time).abs() < 1e-3, "the sound has the length of the CPIs");
+        let iq = &iq[4000..];
+        let level = |f: f64| {
+            let s: rustfft::num_complex::Complex<f64> = iq.iter().enumerate().map(|(i, v)| rustfft::num_complex::Complex::new(f64::from(v.re), f64::from(v.im)) * rustfft::num_complex::Complex::from_polar(1.0, -std::f64::consts::TAU * (f * i as f64 / BURST_PRF).fract())).sum();
+            s.norm_sqr() / iq.len() as f64
+        };
+        let near = |f: f64| (-20..=20).map(|d| level(f - (lo + hi) / 2.0 + f64::from(d))).fold(0.0, f64::max);
+        let inside: Vec<f64> = id.marks.iter().copied().filter(|m| *m > lo && *m < hi).collect();
+        let on = inside.iter().map(|m| near(*m)).fold(0.0, f64::max);
+        let gap = inside.windows(2).map(|w| near((w[0] + w[1]) / 2.0)).fold(0.0, f64::max);
+        println!("{name}: {lo:.0} to {hi:.0} Hz, {} lines, {:.0} dB above the gaps", inside.len(), 10.0 * (on / gap).log10());
+        assert!(on > 10.0 * gap, "{name}");
+    }
 }
 
 #[test]

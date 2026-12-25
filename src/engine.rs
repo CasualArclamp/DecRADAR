@@ -43,6 +43,8 @@ pub struct Controls {
     pub velocity: bool,
     /// After the lock, select HPRF, MPRF or LPRF for the target.
     pub auto_prf: bool,
+    /// In a lock, the sound is the engine sideband of the target.
+    pub hear: bool,
     /// Pulse mode: subtract the last scan from the video of the B-scope.
     pub mti: bool,
     /// Platform altitude (ft) and speed (kt), airborne only.
@@ -72,13 +74,22 @@ impl Controls {
     }
 }
 
+/// The largest angle between the airborne antenna and the nose, degrees. A 360 degree scan has a
+/// rotating antenna, with no limit.
+pub const GIMBAL: f64 = 70.0;
+
 impl Controls {
-    /// How far the middle of the scan can move, degrees. An airborne antenna turns to 70 degrees.
+    /// True if the airborne antenna cannot turn to this direction (radians).
+    pub fn past_gimbal(&self, az: f64, el: f64) -> bool {
+        self.platform == Platform::Airborne && self.scan < 180.0 && (az.cos() * el.cos()).acos() > GIMBAL.to_radians()
+    }
+
+    /// How far the middle of the scan can move, degrees. An airborne antenna turns to `GIMBAL`.
     pub fn centre_limit(&self) -> f64 {
         if self.scan >= 180.0 {
             0.0
         } else if self.platform == Platform::Airborne {
-            (70.0 - self.scan).max(0.0)
+            (GIMBAL - self.scan).max(0.0)
         } else {
             180.0
         }
@@ -111,6 +122,7 @@ impl Default for Controls {
             velocity: false,
             auto_prf: false,
             mti: false,
+            hear: false,
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
@@ -477,6 +489,22 @@ impl Map {
     }
 }
 
+/// Join two CPIs with different PRFs. A true echo has the same range in the two. An echo from
+/// beyond the PRF interval is in one of them only, and the lower level removes it.
+fn join(a: &Cpi, b: &Cpi) -> (Cpi, Vec<f32>) {
+    let (n, m) = (a.wave.pulses, b.wave.pulses);
+    let ng = a.wave.gates.min(b.wave.gates);
+    let ch = std::array::from_fn(|c| (0..ng).flat_map(|g| a.ch[c][g * n..(g + 1) * n].iter().chain(&b.ch[c][g * m..(g + 1) * m])).copied().collect());
+    let level = |x: &[C32]| x.iter().map(|v| v.norm_sqr()).sum::<f32>() / x.len() as f32;
+    let power = (0..ng)
+        .map(|g| {
+            let (p, q) = (level(&a.ch[0][g * n..(g + 1) * n]), level(&b.ch[0][g * m..(g + 1) * m]));
+            if p.max(q) > 1.7 * p.min(q) { p.min(q) } else { (p + q) / 2.0 }
+        })
+        .collect();
+    (Cpi { wave: Wave { gates: ng, pulses: n + m, ..a.wave }, ch, ..*b }, power)
+}
+
 struct Dwell {
     waves: Vec<Wave>,
     next: usize,
@@ -543,6 +571,8 @@ pub struct Engine {
     frame_start: f64,
     frame_s: f64,
     dwell: Option<Dwell>,
+    /// The first of the two CPIs of a Pulse scan.
+    first: Option<Cpi>,
     pub stt: Option<Stt>,
     pub tracks: Vec<Track>,
     next_track: u32,
@@ -603,6 +633,7 @@ impl Engine {
             frame_start: 0.0,
             frame_s: 5.0,
             dwell: None,
+            first: None,
             stt: None,
             tracks: vec![],
             next_track: 1,
@@ -748,8 +779,12 @@ impl Engine {
             Cmd::Hold(az, range) => {
                 self.cursor = (az, range);
                 let s = self.stt_new(range, self.still(az), az, self.scan_el());
-                self.start_stt(Stt { hold: true, ..s });
-                self.say("HOLD");
+                if !self.ctl.past_gimbal(s.az, s.el) {
+                    self.start_stt(Stt { hold: true, ..s });
+                    self.say("HOLD");
+                } else {
+                    self.say("GIMBAL LIMIT");
+                }
             }
             Cmd::LockBest => {
                 let own = self.world.own;
@@ -917,6 +952,9 @@ impl Engine {
     }
 
     fn start_stt(&mut self, s: Stt) {
+        if self.ctl.past_gimbal(s.az, s.el) {
+            return self.say("GIMBAL LIMIT");
+        }
         self.stt = Some(s);
         self.errors.clear();
         self.dwell = None;
@@ -1046,20 +1084,41 @@ impl Engine {
     }
 
     /// CFAR detection on the Doppler map (or on the mean power, for the pulse mode).
-    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64) -> Vec<Det> {
+    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 3], power: &[f32], notch: f64, az: f64) -> Vec<Det> {
         let w = &cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let mut out = vec![];
         if self.mode() == Mode::Pulse {
             let max = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng - 12);
+            let (now, still) = (self.world.time, self.still(az));
+            // Fewer pulses give a noise with higher peaks.
+            let least = 1.0 + 4.2 / (n as f32).sqrt();
+            let no_hills = self.ctl.platform == Platform::Airborne || self.scan_el() > self.hw.bw_el + 0.05;
+            // An aircraft radar gets a strong echo from the ground straight down.
+            let down = (self.ctl.platform == Platform::Airborne).then_some(self.world.own[2]);
             for g in w.tx + 1..max {
                 let p = power[g];
-                if p < 1.6 || p < power[g - 1] || p <= power[g + 1] {
+                if p < least || p < power[g - 1] || p <= power[g + 1] {
                     continue;
                 }
                 let lag = (3..11).map(|k| power[g.saturating_sub(k).max(w.tx)]).sum::<f32>() / 8.0;
                 let lead = (3..11).map(|k| power[g + k]).sum::<f32>() / 8.0;
-                if p > 1.8 * lag.max(lead) {
+                let r = (g as f64 + 0.5) * w.gate_m();
+                if r < NM || down.is_some_and(|h| r > h - 300.0 && r < h + 1000.0) {
+                    continue;
+                }
+                // The ground gives echoes at all times, so an aircraft must be stronger than the
+                // last scan at this place. The mean noise is 1, and its peaks in the map are
+                // about 1.5. Without a last scan, it must be much stronger than the gates around it.
+                // The hills are strong for a ground radar: there, only noise can be around it.
+                let new = match self.map.before(self.bar, az, r, still, now, self.frame_s, 3.0 * self.frame_s) {
+                    Some(m) => p - 1.0 > 10.0 * (m - 1.35).max(0.15),
+                    None => (down.is_some() || lag.max(lead) < 1.3) && p > 12.0 * (lag.max(lead) - 0.85),
+                };
+                // An aircraft with little motion between two scans looks like ground in the map. When
+                // the beam has no hills in it, an echo far above the gates around it is an aircraft.
+                let alone = no_hills && p > 15.0 * lag.max(lead).max(0.6);
+                if (new || alone) && p > 1.8 * lag.max(lead) {
                     let (mut a, mut e, mut s) = (C32::default(), C32::default(), 0.0);
                     for i in g * n..(g + 1) * n {
                         let c = cpi.ch[0][i].conj();
@@ -1320,9 +1379,31 @@ impl Engine {
             let curves = (2.0 * self.notch(true_az, &wave) * wave.duration()).ceil() as usize + 1;
             cancel(&mut cpi, curves.clamp(3, wave.pulses / 3));
         }
+        // A scan in Pulse mode joins the two PRFs of one beam position.
+        let (mut wave, mut index, mut joined) = (wave, index, None);
+        if self.stt.is_none() && self.mode() == Mode::Pulse {
+            let Some(first) = self.first.take().filter(|_| index == 1) else {
+                self.first = Some(cpi);
+                let d = self.dwell.as_mut().unwrap();
+                d.beams.push((az, el));
+                d.next += 1;
+                self.add_rows();
+                return;
+            };
+            let power;
+            (cpi, power) = join(&first, &cpi);
+            (wave, index, joined) = (cpi.wave, 0, Some(power));
+            let b = &mut self.dwell.as_mut().unwrap().beams[0];
+            (az, el) = (wrap(b.0 + 0.5 * wrap(az - b.0)), 0.5 * (b.1 + el));
+            *b = (az, el);
+        } else {
+            self.first = None;
+        }
         let sp = self.spectra(&cpi);
         let (ng, n) = (wave.gates, wave.pulses);
-        let power: Vec<f32> = if self.mode() == Mode::Pulse {
+        let power: Vec<f32> = if let Some(p) = joined {
+            p
+        } else if self.mode() == Mode::Pulse {
             cpi.ch[0].chunks_exact(n).map(|r| r.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32).collect()
         } else {
             sp[0].iter().map(|v| v.norm_sqr()).collect()
@@ -1350,7 +1431,7 @@ impl Engine {
                     }
                     self.map.write(self.bar, az, spread(self.hw.bw_az, el), &power, wave.gate_m(), self.world.time, self.frame_s);
                 }
-                let dets = self.detect(&cpi, &sp, &power, notch);
+                let dets = self.detect(&cpi, &sp, &power, notch, az);
                 self.dets = dets.len();
                 let d = self.dwell.as_mut().unwrap();
                 d.dets.push(dets);
@@ -1385,6 +1466,13 @@ impl Engine {
         if let Some((t, l, _)) = hit {
             let air = self.hw.air(self.world.own[2], t.pos[2], l.range);
             self.ident.step(now, dt, &t, &l, &self.hw, air, self.mode() != Mode::Pulse);
+            if self.ctl.hear && let Some(e) = self.ident.sideband(dt, t.kind, t.id) {
+                self.echo = Some(e);
+                // The warning receiver would cover this weak sound.
+                if let Some(t) = &mut self.tone {
+                    t.level = 0.0;
+                }
+            }
         } else if on.is_some() || self.stt.is_none_or(|s| s.hold) {
             // The lock is on something else. A memory track keeps the last result.
             self.ident.stop();
@@ -1728,7 +1816,13 @@ impl Engine {
         };
         let plots: Vec<Plot> = plots.iter().filter(|p| !blade(p)).copied().collect();
         let same_pass = (0.35 * self.frame_s).min(1.0);
-        for p in plots {
+        // An aircraft radar gets a strong echo from the ground straight down. It has no closure.
+        let down = (self.ctl.platform == Platform::Airborne).then_some(self.world.own[2]);
+        let altitude = |p: &Plot| {
+            let still = p.closure.is_some_and(|c| c.abs() < 80.0);
+            still && p.range.zip(down).is_some_and(|(r, h)| r > h - 300.0 && r < h + 1000.0)
+        };
+        for p in plots.into_iter().filter(|p| !altitude(p)) {
             // The same target in the next beam position: one plot, not two.
             let twin = self.plots.iter().rposition(|q| {
                 let near = |a: Option<f64>, b: Option<f64>, most: f64| match (a, b) {
@@ -1749,26 +1843,9 @@ impl Engine {
                 self.plots.pop_front();
             }
             // Nearer than one mile there is only clutter from the edge of the pulse.
-            let Some(r) = p.range.filter(|r| *r > NM) else {
-                if self.mode() == Mode::Pulse && self.ctl.mti {
-                    self.plots.pop_back();
-                }
-                continue;
-            };
+            let Some(r) = p.range.filter(|r| *r > NM) else { continue };
             let pos = self.world.place(r, p.az, p.el);
             let dir: [f64; 3] = std::array::from_fn(|i| (pos[i] - self.world.own[i]) / r);
-            // Not much stronger than the last scan at this place: the ground, and no track.
-            if self.mode() == Mode::Pulse {
-                // The mean noise is 1, and its peaks in the map are about 1.5.
-                let level = 10f32.powf(p.snr_db / 10.0);
-                let last = self.map.before(self.bar, p.az, r, self.still(p.az), now, self.frame_s, 3.0 * self.frame_s);
-                if last.is_none_or(|m| level - 1.0 < 10.0 * (m - 1.35)) {
-                    if last.is_some() && self.ctl.mti {
-                        self.plots.pop_back();
-                    }
-                    continue;
-                }
-            }
             let own = self.world.own_speed * dir[1];
             // Radial speed over the ground, away from the radar.
             let radial = p.closure.map(|c| own - c);
@@ -1790,6 +1867,11 @@ impl Engine {
                     let [x, c, v] = t.var;
                     150.0 + 4.0 * (x + 2.0 * dt * c + dt * dt * v + TURN * dt.powi(3) / 3.0 + noise).sqrt()
                 };
+                // The range is exact and the angle is not, so a Pulse plot must agree in range.
+                let agree = agree && (self.mode() != Mode::Pulse || {
+                    let along: f64 = (0..3).map(|k| (t.pos[k] + t.vel[k] * dt - pos[k]) * dir[k]).sum();
+                    along.abs() < if t.hits < 2 { 200.0 + 700.0 * dt } else { 250.0 + 12.0 * dt * dt }
+                });
                 if q < gate && agree && best.is_none_or(|b| q < b.0) {
                     best = Some((q, i));
                 }
@@ -1996,6 +2078,10 @@ impl Engine {
         let dt = w.duration();
         let mode = self.mode();
         s.wave = Some(w);
+        if self.ctl.past_gimbal(s.az, s.el) {
+            self.say("LOCK LOST AT GIMBAL LIMIT");
+            return None;
+        }
         if let Some((b, tries)) = s.pick {
             return Some(self.take(s, b, tries, cpi, sp, power, notch, beam));
         }

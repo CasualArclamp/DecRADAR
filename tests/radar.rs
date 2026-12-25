@@ -216,7 +216,7 @@ fn pulse_has_few_false_tracks() {
         let near = |t: &decradar::engine::Track| e.world.targets.iter().any(|x| (x.pos[0] - t.pos[0]).hypot(x.pos[1] - t.pos[1]) < 3000.0);
         let (good, all) = (e.tracks.iter().filter(|t| t.firm() && near(t)).count(), e.tracks.iter().filter(|t| t.firm()).count());
         println!("seed {seed}: {all} firm tracks, {good} on targets");
-        assert!(all - good < 12);
+        assert!(all - good < 3);
         found += good.min(1);
     }
     assert!(found >= 2, "{found}");
@@ -225,6 +225,56 @@ fn pulse_has_few_false_tracks() {
     e.command(Cmd::Lock(l.az, l.range));
     run(&mut e, 6.0);
     println!("lock {:?}", e.stt.map(|s| (s.closure, s.snr_db, e.nearest(&s).map(|t| t.id))));
+}
+
+/// An aircraft radar in Pulse mode sees much ground. It makes no contacts from it.
+#[test]
+fn pulse_airborne_has_no_false_contacts() {
+    let one = |seed: u64| {
+        let c = Controls { mode: Mode::Pulse, scan: 60.0, bars: 2, ..Default::default() };
+        let mut e = Engine::new(c, seed);
+        let own = e.world.own;
+        for t in &mut e.world.targets {
+            for i in 0..2 {
+                t.pos[i] = own[i] + 0.55 * (t.pos[i] - own[i]);
+            }
+        }
+        run(&mut e, 25.0);
+        let near = |t: &decradar::engine::Track| {
+            let dt = e.world.time - t.last;
+            e.world.targets.iter().any(|x| (x.pos[0] - t.pos[0] - t.vel[0] * dt).hypot(x.pos[1] - t.pos[1] - t.vel[1] * dt) < 3000.0)
+        };
+        let firm: Vec<_> = e.tracks.iter().filter(|t| t.firm()).collect();
+        let good = firm.iter().filter(|t| near(t)).count();
+        println!("seed {seed}: {good} true, {} false, {} plots", firm.len() - good, e.view(0.0).plots.len());
+        (good, firm.len() - good, e.view(0.0).plots.len())
+    };
+    let all: Vec<_> = std::thread::scope(|s| (0..4).map(|n| s.spawn(move || one(n))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+    assert!(all.iter().map(|x| x.0).sum::<usize>() >= 6, "true tracks");
+    assert!(all.iter().map(|x| x.1).sum::<usize>() <= 1, "false tracks");
+    assert!(all.iter().all(|x| x.2 < 40), "plots");
+}
+
+/// The nose antenna cannot follow a target to the side of the aircraft. A rotating antenna can.
+#[test]
+fn lock_stops_at_the_gimbal_limit() {
+    for (scan, held) in [(60.0, false), (180.0, true)] {
+        let mut e = Engine::new(Controls { mode: Mode::Hprf, scan, bars: 1, ..Default::default() }, 3);
+        let own = e.world.own;
+        let t = &mut e.world.targets[0];
+        t.pos = [own[0] + 9.0 * NM, own[1] + 6.0 * NM, own[2]];
+        e.world.targets.truncate(1);
+        let l = e.world.look(&e.world.targets[0]);
+        let s = decradar::engine::Cmd::Hold(l.az, l.range);
+        e.command(s);
+        run(&mut e, 1.0);
+        assert!(e.stt.is_some(), "the antenna turns to {:.0} degrees", l.az.to_degrees());
+        e.command(Cmd::Hold(100f64.to_radians(), 9.0 * NM));
+        run(&mut e, 0.5);
+        assert_eq!(e.stt.is_some_and(|s| s.az > 1.5), held, "scan {scan}");
+    }
+    let c = Controls::default();
+    assert!(!c.past_gimbal(1.2, 0.0) && c.past_gimbal(1.0, 1.0) && c.past_gimbal(-3.0, 0.0));
 }
 
 /// A held place does not move, and the dish points at it.

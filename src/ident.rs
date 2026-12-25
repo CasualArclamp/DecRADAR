@@ -265,6 +265,11 @@ fn bands(t: &Type, pace: f64, peaks: &[(f64, f32)]) -> Marks {
     }
 }
 
+/// Each pilot uses a different engine speed.
+fn pace(id: u32) -> f64 {
+    0.97 + 0.06 * (f64::from(id) * 0.618).fract()
+}
+
 /// How well the radar sees the blades: 0 to 1.
 fn blades(t: &Type, aspect: f64) -> f64 {
     if t.power == Power::Jet { ((aspect.cos().abs() - 0.35) / 0.55).clamp(0.0, 1.0) } else { 1.0 }
@@ -346,6 +351,13 @@ pub struct Ident {
     weight: f32,
     spectrum: Vec<f32>,
     bursts: u32,
+    /// The sideband sound: body level and engine view of the last burst, phases of the lines,
+    /// filter, level, and the part of a pulse that is left.
+    heard: (f64, f64),
+    turns: Vec<C32>,
+    filter: crate::sound::BandPass,
+    loud: f32,
+    left: f64,
     next: [f64; 3],
     score: Vec<f64>,
     looks: f64,
@@ -369,6 +381,11 @@ impl Ident {
             weight: 0.0,
             spectrum: vec![],
             bursts: 0,
+            heard: (0.0, 0.0),
+            turns: vec![],
+            filter: Default::default(),
+            loud: 0.0,
+            left: 0.0,
             next: [0.0; 3],
             score: vec![],
             looks: 0.0,
@@ -396,6 +413,8 @@ impl Ident {
         self.weight = 0.0;
         self.spectrum = vec![];
         self.bursts = 0;
+        self.turns.clear();
+        self.loud = 0.0;
         self.next = [now + 0.3, now, now + 0.4];
         self.score = vec![0.0; TYPES.len()];
         self.looks = 0.0;
@@ -483,10 +502,10 @@ impl Ident {
     /// The samples of one burst, and their spectrum. `snr`: energy of the body in the burst.
     fn burst(&mut self, ty: &Type, t: &Target, aspect: f64, snr: f64) {
         let look = blades(ty, aspect);
-        // Each pilot uses a different engine speed.
-        let pace = 0.97 + 0.06 * (f64::from(t.id) * 0.618).fract();
+        let pace = pace(t.id);
         let mut x: Vec<C32> = (0..BURST).map(|_| self.rng.cn()).collect();
         let body = (snr / BURST as f64).sqrt();
+        self.heard = (body, look);
         x.iter_mut().for_each(|v| *v += C32::new(body as f32, 0.0));
         for (f, level) in lines(ty, pace) {
             for side in [-1.0, 1.0] {
@@ -512,6 +531,44 @@ impl Ident {
             self.spectrum = p;
         }
         self.bursts += 1;
+    }
+
+    /// The sound of the marked sideband: the samples of a continuous burst with the same engine
+    /// lines and noise as in `burst`, and a filter that keeps only the sideband. A notch removes the
+    /// body line, so it is not made here. None: no lines found.
+    pub fn sideband(&mut self, dt: f64, kind: usize, id: u32) -> Option<crate::sound::Echo> {
+        let (lo, hi) = self.id.as_ref()?.zoom.filter(|_| !self.spectrum.is_empty())?;
+        let want = dt * BURST_PRF + self.left;
+        let n = want as usize;
+        self.left = want - n as f64;
+        if n == 0 {
+            return None;
+        }
+        let (body, look) = self.heard;
+        let mut x: Vec<C32> = (0..n).map(|_| self.rng.cn()).collect();
+        let list = lines(&TYPES[kind], pace(id));
+        if self.turns.len() != 2 * list.len() {
+            self.turns = (0..2 * list.len()).map(|_| C32::from_polar(1.0, self.rng.f32() * TAU as f32)).collect();
+        }
+        for (i, z) in self.turns.iter_mut().enumerate() {
+            let (f, level) = list[i / 2];
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            let a = (body * look * 10f64.powf((level - if side < 0.0 { 2.0 } else { 0.0 }) / 20.0)) as f32;
+            let turn = C32::from_polar(1.0, (TAU * side * f / BURST_PRF % TAU) as f32);
+            for v in &mut x {
+                *v += *z * a;
+                *z *= turn;
+            }
+            *z /= z.norm();
+        }
+        let half = (hi - lo) / 2.0;
+        self.filter.run(&mut x, (lo + hi) / 2.0 / BURST_PRF, half / BURST_PRF);
+        // A steady level: the sideband is much weaker than the body echo.
+        let p = x.iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32;
+        self.loud = if self.loud == 0.0 { p } else { self.loud + (p - self.loud) * (dt / 0.3).min(1.0) as f32 };
+        let k = 1.5 / self.loud.max(1e-12).sqrt();
+        x.iter_mut().for_each(|v| *v *= k);
+        Some(crate::sound::Echo { iq: x, prf: BURST_PRF, shift: Some(0.0), pitch: 250.0 + half })
     }
 
     /// The expected power in each cell for a type.

@@ -87,7 +87,14 @@ pub fn dwell(mode: Mode, scale_nm: f64, turn: usize) -> Vec<Wave> {
         vec![Wave { gates, tg: 1e-6, tx, pulses, ramp: 0.0 }]
     };
     match mode {
-        Mode::Pulse => low(4, if scale_nm > 80.0 { 16 } else { 32 }),
+        Mode::Pulse => {
+            // Two PRFs. Ground beyond the range scale folds into the first one, but the pulse
+            // interval of the second one is longer than the range of all ground echoes.
+            let gates = (2.0 * scale_nm * NM * 1.08 / C * 1e6).max(500.0) as usize;
+            let (a, b) = if scale_nm > 80.0 { (8, 6) } else if scale_nm > 40.0 { (16, 12) } else { (12, 8) };
+            let wave = |gates, pulses| Wave { gates, tg: 1e-6, tx: 4, pulses, ramp: 0.0 };
+            vec![wave(gates, a), wave((gates * 4 / 3).max(1500), b)]
+        }
         Mode::Lprf => low(10, if scale_nm > 80.0 { 32 } else { 64 }),
         Mode::Mprf => MPRF_GATES.iter().map(|&gates| Wave { gates, tg: 1e-6, tx: 7, pulses: 64, ramp: 0.0 }).collect(),
         Mode::Hprf => {
@@ -124,7 +131,8 @@ pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: O
     };
     match mode {
         Mode::Pulse | Mode::Lprf => {
-            let mut w = dwell(mode, scale_nm, 0)[0];
+            // The last PRF of a Pulse dwell has no folded ground.
+            let mut w = *dwell(mode, scale_nm, 0).last().unwrap();
             w.pulses = 32;
             if mode == Mode::Lprf {
                 // More pulses make narrow lines and a narrow notch.
