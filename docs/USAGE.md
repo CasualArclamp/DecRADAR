@@ -12,6 +12,7 @@ The program starts with this screen. Click a dish, or build your own:
 | `Carrier` | The frequency in the band. A higher frequency makes a narrower beam |
 | `Type` | `Dish`, `Cassegrain` (more gain, higher sidelobes) or `Flat` (low sidelobes) |
 | `Diameter` | Beam width and gain. A large dish is heavy, so it turns slowly |
+| `TX power` | Peak power of the transmitter. 16 times the power doubles the range. The ground echoes also become stronger |
 | `Feed` | `Wide search`: a search beam that is five times as high. `Pencil`: the narrow beam also in search |
 
 Two antennas are on one mount and point in the same direction. The lock starts with the SRC antenna.
@@ -158,8 +159,10 @@ In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in
 - The part at the right is one group, cut out and made wide. Its thin lines show where the type must have
   lines.
 - `RANGE PROFILE` shows the echo along the aircraft. Blue is the measurement, and amber is the library.
-- ISAR makes an image of the target, but only while the radar sees it turn. A target that flies to the radar
-  gives no image. To get one, use `Beam` or `Cold` in the `Target` tab, or the scenario `Beam turns`.
+- ISAR makes an image of the target when its view angle changes. The target turns, or it flies across while
+  you fly straight. A slow change needs more time: 10 to 30 seconds for a target far away. The image becomes
+  sharper until the angle is complete. A target that flies directly to the radar gives no image. To get one,
+  use `Beam` or `Cold` in the `Target` tab, or the scenario `Beam turns`.
 - Click the ID display or push `R` for the large page. A click, `R` or `Esc` goes back to the scopes.
 - The amber arrow at the edge of the image shows the direction of the nose.
 - `Hear` plays the sideband that has the box at the right. The radar moves it to the audio band, and
@@ -238,7 +241,7 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 ## Command line
 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
-`--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`
+`--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`, `--power`
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 `--sar strip`, `spot`, `dbs` or `gmti` starts a ground map, with `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.

@@ -338,12 +338,18 @@ struct Pulse {
 }
 
 /// The state for one locked target.
+/// The oldest pulse in an ISAR image, seconds. A target far away needs a long time to show another side.
+const IMAGE_TIME: f64 = 45.0;
+
 pub struct Ident {
     target: Option<u32>,
     lambda: f64,
     cells: Cells,
     pulses: VecDeque<Pulse>,
+    /// Angle and time of the last pulse of the image, and the time of the last CPI.
     phi: f64,
+    told: f64,
+    seen: f64,
     /// Error of the aspect that the track gives.
     error: f64,
     visible: (f64, usize, Vec<Part>),
@@ -375,6 +381,8 @@ impl Ident {
             cells: Cells { res: 0.5, dr: 0.3, n: 300 },
             pulses: VecDeque::new(),
             phi: 0.0,
+            told: 0.0,
+            seen: 0.0,
             error: 0.0,
             visible: (9.0, 0, vec![]),
             mean: vec![],
@@ -406,7 +414,7 @@ impl Ident {
         self.lambda = hw.lambda;
         self.cells = Cells::new(hw.lambda, false);
         self.pulses.clear();
-        self.phi = phi;
+        (self.phi, self.told, self.seen) = (phi, now, now);
         self.error = f64::from(self.rng.cn().re) * 0.03;
         self.visible = (9.0, 0, vec![]);
         self.mean = vec![0.0; self.cells.n];
@@ -463,7 +471,13 @@ impl Ident {
         // ISAR: one pulse for each small step of the angle.
         if coherent {
             let step = hw.lambda / (2.0 * cells.width());
-            let last = self.pulses.back().map_or(self.phi, |p| p.phi);
+            // After a break, the radar does not know how the target turned.
+            if now - self.seen > 0.5 {
+                self.pulses.clear();
+                (self.phi, self.told) = (phi, now);
+            }
+            // From the last pulse of the image, not from the last CPI: a slow turn also adds up.
+            let last = self.phi;
             let go = wrap(phi - last);
             if self.pulses.len() > 1 && go * wrap(last - self.pulses[0].phi) < 0.0 {
                 // The target turns back: start again.
@@ -472,11 +486,15 @@ impl Ident {
             let n = ((go.abs() / step) as usize).min(300);
             for i in 1..=n {
                 let a = last + go.signum() * step * i as f64;
-                let c = profile(&mut self.rng, &self.visible.2, a, hw.lambda, dt.max(0.2 * dt * n as f64) / n as f64);
+                // The radar adds all echoes since the last pulse of the image.
+                let c = profile(&mut self.rng, &self.visible.2, a, hw.lambda, (now - self.told).max(dt) / n as f64);
                 self.pulses.push_back(Pulse { phi: a, el: l.el, time: now, cells: c });
             }
+            if n > 0 {
+                (self.phi, self.told) = (wrap(last + go.signum() * step * n as f64), now);
+            }
             let most = (self.need() / step) as usize;
-            while self.pulses.len() > most || self.pulses.front().is_some_and(|p| now - p.time > 8.0) {
+            while self.pulses.len() > most || self.pulses.front().is_some_and(|p| now - p.time > IMAGE_TIME) {
                 self.pulses.pop_front();
             }
             if now >= self.next[1] {
@@ -485,9 +503,10 @@ impl Ident {
             }
         } else {
             self.pulses.clear();
+            (self.phi, self.told) = (phi, now);
             self.spectrum.clear();
         }
-        self.phi = phi;
+        self.seen = now;
         if now >= self.next[0] {
             self.next[0] = now + 0.3;
             self.decide(now, phi, l, coherent);
@@ -645,7 +664,7 @@ impl Ident {
         };
         let had = self.id.as_ref().and_then(|i| i.image.clone().map(|m| (m, i.image_time)));
         let turned = self.pulses.back().zip(self.pulses.front()).map_or(0.0, |(a, b)| wrap(a.phi - b.phi).abs());
-        let image = if now >= self.next[2] && self.pulses.len() >= 24 {
+        let image = if now >= self.next[2] && self.pulses.len() >= 24 && now - self.told < 2.0 {
             self.next[2] = now + 0.45;
             // A short turn after a good image does not replace it.
             let new = self.image();

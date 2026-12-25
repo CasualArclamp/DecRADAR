@@ -268,6 +268,25 @@ fn slide(ui: &mut Ui, label: &str, v: &mut f64, r: std::ops::RangeInclusive<f64>
     });
 }
 
+/// A power with its unit, for example `60 kW`.
+fn watts(w: f64) -> String {
+    let (v, unit) = if w >= 0.9995e6 { (w / 1e6, "MW") } else if w >= 999.5 { (w / 1e3, "kW") } else { (w, "W") };
+    if v < 9.95 { format!("{v:.1} {unit}") } else { format!("{v:.0} {unit}") }
+}
+
+/// `60 kW`, `1.2 MW` or `500 W`. A number with no unit is in kilowatts.
+fn parse_watts(s: &str) -> Option<f64> {
+    let s = s.trim().to_lowercase();
+    let n = s.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ');
+    let k = match s[n.len()..].trim() {
+        "w" => 1.0,
+        "mw" | "m" => 1e6,
+        "" | "kw" | "k" => 1e3,
+        _ => return None,
+    };
+    n.parse::<f64>().ok().map(|v| v * k)
+}
+
 fn level(ui: &mut Ui, label: &str, v: &mut f32) {
     let mut x = f64::from(*v);
     slide(ui, label, &mut x, 0.0..=1.0, 0.01, "");
@@ -497,7 +516,7 @@ impl App {
         }
         if self.select {
             // A range scale that shows the first targets, which start at 45 nm or nearer.
-            let nm = 48.0 * World::near(p, Hardware::new(p, &a, false).reach());
+            let nm = 48.0 * World::near(p, Hardware::new(p, &a.usual(), false).reach());
             self.c.scale = if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 };
         }
         let before = if self.c.platform == p { self.c.mass_size() } else { 0.0 };
@@ -537,6 +556,29 @@ impl App {
         a = a.fit(p);
         let (lo, hi) = a.limits(p);
         slide(ui, "Diameter", &mut a.size, lo..=hi, 0.05, " m");
+        let usual = a.usual_w(p);
+        ui.horizontal(|ui| {
+            tag(ui, "TX power");
+            let mut w = a.power * usual;
+            let s = egui::Slider::new(&mut w, usual * Antenna::POWER.0..=usual * Antenna::POWER.1).logarithmic(true);
+            let s = s.custom_formatter(|v, _| watts(v)).custom_parser(parse_watts);
+            if ui.add(s).on_hover_text("Peak power of the transmitter. 16 times the power doubles the range.").changed() {
+                a.power = w / usual;
+            }
+            if self.select && a.power != 1.0 && ui.small_button("usual").clicked() {
+                a.power = 1.0;
+            }
+        });
+        if !self.select {
+            ui.horizontal(|ui| {
+                tag(ui, "");
+                let nm = Hardware::new(p, &a, self.edit_track).reach() / NM;
+                ui.label(RichText::new(format!("5 m² target to {nm:.0} nm")).color(MUTED).small());
+                if a.power != 1.0 && ui.small_button("usual").clicked() {
+                    a.power = 1.0;
+                }
+            });
+        }
         if p == Platform::Ground && !self.edit_track {
             choice(ui, "Feed", &mut a.feed, &[(Feed::Wide, "Wide search"), (Feed::Pencil, "Pencil")]);
         }
@@ -576,7 +618,7 @@ impl App {
                 }
             }
             if resp.clicked() || resp.double_clicked() {
-                let a = Antenna { feed: self.c.antenna.feed, ..Antenna::new(p, band, size) };
+                let a = Antenna { feed: self.c.antenna.feed, power: self.c.antenna.power, ..Antenna::new(p, band, size) };
                 // The two antennas are on one mount: the track antenna goes on the same platform.
                 if self.edit_track && p == self.c.platform { self.set_track(Some(a)) } else { self.set_antenna(p, a) }
             }
@@ -602,7 +644,7 @@ impl App {
         let deg = f64::to_degrees;
         for (name, range, hw) in [("SRC beam", "SRC range", &hw), ("TRK beam", "TRK range", &hw2)] {
             line(ui2, name, format!("{:.2}° × {:.2}°", deg(hw.bw_az), deg(hw.bw_el)), &format!("{:.2} cm wave · {:.1} dB gain", hw.lambda * 100.0, hw.gain_db));
-            line(ui2, range, format!("{:.0} nm", hw.reach() / NM), &format!("5 m² target · {:.0} kW peak", hw.peak_w / 1e3));
+            line(ui2, range, format!("{:.0} nm", hw.reach() / NM), &format!("5 m² target · {} peak", watts(hw.peak_w)));
         }
         if self.c.platform == Platform::Ground {
             line(ui2, "Motors", format!("{:.0}°/s", self.c.drive.speed), &format!("· {:.0}°/s²", self.c.drive.accel));

@@ -109,3 +109,33 @@ fn isar_shows_the_length() {
         assert!((hi - lo - len).abs() < 0.15 * len && m.across < 0.7);
     }
 }
+
+/// Both aircraft fly straight, and the target crosses far away. The view changes slowly, and the
+/// radar still gets an image.
+#[test]
+fn isar_works_with_a_slow_crossing() {
+    use decradar::engine::{Cmd, Controls, Engine};
+    let mut e = Engine::new(Controls { scan: 20.0, bars: 1, ..Default::default() }, 2);
+    e.world.targets.clear();
+    e.command(Cmd::Spawn(30e3 * decradar::world::FT, 50.0 * NM, decradar::ident::find("B-52").unwrap(), Turn::Course(240f64.to_radians())));
+    e.step();
+    let l = e.world.look(&e.world.targets[0]);
+    e.command(Cmd::Lock(l.az, l.range));
+    let from = e.world.time;
+    let mut first = None;
+    while e.world.time < from + 32.0 {
+        if e.stt.is_none() {
+            let l = e.world.look(&e.world.targets[0]);
+            e.ctl.tilt = l.el.to_degrees();
+            e.command(Cmd::Lock(l.az, l.range));
+        }
+        e.step();
+        if first.is_none() && e.view(0.0).id.is_some_and(|i| i.image.is_some()) {
+            first = Some(e.world.time - from);
+        }
+    }
+    let id = e.view(0.0).id.expect("a result");
+    let m = id.image.as_ref().expect("an image");
+    println!("first image after {:.0} s, then {:.2} of {:.2} degrees, {:.2} m across", first.unwrap(), id.turned, id.need, m.across);
+    assert!(first.unwrap() < 15.0 && m.across < 1.5);
+}
