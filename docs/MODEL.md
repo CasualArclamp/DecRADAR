@@ -53,18 +53,30 @@ beam, or to the track antenna, when the angle is good. The track antenna must al
 
 | Mode | PRF | CPIs in one dwell | Range | Velocity |
 |---|---|---|---|---|
-| Pulse | 0.46 to 2 kHz | 1 × 32 pulses | Direct | From the range change |
+| Pulse | 0.35 to 1.9 kHz | 2 PRFs, 14 to 28 pulses | Direct | From the range change |
 | LPRF | 0.46 to 2 kHz | 1 × 64 pulses | Direct | From the range change |
 | MPRF | 9.9 to 16.4 kHz | 8 × 64 pulses | 3 of 8 PRFs agree | 3 of 8 PRFs agree |
 | HPRF | 187 to 215 kHz | 3 × 2048 pulses | FM ranging | Direct |
 
-On the 160 nm scale, Pulse has 16 pulses and LPRF has 32. In a lock the engine selects a PRF that
+On the 160 nm scale, Pulse has 14 pulses and LPRF has 32. In a lock the engine selects a PRF that
 keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
 
 `Auto PRF` changes between HPRF, MPRF and LPRF in a lock. HPRF stays while the closure is more than
 120 m/s above the speed of the own aircraft (ground radar: above zero). HPRF measures the range only
 roughly, so the radar measures it again after HPRF: eight CPIs with different PRFs must agree. MPRF
 corrects a speed that is wrong by complete folds, because such a speed makes a constant range error.
+
+A Pulse scan uses two PRFs in each beam position. Ground beyond the range scale folds into the first
+one, but the pulse interval of the second one is longer than the range of all ground echoes. The radar
+keeps the lower level of the two, so the folded ground disappears. A Pulse plot must also be new:
+
+- It is stronger than the last scan at this place, or far above the gates around it.
+- An airborne radar removes the echo from the ground straight down (the altitude line).
+
+A Pulse track must agree with the range of its plots, because the range is exact and the angle is not.
+
+The airborne antenna turns to 70° from the nose. A lock ends there. A 360° scan has a rotating antenna,
+so it has no limit.
 
 `MTI` in Pulse mode subtracts the level of the last scan, in dB, from the level of this scan. It
 uses the highest level of the near cells, so that the wind and small beam errors leave no edges.
@@ -189,7 +201,8 @@ hides the points behind it. In a lock, the radar puts two kinds of pulses betwee
 - Wideband pulses with a resolution of 0.3 or 0.5 m (less fine in the low bands). They give the range
   profile. While the target turns, the program adds the pulses with the correct phase for each pixel, and
   this is the ISAR image. A turn of 2 to 4° in X band gives the same resolution in the two directions.
-- A burst of 2048 pulses at 20.48 kHz. Its spectrum shows the engine lines.
+- A burst of 2048 pulses at 20.48 kHz. Its spectrum shows the engine lines. For the sideband sound,
+  the burst is continuous. A notch removes the body line, and a filter keeps one sideband.
 
 NCTR compares the profile and the lines with the values of all 11 types. It does not use the true type.
 In a test of 66 looks at 10 and 25 nm, 65 gave the correct type and none gave a wrong type.

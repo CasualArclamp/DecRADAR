@@ -44,6 +44,27 @@ impl Low {
     }
 }
 
+/// Keeps one band of a signal and moves its centre to 0 Hz.
+#[derive(Default)]
+pub struct BandPass {
+    phase: f64,
+    lp: [Low; 3],
+}
+
+impl BandPass {
+    /// `centre` and `half` (half width) are relative to the sample rate.
+    pub fn run(&mut self, x: &mut [C32], centre: f64, half: f64) {
+        let k = Low::design(half, 1.0);
+        for v in x {
+            *v *= C32::from_polar(1.0, -self.phase as f32);
+            self.phase = (self.phase + TAU * centre).rem_euclid(TAU);
+            for l in &mut self.lp {
+                *v = l.run(*v, k);
+            }
+        }
+    }
+}
+
 pub struct Synth {
     rate: f64,
     /// Output samples owed by the CPIs so far.

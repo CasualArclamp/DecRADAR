@@ -162,6 +162,9 @@ In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in
   gives no image. To get one, use `Beam` or `Cold` in the `Target` tab, or the scenario `Beam turns`.
 - Click the ID display or push `R` for the large page. A click, `R` or `Esc` goes back to the scopes.
 - The amber arrow at the edge of the image shows the direction of the nose.
+- `Hear` plays the sideband that has the box at the right. The radar moves it to the audio band, and
+  the PRF tone stops. Push the button again to go back to the usual sound. `no lines` shows that the
+  radar does not see the engine.
 - Pulse mode has no Doppler, so it has no ISAR image and no engine lines.
 
 ## A target that turns across the beam
@@ -170,6 +173,9 @@ When a target turns across the beam, its closure is the same as that of the grou
 the echo. The strip shows `MEMORY`: the lock continues on the last good path and waits for an echo that
 is as strong as the target. When the target turns again, the lock goes back to it. After 25 seconds with no
 echo, the lock ends.
+
+The airborne antenna turns to 70° from the nose. A lock ends there with `LOCK LOST AT GIMBAL LIMIT`. With
+the 360° scan, the antenna rotates and has no limit.
 
 ## Auto PRF
 
@@ -236,5 +242,5 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 `--sar strip`, `spot`, `dbs` or `gmti` starts a ground map, with `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
-`--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
+`--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
 `--course` gives the aircraft of `--fighter` a compass course in degrees.
