@@ -4,6 +4,7 @@ pub mod clutter;
 pub mod dish3d;
 pub mod dsp;
 pub mod engine;
+pub mod gmti;
 pub mod gui;
 pub mod sar;
 pub mod models;

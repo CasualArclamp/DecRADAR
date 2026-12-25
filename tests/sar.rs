@@ -2,6 +2,7 @@
 //! the wrong places of moving objects must agree with the theory.
 
 use decradar::dsp::Rng;
+use decradar::gmti::{Found, SLOW};
 use decradar::sar::{DBS_COLS, DBS_HALF, Mark, Out, Plan, Sar, Setup, Type, test_points};
 use decradar::scene;
 use decradar::world::{Antenna, Band, Hardware, Platform, RE, Scenario, World};
@@ -12,6 +13,7 @@ struct Shot {
     plan: Arc<Plan>,
     cols: BTreeMap<usize, Vec<f32>>,
     marks: Vec<Mark>,
+    found: Arc<Found>,
     load: f64,
 }
 
@@ -20,6 +22,7 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
     let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
     let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
     let (mut plan, mut cols, mut marks) = (None, BTreeMap::new(), vec![]);
+    let mut found = Arc::default();
     let t = std::time::Instant::now();
     while w.time < secs {
         let dt = s.step(&w, &hw, Setup { on: true, ..set });
@@ -36,10 +39,11 @@ fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
                 }
                 Out::Image(v, _) => cols = v.chunks(set.rows).map(<[f32]>::to_vec).enumerate().collect(),
                 Out::Mark(m) => marks.push(m),
+                Out::Movers(f) => found = f,
             }
         }
     }
-    Shot { plan: plan.expect("a plan"), cols, marks, load: t.elapsed().as_secs_f64() / secs }
+    Shot { plan: plan.expect("a plan"), cols, marks, found, load: t.elapsed().as_secs_f64() / secs }
 }
 
 impl Shot {
@@ -178,9 +182,66 @@ fn beam_sharpening_shows_lakes() {
 
 #[test]
 fn sar_is_faster_than_real_time() {
-    for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0)] {
-        let s = shoot(Band::X, Setup { kind, res, rows: 1000, ..Setup::default() }, 6.0);
+    for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0), (Type::Gmti, 0.0)] {
+        let s = shoot(Band::X, Setup { kind, res, gmti: true, rows: 1000, ..Setup::default() }, 6.0);
         println!("{kind:?} {res} m: {:.0} % of the time", s.load * 100.0);
         assert!(s.load < 0.75);
     }
+}
+
+/// Distance to the nearest true object with this radial speed.
+fn nearest(t: f64, own: (f64, f64), m: (f64, f64), reach: f64, away: f64) -> Option<f64> {
+    scene::points(t, (m.0 - reach, m.0 + reach), (m.1 - reach, m.1 + reach))
+        .iter()
+        .filter(|p| (radial(p, own) - away).abs() < 1.0)
+        .map(|p| (p.pos[0] - m.0).hypot(p.pos[1] - m.1))
+        .min_by(f64::total_cmp)
+}
+
+fn radial(p: &scene::Point, own: (f64, f64)) -> f64 {
+    let (x, y) = (p.pos[0] - own.0, p.pos[1] - own.1);
+    (x * p.vel[0] + y * p.vel[1]) / x.hypot(y)
+}
+
+/// The wide GMTI map finds most objects that move to or from the radar, and few false ones.
+#[test]
+fn gmti_finds_movers() {
+    for band in [Band::X, Band::Ku] {
+        let s = shoot(band, Setup { kind: Type::Gmti, range: 12.5, ..Setup::default() }, 14.0);
+        let f = &s.found;
+        let mut errors = vec![];
+        for m in &f.movers {
+            assert!(m.away.abs() >= SLOW * 0.8);
+            errors.extend(nearest(m.last, (0.0, 247.0 * m.last), m.pos, 500.0, m.away));
+        }
+        errors.sort_by(f64::total_cmp);
+        let (mut all, mut got) = (0, 0);
+        let own = (0.0, 247.0 * f.time);
+        for p in &f.truth {
+            let near = scene::points(f.time, (p.0 - 150.0, p.0 + 150.0), (p.1 - 150.0, p.1 + 150.0));
+            let far = |q: &scene::Point| (q.pos[0] - p.0).hypot(q.pos[1] - p.1);
+            let Some(q) = near.iter().filter(|q| q.lead).min_by(|a, b| far(a).total_cmp(&far(b))) else { continue };
+            let away = radial(q, own);
+            if away.abs() < 3.0 {
+                continue;
+            }
+            all += 1;
+            got += usize::from(f.movers.iter().any(|m| (m.away - away).abs() < 1.0 && (m.pos.0 - q.pos[0]).hypot(m.pos.1 - q.pos[1]) < 400.0));
+        }
+        let middle = errors.get(errors.len() / 2).copied().unwrap_or(9e9);
+        println!("{band:?}: {} movers, {} right, middle error {middle:.0} m, found {got} of {all}, {:.0} % load", f.movers.len(), errors.len(), s.load * 100.0);
+        assert!(errors.len() * 10 >= f.movers.len() * 9 && got * 10 >= all * 7 && middle < 130.0);
+    }
+}
+
+/// Beside a strip map, GMTI gives the true place of a vehicle, and the image does not.
+#[test]
+fn gmti_corrects_the_strip() {
+    let s = shoot(Band::X, Setup { gmti: true, ..Setup::default() }, 30.0);
+    let good: Vec<_> = s.found.movers.iter().filter(|m| m.n >= 5).collect();
+    let mut errors: Vec<f64> = good.iter().map(|m| nearest(m.last, (0.0, 247.0 * m.last), m.pos, 600.0, m.away).unwrap_or(600.0)).collect();
+    errors.sort_by(f64::total_cmp);
+    let moved = good.iter().map(|m| m.away.abs() * m.range / 247.0).sum::<f64>() / good.len().max(1) as f64;
+    println!("{} movers, errors {errors:.0?} m, the image moves them by {moved:.0} m", errors.len());
+    assert!(errors.len() >= 8 && errors[errors.len() / 2] < 40.0 && errors[errors.len() * 9 / 10] < 120.0);
 }

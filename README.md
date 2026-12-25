@@ -12,7 +12,8 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 ## What it does
 
 - It has four track modes: Pulse, PD HPRF, PD MPRF and PD LPRF.
-- It has a SAR mode for the airborne radar: strip map, spotlight and Doppler beam sharpening.
+- It has a SAR mode for the airborne radar: strip map, spotlight, Doppler beam sharpening and GMTI for
+  objects that move.
 - It shows a B-scope, a range-Doppler map, a map or height display, and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.

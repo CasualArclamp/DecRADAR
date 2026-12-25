@@ -1025,7 +1025,7 @@ impl App {
         let Some(v) = &self.view else { return };
         let sar = self.c.mapping();
         let kind = self.c.sar.kind;
-        let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING"][kind as usize] } else { self.shown().name() };
+        let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING", "MOVING TARGETS"][kind as usize] } else { self.shown().name() };
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
@@ -1069,7 +1069,7 @@ impl App {
         item(format!("{:+5.1}°", el.to_degrees()), "el", BIG);
         match &v.stt {
             _ if sar => {
-                item(format!("{:3.0} %", v.sar.map_or(0.0, |m| m.1) * 100.0), if kind == crate::sar::Type::Dbs { "sector" } else { "aperture" }, BIG);
+                item(format!("{:3.0} %", v.sar.map_or(0.0, |m| m.1) * 100.0), if kind.sector() { "sector" } else { "aperture" }, BIG);
                 item(format!("{:.1}", self.c.sar.range), "nm range", 20.0);
                 item(format!("{:.0}", v.own[2] / FT), "ft", 20.0);
                 item(format!("{:.0}", v.own_vel[1] / KT), "kt", 20.0);
@@ -1725,7 +1725,13 @@ impl eframe::App for App {
                 let x = (r.min.x + r.width() * 0.66).round();
                 self.sar_image(ui, Rect::from_min_max(r.min, pos2(x - gap, r.max.y)), dt);
                 self.map(ui, Rect::from_min_max(pos2(x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
-                self.waterfall(ui, Rect::from_min_max(pos2(x + gap, c.y + gap), r.max), dt);
+                let mut low = c.y + gap;
+                if self.moving() {
+                    let y = (c.y + (r.max.y - c.y) * 0.5).round();
+                    self.movers_panel(ui, Rect::from_min_max(pos2(x + gap, low), pos2(r.max.x, y - gap)));
+                    low = y + gap;
+                }
+                self.waterfall(ui, Rect::from_min_max(pos2(x + gap, low), r.max), dt);
                 return;
             }
             self.b_scope(ui, Rect::from_min_max(r.min, c - vec2(gap, gap)));

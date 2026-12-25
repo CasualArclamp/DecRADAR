@@ -136,6 +136,7 @@ fn parse() -> Result<Args, String> {
                     "strip" => Type::Strip,
                     "spot" => Type::Spot,
                     "dbs" => Type::Dbs,
+                    "gmti" => Type::Gmti,
                     o => return Err(format!("unknown SAR type '{o}'")),
                 };
                 c.sar.res = if c.sar.kind == Type::Spot { 1.0 } else { 3.0 };
@@ -143,6 +144,7 @@ fn parse() -> Result<Args, String> {
             "--res" => c.sar.res = num::<f64>(val()?)?.clamp(0.3, 30.0),
             "--range" => c.sar.range = num::<f64>(val()?)?.clamp(5.0, 40.0),
             "--looks" => c.sar.looks = num::<usize>(val()?)?.clamp(1, 4),
+            "--movers" => c.sar.gmti = true,
             "--left" => c.sar.right = false,
             "--place" => {
                 let v = val()?;

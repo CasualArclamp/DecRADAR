@@ -107,6 +107,7 @@ ground dish to the airborne radar.
 | `Strip` | The antenna looks to the side, and the image grows with the flight. Detail 10, 3 or 1 m |
 | `Spotlight` | The antenna stays on one place. The image becomes sharp in some seconds. Detail 3, 1 or 0.3 m |
 | `DBS` | A fast and coarse map in front of the aircraft, ±60°. It has no fine detail at the nose |
+| `GMTI` | A wide map of what moves, ±60°, on a dim ground map. Each sweep takes about 3 s |
 
 - Click a place on the image or on the map to make a spotlight image of it. `Strip` or `Esc` goes back.
 - `Next place` selects the next airfield, town, depot, lake or ship at anchor in front of the aircraft.
@@ -118,6 +119,18 @@ ground dish to the airborne radar.
 
 An object that moves to or from the radar shows at a wrong place, as in a real SAR image. Vehicles thus
 show beside their road. An object that moves along the flight is not sharp.
+
+### GMTI
+
+GMTI (ground moving target indication) finds vehicles, trains and ships that move. Select the type `GMTI`
+for the wide map, or set `Movers` to `GMTI` on a strip or a spotlight image.
+
+- Red goes away from the radar, and blue comes nearer. The dots on the wide map have a trail.
+- On an image, the symbol is at the true place. The thin line goes to the wrong place in the image.
+- `MOVERS` shows the range, the azimuth, the speed and the expected error of the place.
+- The radar measures only the speed to or from it. It cannot see an object that moves across the beam, or
+  that is slower than about 5 km/h.
+- Click an object on the wide map to make a spotlight image of its place.
 
 ## Select a signal with a box
 
@@ -200,5 +213,5 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
 `--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
-`--sar strip`, `spot` or `dbs` starts a ground map, with `--res`, `--range`, `--looks`, `--left` and `--place`.
+`--sar strip`, `spot`, `dbs` or `gmti` starts a ground map, with `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
