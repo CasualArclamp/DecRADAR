@@ -692,7 +692,7 @@ impl App {
                 if hw.array {
                     let edge = self.c.gimbal();
                     // A short text: the column is narrow.
-                    text = format!("5 m² to {far:.0} {} · {:.0} at {edge:.0}°", self.u.dist, self.u.far(hw.steered(edge.to_radians(), 0.0).reach()));
+                    text = format!("5 m² to {far:.0} {} · {:.0} at {edge:.0}°", self.u.dist, self.u.far(hw.steered((edge - a.turn).to_radians(), 0.0).reach()));
                 }
                 ui.label(RichText::new(text).color(MUTED).small());
                 if own && a.power != 1.0 && ui.small_button("usual").clicked() {
@@ -831,9 +831,9 @@ impl App {
         let narrow = self.view.as_ref().and_then(|v| v.stt).is_some_and(|s| s.narrow);
         let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
         let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: a.size > 1.5, plate: !ground, kind: a.kind };
-        // An array does not move: only its beam does.
-        let turn = a.turn.to_radians() as f32;
-        let pose = if a.kind == Kind::Array { Pose { az: pose.az.clamp(-turn, turn), el: 0.0, ..pose } } else { pose };
+        // Only the beam of an array jumps. Its plate is fixed, or turns slowly on a mount.
+        let plate = self.view.as_ref().map_or(0.0, |v| v.plate) as f32;
+        let pose = if a.kind == Kind::Array { Pose { az: plate, el: 0.0, ..pose } } else { pose };
         let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
         self.draw_dish(ui, CARDS + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
         let p = ui.painter();
@@ -1518,7 +1518,7 @@ impl App {
             let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
             // As wide as the angle error (two sigma each side), not as wide as the beam.
-            let half = if video { 3.0 } else { (deg(spread(accuracy(v.axis.steered(q.az, q.el).bw_az, q.snr_db), q.el)) * 2.0) as f32 / (2.0 * span) as f32 * s.plot.width() };
+            let half = if video { 3.0 } else { (deg(spread(accuracy(q.bw, q.snr_db), q.el)) * 2.0) as f32 / (2.0 * span) as f32 * s.plot.width() };
             let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(4.0), 4.0));
             p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
         }
