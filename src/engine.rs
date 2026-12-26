@@ -211,6 +211,8 @@ pub enum Cmd {
     /// Lock the target nearest to this place on the B-scope (azimuth, range). In Pulse mode:
     /// the strongest echo at this place, also when it is the ground.
     Lock(f64, f64),
+    /// Select the track nearest to this place, with no lock.
+    Select(f64, f64),
     /// Point the antenna and the range gate at this place, and stay there.
     Hold(f64, f64),
     /// Lock the best track.
@@ -507,6 +509,8 @@ pub struct View {
     pub visit: bool,
     /// Array: the track that NCTR examines now, and a scan that continues during the lock.
     pub typing: Option<u32>,
+    /// The track that the user selected.
+    pub picked: Option<u32>,
     pub shared: bool,
     /// The mode in use: Auto PRF can change it in a lock.
     pub mode: Mode,
@@ -713,6 +717,9 @@ pub struct Engine {
     job: Option<(u32, f64)>,
     /// A lock with an array: this CPI belongs to the scan, and its pictures and sounds are not used.
     quiet: bool,
+    /// The selected track, and the time of its selection. `look` finds its type.
+    chosen: Option<(u32, f64)>,
+    look: Ident,
     side: bool,
     /// The ground levels of the scan during a lock.
     ground2: Vec<f32>,
@@ -793,6 +800,8 @@ impl Engine {
             visit_for: None,
             job: None,
             quiet: false,
+            chosen: None,
+            look: Ident::new(seed ^ 0x5e1e),
             side: false,
             ground2: vec![],
             first: None,
@@ -922,10 +931,18 @@ impl Engine {
     fn clear(&mut self) {
         self.stt = None;
         self.dwell = None;
+        self.pick_track(None);
         self.tracks.clear();
         self.plots.clear();
         self.map = Map::default();
         self.video.fill(0.0);
+    }
+
+    fn pick_track(&mut self, id: Option<u32>) {
+        if self.chosen.map(|p| p.0) != id {
+            self.chosen = id.map(|id| (id, self.world.time));
+            self.look.stop();
+        }
     }
 
     fn say(&mut self, s: &str) {
@@ -933,7 +950,7 @@ impl Engine {
     }
 
     pub fn command(&mut self, c: Cmd) {
-        if self.ctl.mapping() && matches!(c, Cmd::Lock(..) | Cmd::Hold(..) | Cmd::LockBest | Cmd::LockBeam | Cmd::Pick(_) | Cmd::Cursor(..)) {
+        if self.ctl.mapping() && matches!(c, Cmd::Lock(..) | Cmd::Select(..) | Cmd::Hold(..) | Cmd::LockBest | Cmd::LockBeam | Cmd::Pick(_) | Cmd::Cursor(..)) {
             return;
         }
         match c {
@@ -966,6 +983,18 @@ impl Engine {
                 match best {
                     Some((q, s)) if q < 4.0 => self.start_stt(s),
                     _ => self.say("NO TARGET AT CURSOR"),
+                }
+            }
+            Cmd::Select(az, range) => {
+                self.cursor = (az, range);
+                let d = |t: &Track| {
+                    let s = self.stt_from_track(t);
+                    (wrap(s.az - az) * s.el.cos() / self.hw.bw_az).hypot((s.range - range) / NM)
+                };
+                let best = self.tracks.iter().filter(|t| t.firm()).map(|t| (d(t), t.id)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|b| b.0 < 4.0);
+                self.pick_track(best.map(|b| b.1));
+                if best.is_none() {
+                    self.say("NO TRACK HERE · DOUBLE-CLICK LOCKS AN ECHO");
                 }
             }
             Cmd::Hold(az, range) => {
@@ -1050,6 +1079,8 @@ impl Engine {
                 if self.stt.take().is_some() {
                     self.say("LOCK RELEASED");
                     self.dwell = None;
+                } else {
+                    self.pick_track(None);
                 }
             }
             Cmd::Cursor(az, range) => {
@@ -2503,6 +2534,9 @@ impl Engine {
         }
         let f = self.frame_s;
         self.tracks.retain(|t| now - t.last < if t.firm() { 3.6 * f } else { 2.6 * f });
+        if self.chosen.is_some_and(|p| self.tracks.iter().all(|t| t.id != p.0)) {
+            self.pick_track(None);
+        }
     }
 
     /// Drive the dish for the time of one CPI: scan, or follow the locked target.
@@ -2628,6 +2662,15 @@ impl Engine {
         } else if !self.ctl.nctr {
             self.job = None;
         }
+        // The selected track gets the spare beams until the radar knows its type, and then four beams each second.
+        if let Some((id, t0)) = self.chosen.filter(|_| !self.quiet && self.ctl.digital())
+            && best.is_none_or(|b| b.0 < 1.0 || b.0 == f64::MAX)
+            && let Some(i) = self.tracks.iter().position(|t| t.id == id && t.firm())
+            && (self.tracks[i].kind.is_none() && now - t0 < TYPE_TIME || now - self.tracks[i].asked > 0.25)
+            && let Some(b) = self.beam_to(&self.tracks[i])
+        {
+            best = Some((f64::MAX, i, b));
+        }
         let (_, i, beam) = best?;
         self.tracks[i].asked = now;
         self.visit_for = Some(self.tracks[i].id);
@@ -2647,7 +2690,11 @@ impl Engine {
     /// range profile for the time of that beam.
     fn type_track(&mut self, dt: f64) {
         let now = self.world.time;
-        let Some((id, _)) = self.job.filter(|j| self.visit.is_some() && self.visit_for == Some(j.0) && !self.quiet) else { return };
+        let Some(id) = self.visit_for.filter(|_| self.visit.is_some() && !self.quiet && self.ctl.digital()) else { return };
+        let picked = self.chosen.is_some_and(|p| p.0 == id);
+        if !picked && self.job.is_none_or(|j| j.0 != id) {
+            return;
+        }
         let Some(i) = self.tracks.iter().position(|t| t.id == id) else { return };
         let t = &self.tracks[i];
         if t.last < now {
@@ -2657,10 +2704,11 @@ impl Engine {
         let Some(x) = self.world.targets.iter().min_by(|a, b| far(a).total_cmp(&far(b))).filter(|x| far(x) < 2000.0).cloned() else { return };
         let l = self.world.look(&x);
         let air = self.hw.air(self.world.own[2], x.pos[2], l.range);
-        self.ident.step(now, dt, &x, &l, &self.hw, air, true);
-        if let Some(k) = self.ident.id.as_ref().and_then(|d| d.name().map(|n| (n, d.guesses[0].1))) {
+        let ident = if picked { &mut self.look } else { &mut self.ident };
+        ident.step(now, dt, &x, &l, &self.hw, air, true);
+        if let Some(k) = ident.id.as_ref().and_then(|d| d.name().map(|n| (n, d.guesses[0].1))) {
             self.tracks[i].kind = Some(k);
-            self.job = None;
+            self.job = self.job.filter(|j| j.0 != id);
         }
     }
 
@@ -3150,6 +3198,7 @@ impl Engine {
             plate: self.plate,
             visit: self.visit.is_some() && self.stt.is_none(),
             typing: self.job.map(|j| j.0).filter(|_| self.stt.is_none()),
+            picked: self.chosen.map(|p| p.0),
             shared: self.shares(),
             mode: self.mode(),
             wave: self.last_wave,
@@ -3178,7 +3227,7 @@ impl Engine {
                 })
                 .collect(),
             stt: self.stt,
-            id: self.ident.id.clone().filter(|_| self.stt.is_some()),
+            id: if self.stt.is_some() { self.ident.id.clone() } else { self.look.id.clone().filter(|_| self.chosen.is_some()) },
             frame_s: self.frame_s,
             cursor: self.cursor,
             sar: self.ctl.mapping().then_some((self.sar.az, self.sar.fill)),

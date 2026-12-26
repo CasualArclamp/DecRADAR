@@ -242,6 +242,9 @@ struct App {
     map_side: bool,
     /// In a lock, the side display shows the type of the target.
     id_side: bool,
+    /// The selected track that the ID display shows, and the time at which it can appear.
+    picked: (Option<u32>, f64),
+    clock: f64,
     /// The large ISAR page is on.
     isar_page: bool,
     isar_pic: Picture,
@@ -516,6 +519,8 @@ impl App {
             tab: opt.tab,
             map_side: !opt.height,
             id_side: !opt.height,
+            picked: (None, 0.0),
+            clock: 0.0,
             isar_page: opt.isar,
             isar_pic: Picture::default(),
             isar_key: (0, 0),
@@ -1253,7 +1258,8 @@ impl App {
                     ("Space", "pause"),
                     ("I, P", "MTI, Auto PRF"),
                     ("N", "map or height display, in a lock also the type (ID)"),
-                    ("R", "in a lock: the large ISAR page"),
+                    ("Click", "select a track · double-click: STT lock"),
+                    ("R", "ID of the target: the large ISAR page"),
                     ("H, T, M", "hint, truth, mute"),
                 ] {
                     ui.label(RichText::new(k).color(Color32::WHITE));
@@ -1354,9 +1360,20 @@ impl App {
         plan.map_or(self.c.sar.range * NM, |p| (p.origin.0 - v.own[0]).hypot(p.origin.1 - v.own[1]).hypot(v.own[2]))
     }
 
+    /// One click selects a track. A double click locks it, and Shift holds the place.
+    fn click(&mut self, ui: &Ui, resp: &egui::Response, az: f64, r: f64) {
+        self.send(if ui.input(|i| i.modifiers.shift) {
+            Cmd::Hold(az, r)
+        } else if resp.double_clicked() {
+            Cmd::Lock(az, r)
+        } else {
+            Cmd::Select(az, r)
+        });
+    }
+
     /// Release the lock, or the place of the spotlight.
     fn release(&mut self) {
-        if self.isar_page && self.locked_on() {
+        if self.isar_page && self.has_id() {
             self.isar_page = false;
             return;
         }
@@ -1531,6 +1548,9 @@ impl App {
                 // Where the target goes in 30 seconds, relative to the radar.
                 let b = place(std::array::from_fn(|i| pos[i] + (t.vel[i] - v.own_vel[i]) * 30.0));
                 p.rect_stroke(Rect::from_center_size(a, vec2(12.0, 12.0)), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
+                if v.picked == Some(t.id) {
+                    p.rect_stroke(Rect::from_center_size(a, vec2(18.0, 18.0)), 0.0, Stroke::new(2.0, TRACE), StrokeKind::Middle);
+                }
                 if (a - b).length() < s.plot.width() / 2.0 {
                     p.line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
                 }
@@ -1590,7 +1610,7 @@ impl App {
         {
             let (az, r) = (crate::dsp::wrap(ax.inv(q.x).to_radians()), ay.inv(q.y) * NM);
             if resp.clicked() {
-                self.send(if ui.input(|i| i.modifiers.shift) { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
+                self.click(ui, &resp, az, r);
             } else if resp.secondary_clicked() {
                 self.send(Cmd::Cursor(az, r));
             }
@@ -2060,7 +2080,7 @@ impl App {
                 (self.id_side, self.map_side) = (true, true);
             }
         }
-        if hit(Key::R) && self.locked_on() {
+        if hit(Key::R) && self.has_id() {
             self.isar_page = !self.isar_page;
         }
         if hit(Key::F1) {
@@ -2139,6 +2159,13 @@ impl eframe::App for App {
         {
             self.send(Cmd::Spawn(ft * FT, nm * NM, self.kind, self.way()));
         }
+        self.clock = ctx.input(|i| i.time);
+        let picked = self.view.as_ref().and_then(|v| v.picked);
+        if self.picked.0 != picked {
+            // Wait for a possible second click: the ID display takes the place of the map.
+            self.picked = (picked, self.clock + 0.4);
+            self.id_side |= picked.is_some();
+        }
         if let Some(t) = self.opt.lock
             && !self.locked
             && self.started.elapsed().as_secs_f32() > t
@@ -2187,7 +2214,7 @@ impl eframe::App for App {
                 self.waterfall(ui, Rect::from_min_max(pos2(x + gap, low), r.max), dt);
                 return;
             }
-            if self.isar_page && self.locked_on() {
+            if self.isar_page && self.has_id() {
                 self.id_page(ui, r);
                 return;
             }

@@ -59,6 +59,7 @@ Options:
   --no-traffic       no civil aircraft
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
+  --select-at AZ,NM  with --lock: select the track at this place, with no lock
   --hold-at AZ,NM    with --lock: hold this place
   --metric           show km, m and km/h in place of nm, ft and kt
   --mute             no sound
@@ -193,11 +194,11 @@ fn parse() -> Result<Args, String> {
             "--truth" => a.opt.truth = true,
             "--hint" => a.opt.hint = true,
             "--lock" => a.opt.lock = Some(num(val()?)?),
-            "--lock-at" | "--hold-at" => {
+            "--lock-at" | "--hold-at" | "--select-at" => {
                 let s = val()?;
                 let (az, nm) = s.split_once(',').ok_or(format!("{arg} needs AZ,NM"))?;
                 let (az, r) = (num::<f64>(az.into())?.to_radians(), num::<f64>(nm.into())? * NM);
-                a.opt.place = Some(if arg == "--lock-at" { Cmd::Lock(az, r) } else { Cmd::Hold(az, r) });
+                a.opt.place = Some(match arg.as_str() { "--lock-at" => Cmd::Lock(az, r), "--select-at" => Cmd::Select(az, r), _ => Cmd::Hold(az, r) });
             }
             "--isar" => a.opt.isar = true,
             "--aircraft" => {

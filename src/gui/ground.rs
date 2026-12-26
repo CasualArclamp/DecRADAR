@@ -1012,7 +1012,7 @@ impl App {
                 self.spotlight(v.own[0] + x, v.own[1] + y);
             } else {
                 let (az, r) = (wrap(x.atan2(y)), x.hypot(y));
-                self.send(if ui.input(|i| i.modifiers.shift) { Cmd::Hold(az, r) } else { Cmd::Lock(az, r) });
+                self.click(ui, &resp, az, r);
             }
         }
     }
@@ -1070,7 +1070,7 @@ impl App {
         let mut x = rect.min.x + 4.0;
         let now = if self.shows_id() { "ID" } else if self.map_side { "MAP" } else { "HEIGHT" };
         for name in ["ID", "MAP", "HEIGHT"] {
-            if name == "ID" && !self.locked_on() || name == "HEIGHT" && self.c.mapping() {
+            if name == "ID" && !self.has_id() || name == "HEIGHT" && self.c.mapping() {
                 continue;
             }
             let on = name == now;

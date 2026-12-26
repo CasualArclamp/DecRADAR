@@ -1744,6 +1744,42 @@ fn mprf_makes_no_track_of_an_aircraft_past_the_scope() {
     });
 }
 
+/// A selected track has no lock: the scan continues, and an array finds its type.
+#[test]
+fn select_shows_the_type_with_no_lock() {
+    let p = Platform::Airborne;
+    std::thread::scope(|q| {
+        for (kind, seed) in [(Kind::Array, 0u64), (Kind::Array, 1), (Kind::Flat, 0)] {
+            q.spawn(move || {
+                let c = Controls { mode: Mode::Mprf, antenna: Antenna { kind, ..Antenna::of(p) }, scenario: Scenario::Raid, bars: 2, traffic: false, ..Default::default() };
+                let mut e = Engine::new(c, seed);
+                while e.world.time < 22.0 {
+                    e.step();
+                }
+                let t = e.tracks.iter().find(|t| t.firm()).expect("track").clone();
+                let l = e.world.look_at(t.pos, t.vel);
+                e.command(Cmd::Select(l.az, l.range));
+                while e.world.time < 34.0 {
+                    e.step();
+                    assert!(e.stt.is_none());
+                }
+                let v = e.view(0.0);
+                let now = e.world.time;
+                let fresh = e.tracks.iter().filter(|t| t.firm() && now - t.last < 12.0).count();
+                let id = v.id.as_ref().and_then(|i| i.name());
+                println!("{kind:?} {seed}: selected {:?}, type {id:?}, {fresh} new tracks", v.picked);
+                assert!(v.picked == Some(t.id) && fresh >= 4);
+                assert!(id.is_some() == (kind == Kind::Array));
+                // The first Esc ends the selection, because there is no lock.
+                e.command(Cmd::Unlock);
+                assert!(e.view(0.0).picked.is_none() && e.view(0.0).id.is_none());
+                e.command(Cmd::Select(0.0, 300.0 * NM));
+                assert!(e.view(0.0).picked.is_none());
+            });
+        }
+    });
+}
+
 /// The beam goes to and fro from the top bar to the bottom bar. Then it goes up to the top left.
 #[test]
 fn scan_goes_from_the_top_left() {

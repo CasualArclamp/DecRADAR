@@ -14,7 +14,33 @@ fn sure(id: &Id) -> Color32 {
 impl App {
     /// The ID display is on the screen: in a lock, until the user selects another one.
     pub(super) fn shows_id(&self) -> bool {
-        self.id_side && self.locked_on()
+        self.id_side && self.has_id()
+    }
+
+    /// There is a target for the ID display: a lock, or a selected track.
+    pub(super) fn has_id(&self) -> bool {
+        let selected = self.picked.0.is_some() && self.clock >= self.picked.1 && self.view.as_ref().is_some_and(|v| v.stt.is_none());
+        self.locked_on() || selected && !self.c.mapping()
+    }
+
+    /// The ID display with no ID: the data of the selected track, and what the radar needs.
+    fn no_id(&self, p: &Painter, r: Rect, v: &View) {
+        let c = r.center();
+        let Some(t) = v.tracks.iter().find(|t| v.stt.is_none() && v.picked == Some(t.id)) else {
+            let text = if v.stt.is_some_and(|s| s.locked()) { "no ID: the lock is not on a clear aircraft echo" } else { "wait for a steady lock on a target" };
+            p.text(c, Align2::CENTER_CENTER, text, font(12.0), MUTED);
+            return;
+        };
+        let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * (v.time - t.last) - v.own[i]);
+        let range = pos[0].hypot(pos[1]).hypot(pos[2]);
+        let course = t.vel[0].atan2(t.vel[1]).to_degrees().rem_euclid(360.0);
+        let u = self.u;
+        p.text(c - vec2(0.0, 34.0), Align2::CENTER_CENTER, t.kind.map_or("SELECTED TRACK", |k| k.0), font(20.0), if t.kind.is_some() { OK } else { TRACE });
+        let data = format!("{:.1} {} · {:.0} {} · {:.0} {} · course {course:.0}°", u.far(range), u.dist, u.height(pos[2] + v.own[2]), u.alt, t.vel[0].hypot(t.vel[1]) / KT * u.far, u.speed);
+        p.text(c - vec2(0.0, 6.0), Align2::CENTER_CENTER, data, font(12.0), TEXT);
+        let beams = v.hw.array && v.mode != Mode::Pulse;
+        let text = if beams { "track beams measure this target now" } else { "double-click the track for an STT lock: this antenna needs it for the ID" };
+        p.text(c + vec2(0.0, 18.0), Align2::CENTER_CENTER, text, font(12.0), MUTED);
     }
 
     pub(super) fn locked_on(&self) -> bool {
@@ -49,7 +75,7 @@ impl App {
                 }
             }
             None => {
-                p.text(s.plot.center(), Align2::CENTER_CENTER, if v.stt.is_some_and(|s| s.locked()) { "no ID: the lock is not on a clear aircraft echo" } else { "wait for a steady lock on a target" }, font(12.0), MUTED);
+                self.no_id(&p, s.plot, &v);
             }
         }
         s.border();
@@ -62,7 +88,7 @@ impl App {
 
     /// The button for the sound of the engine sideband. `at`: its right top corner.
     fn hear(&mut self, ui: &mut Ui, at: egui::Pos2, id: Option<&Id>) {
-        let Some(id) = id.filter(|i| !i.simple) else { return };
+        let Some(id) = id.filter(|i| !i.simple && self.locked_on()) else { return };
         let on = self.c.hear;
         let text = if !on { "Hear" } else if id.zoom.is_none() { "no lines" } else if self.mix.mute { "muted" } else { "Hearing" };
         let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { TEXT })).fill(if on { SELECT } else { BAR });
@@ -84,7 +110,7 @@ impl App {
         if let Some(id) = id {
             self.isar(ui, &p, s.plot, id);
         } else {
-            p.text(s.plot.center(), Align2::CENTER_CENTER, if v.stt.is_some_and(|s| s.locked()) { "no ID: the lock is not on a clear aircraft echo" } else { "wait for a steady lock on a target" }, font(12.0), MUTED);
+            self.no_id(&p, s.plot, &v);
         }
         s.border();
         let back = ui.interact(s.plot, ui.id().with("isar"), Sense::click()).clicked();
