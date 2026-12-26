@@ -853,6 +853,7 @@ impl App {
                 self.c.scenario = s;
             }
         }
+        ui.checkbox(&mut self.c.traffic, "Civil traffic").on_hover_text("Airliners on the airways, and Cessnas at low altitude");
         heading(ui, "ORDER THE TARGET");
         ui.horizontal(|ui| {
             for (n, t) in [("Hot", Turn::Hot), ("Beam", Turn::Beam), ("Cold", Turn::Cold)] {
@@ -868,7 +869,7 @@ impl App {
             }
         });
         heading(ui, "NEW AIRCRAFT");
-        for row in [0..4, 4..8, 8..11] {
+        for row in [0..4, 4..8, 8..12] {
             let list: Vec<(usize, &str)> = row.map(|i| (i, TYPES[i].name)).collect();
             choice(ui, "", &mut self.kind, &list);
         }
@@ -1280,7 +1281,7 @@ impl App {
                 let l = t.look;
                 let y = if vs { l.closure / KT } else { l.range / NM };
                 let place = if l.visible { format!("el {:+.1}°", deg(l.el)) } else { "below horizon".into() };
-                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("T{} {:.0} nm {place}", t.id, l.range / NM), &mut used);
+                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("{} {:.0} nm {place}", t.name(), l.range / NM), &mut used);
             }
         }
         p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, TRACE));
@@ -1370,7 +1371,7 @@ impl App {
                 across.abs() < v.hw.bw_az && up.abs() < v.hw.bw_el
             };
             for t in v.truth.iter().filter(|t| self.hint && t.look.visible && near(&t.look)) {
-                hint(&s.painter(), s.plot, pos2(ax.at(t.look.range / NM), ay.at(50.0)), &format!("T{}", t.id), &mut used);
+                hint(&s.painter(), s.plot, pos2(ax.at(t.look.range / NM), ay.at(50.0)), &t.name(), &mut used);
             }
             if let Some((az, b)) = self.read_box(&s, None, v.az) {
                 let gate = |x: f32| ax.inv(x) * NM / v.wave.gate_m() - 0.5;
@@ -1452,7 +1453,7 @@ impl App {
         if self.hint {
             let mut used = vec![];
             for t in v.truth.iter().filter(|t| t.look.visible) {
-                hint(&p, s.plot, spot(t.look.range, t.clutter_rel), &format!("T{}", t.id), &mut used);
+                hint(&p, s.plot, spot(t.look.range, t.clutter_rel), &t.name(), &mut used);
             }
         }
         // The live marker does not agree with a map that stands still.
@@ -1556,7 +1557,7 @@ impl App {
                 cross(&p, at.x, at.y, FAULT);
             }
             if self.hint {
-                hint(&p, s.plot, at, &format!("T{}", t.id), &mut used);
+                hint(&p, s.plot, at, &t.name(), &mut used);
             }
         }
         s.border();

@@ -536,6 +536,14 @@ impl App {
             pts.extend((0..=6).map(|i| ray(az + (f64::from(i) / 3.0 - 1.0) * half, r)));
             p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
         };
+        // Airways and their waypoints.
+        for [a, b] in if sar { &[][..] } else { &v.airways[..] } {
+            let (a, b) = (at(a.0, a.1), at(b.0, b.1));
+            p.line_segment([a, b], Stroke::new(1.0, TRACE.gamma_multiply(0.28)));
+            for q in [a, b] {
+                p.add(egui::Shape::closed_line(vec![q + vec2(0.0, -4.0), q + vec2(3.5, 2.5), q + vec2(-3.5, 2.5)], Stroke::new(1.0, TRACE.gamma_multiply(0.5))));
+            }
+        }
         let az = v.sar.map_or(v.az, |x| x.0);
         wedge(az, spread(v.hw.bw_az / 2.0, v.el.abs()).clamp(0.006, 0.7), 2.0 * scale, TRACE.gamma_multiply(0.30));
         if let Some(plan) = self.ground.plan.as_ref().filter(|p| sar && p.kind == self.c.sar.kind) {
@@ -589,7 +597,7 @@ impl App {
                     cross(&p, q.x, q.y, FAULT);
                 }
                 if self.hint {
-                    hint(&p, s.plot, q, &format!("T{}", t.id), &mut used);
+                    hint(&p, s.plot, q, &t.name(), &mut used);
                 }
             }
         }

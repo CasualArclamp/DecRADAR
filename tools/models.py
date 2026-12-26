@@ -47,6 +47,7 @@ MODELS = [
 ]] + [
     # Its parts are in Models/ of the aircraft, with no prefix "737-". "a-light" is a lamp.
     ("737", [(P + f"737-{f}.ac", 0, 0, 0) for f in ("800", "LWing", "RWing", "HorzStab", "VertStab", "winglet")], 0.2, "plane", "^a-light"),
+    ("Cessna", [], 0.1, "plane", None),
 ]
 
 
@@ -146,8 +147,37 @@ def raster(objects, cell):
     return np.where(z > -1e8, z, np.where(full, near, -1e9))
 
 
+def cessna():
+    """A simple Cessna 172 from its main sizes: 8.3 m long, 11.0 m wide and 2.7 m high."""
+    out = []
+
+    def body(name, rings, at=(0, 0, 0)):
+        # x, middle height, half height and half width of each ring.
+        k = np.linspace(0, 2 * np.pi, 17)
+        v = np.array([(x, y + a * np.cos(c), b * np.sin(c)) for x, y, a, b in rings for c in k]) + np.array(at)
+        out.append((name, v, [[i * 17 + j, i * 17 + j + 1, i * 17 + j + 18, i * 17 + j + 17] for i in range(len(rings) - 1) for j in range(16)]))
+
+    def plate(name, corners):
+        out.append((name, np.array(corners, float), [list(range(len(corners)))]))
+
+    body("fuselage", [(0.0, 1.15, 0.12, 0.12), (0.25, 1.15, 0.38, 0.45), (1.3, 1.2, 0.5, 0.52), (1.9, 1.4, 0.72, 0.55), (3.4, 1.45, 0.72, 0.55),
+                      (4.4, 1.4, 0.48, 0.42), (8.0, 1.4, 0.12, 0.06)])
+    for s in (-1, 1):
+        plate("wing", [(1.75, 2.15, 0), (1.75, 2.2, s * 2.6), (1.95, 2.3, s * 5.5), (3.07, 2.28, s * 5.5), (3.38, 2.18, s * 2.6), (3.38, 2.13, 0)])
+        plate("tail", [(6.9, 1.45, 0), (7.15, 1.45, s * 1.72), (7.95, 1.45, s * 1.72), (8.15, 1.45, 0)])
+        plate("strut", [(2.2, 0.85, s * 0.5), (2.3, 2.15, s * 2.5), (2.42, 2.15, s * 2.5), (2.32, 0.85, s * 0.5)])
+        body("wheel", [(2.45, 0.21, 0.02, 0.05), (2.66, 0.21, 0.21, 0.08), (2.87, 0.21, 0.02, 0.05)], (0, 0, s * 1.27))
+    body("wheel", [(0.6, 0.18, 0.02, 0.05), (0.78, 0.18, 0.18, 0.08), (0.96, 0.18, 0.02, 0.05)])
+    # Thin upright parts need some width to be visible from above.
+    for z in (-0.05, 0.05):
+        plate("fin", [(6.2, 1.5, z), (7.45, 2.72, z), (8.0, 2.72, z), (8.28, 1.5, z)])
+    plate("fin top", [(7.45, 2.72, -0.05), (7.45, 2.72, 0.05), (8.0, 2.72, 0.05), (8.0, 2.72, -0.05)])
+    plate("propeller", [(-0.02, 1.15, -0.95), (0.06, 1.2, -0.95), (0.06, 1.2, 0.95), (-0.02, 1.15, 0.95)])
+    return out
+
+
 def build(name, files, cell, kind, skip):
-    objects = []
+    objects = cessna() if name == "Cessna" else []
     for f, *offset in files:
         objects += [(n, v + np.array(offset), q) for n, v, q in load(SRC / f) if not (skip and re.search(skip, n))]
     if name == "747":

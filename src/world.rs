@@ -1,6 +1,7 @@
 //! The air picture: the radar platform, the targets and their geometry.
 
-use crate::ident::{A10, B52, B747, B757, F15, F16, KC135, TYPES};
+use crate::airways::{Leg, Net};
+use crate::ident::{A10, ATR72, B52, B737, B747, B757, CESSNA, F15, F16, HIGH, KC135, TYPES};
 use crate::dsp::{C32, Rng, wrap};
 use std::f64::consts::FRAC_PI_2;
 
@@ -279,6 +280,8 @@ pub struct Target {
     pub jem: f64,
     /// Slow complex fading (Swerling) state.
     pub fade: C32,
+    /// Civil traffic: the part of the route that it flies now.
+    pub leg: Option<Leg>,
 }
 
 /// What the radar sees of a point.
@@ -314,6 +317,12 @@ impl Scenario {
     ];
 }
 
+/// Civil traffic: the number of airliners and light aircraft, and how far away they fly, nautical miles.
+pub const AIRLINERS: usize = 8;
+pub const LIGHT: usize = 4;
+const AIRWAYS: f64 = 90.0;
+const LOW_REACH: f64 = 32.0;
+
 pub struct World {
     pub platform: Platform,
     pub own: [f64; 3],
@@ -327,6 +336,8 @@ pub struct World {
     /// Scale of the scenario distances: a small dish gets nearer targets.
     near: f64,
     next_id: u32,
+    /// Keep airliners on the airways and some light aircraft at low altitude.
+    pub traffic: bool,
 }
 
 impl World {
@@ -337,7 +348,7 @@ impl World {
             Platform::Ground => (20.0, 0.0),
         };
         let mut w =
-            Self { near: Self::near(platform, reach), platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time, start: time, targets: vec![], scenario, next_id: 1 };
+            Self { near: Self::near(platform, reach), platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time, start: time, targets: vec![], scenario, next_id: 1, traffic: false };
         w.load(scenario);
         w
     }
@@ -352,7 +363,7 @@ impl World {
     pub fn load(&mut self, s: Scenario) {
         self.scenario = s;
         self.start = self.time;
-        self.targets.clear();
+        self.targets.retain(|t| t.leg.is_some());
         // range nm, azimuth deg, altitude ft, speed kt, aspect, cycle s, aircraft
         let list: &[(f64, f64, f64, f64, Turn, f64, usize)] = match s {
             Scenario::Pair => &[(45.0, -8.0, 24e3, 480.0, Turn::Hot, 0.0, F16), (46.5, -5.5, 25e3, 480.0, Turn::Hot, 0.0, F15)],
@@ -390,6 +401,7 @@ impl World {
             kind,
             jem: TYPES[kind].blade_rate(),
             fade: C32::new(0.6, 0.0),
+            leg: None,
         };
         t.heading = self.steer(&t);
         self.targets.push(t);
@@ -398,6 +410,10 @@ impl World {
 
     /// Heading that gives the ordered aspect.
     fn steer(&self, t: &Target) -> f64 {
+        if let Some(l) = &t.leg {
+            let p = l.net.place(l.to);
+            return (p.0 - t.pos[0]).atan2(p.1 - t.pos[1]);
+        }
         let to_radar = (self.own[0] - t.pos[0]).atan2(self.own[1] - t.pos[1]);
         let turn = if t.cycle > 0.0 && ((self.time - self.start) / t.cycle) as u64 % 2 == 1 { Turn::Beam } else { t.turn };
         match turn {
@@ -426,8 +442,12 @@ impl World {
             t.pos[1] += t.speed * t.heading.cos() * dt;
             t.fade = t.fade * k + rng.cn() * (1.0 - k * k).sqrt();
         }
+        self.civil(rng);
         // A target that is past the radar or far away starts again in front.
         for i in 0..self.targets.len() {
+            if self.targets[i].leg.is_some() {
+                continue;
+            }
             let l = self.look(&self.targets[i]);
             let past = l.range < 1.5 * NM || l.range > 150.0 * NM || (self.platform == Platform::Airborne && l.az.abs() > 1.9);
             if past {
@@ -439,13 +459,83 @@ impl World {
                 let t = &mut self.targets[i];
                 // Another aircraft, of any type.
                 t.id = id;
-                t.kind = (rng.u64() % TYPES.len() as u64) as usize;
+                t.kind = (rng.u64() % HIGH as u64) as usize;
                 let ty = &TYPES[t.kind];
                 (t.rcs, t.jem, t.speed) = (ty.rcs, ty.blade_rate(), ty.speed * KT);
                 t.pos = [own[0] + r * az.sin(), own[1] + r * az.cos(), alt];
                 let h = self.steer(&self.targets[i]);
                 self.targets[i].heading = h;
             }
+        }
+    }
+
+    /// The airways near the radar: both ends of each one.
+    pub fn airways(&self) -> Vec<[(f64, f64); 2]> {
+        if self.traffic { Net::high(self.near).near(self.own[0], self.own[1], AIRWAYS * NM * self.near.max(0.3)) } else { vec![] }
+    }
+
+    /// Civil traffic: next waypoints, and new aircraft for those that are far away.
+    fn civil(&mut self, rng: &mut Rng) {
+        if !self.traffic {
+            self.targets.retain(|t| t.leg.is_none());
+            return;
+        }
+        let far = |low: bool, near: f64| if low { LOW_REACH * near.max(0.4) } else { AIRWAYS * near.max(0.3) } * NM;
+        let (own, near, air) = (self.own, self.near, self.platform == Platform::Airborne);
+        self.targets.retain_mut(|t| {
+            let Some(l) = &mut t.leg else { return true };
+            let p = l.net.place(l.to);
+            // Start the turn before the waypoint, for a round corner.
+            if (p.0 - t.pos[0]).hypot(p.1 - t.pos[1]) < 12.0 * t.speed {
+                *l = l.next();
+            }
+            let (x, y) = (t.pos[0] - own[0], t.pos[1] - own[1]);
+            let r = x.hypot(y);
+            r < 1.1 * far(l.net.low, near) && !(air && x.atan2(y).abs() > 1.9 && r > 12.0 * NM)
+        });
+        for (low, most) in [(false, AIRLINERS), (true, LIGHT)] {
+            let have = |w: &Self| w.targets.iter().filter(|t| t.leg.is_some_and(|l| l.net.low == low)).count();
+            // At the start they are in all places. Later, a new one comes from the edge.
+            let first = have(self) == 0;
+            let mut tries = 0;
+            while have(self) < most && tries < 60 {
+                tries += 1;
+                self.airliner(low, far(low, near), first, rng);
+            }
+        }
+    }
+
+    fn airliner(&mut self, low: bool, far: f64, first: bool, rng: &mut Rng) {
+        let net = if low { Net::low(self.near) } else { Net::high(self.near) };
+        let mut f = || f64::from(rng.f32());
+        let (x, y) = (self.own[0] + (2.0 * f() - 1.0) * far, self.own[1] + (2.0 * f() - 1.0) * far);
+        let from = net.node(x, y);
+        let links: Vec<_> = net.links(from).collect();
+        let leg = Leg { net, from, to: links[((f() * links.len() as f64) as usize).min(links.len() - 1)] };
+        let (a, b, k) = (net.place(leg.from), net.place(leg.to), 0.8 * f());
+        let at = (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k);
+        let (x, y) = (at.0 - self.own[0], at.1 - self.own[1]);
+        let r = x.hypot(y);
+        if r > far || r < if first { 0.12 } else { 0.7 } * far || (self.platform == Platform::Airborne && x.atan2(y).abs() > 1.6) {
+            return;
+        }
+        // Aircraft on one airway do not start near each other.
+        if self.targets.iter().any(|t| (t.pos[0] - at.0).hypot(t.pos[1] - at.1) < 0.06 * far) {
+            return;
+        }
+        let (kind, alt) = if low {
+            // Above the hills, 2000 to 4600 ft.
+            (CESSNA, 600.0 + 800.0 * f())
+        } else {
+            let kind = [B737, B737, B737, B757, B747, ATR72][((f() * 6.0) as usize).min(5)];
+            // Eastbound flights use the odd levels, and westbound flights use the even ones.
+            let level = (f() * 5.0).floor() * 2.0 + if kind == ATR72 { 15.0 } else { 29.0 } + f64::from(u8::from(leg.course().sin() < 0.0));
+            (kind, level * 1000.0 * FT * self.near.max(0.35))
+        };
+        self.spawn(r, x.atan2(y), alt, TYPES[kind].speed * KT, Turn::Hot, 0.0, kind);
+        if let Some(t) = self.targets.last_mut() {
+            t.leg = Some(leg);
+            t.heading = leg.course();
         }
     }
 

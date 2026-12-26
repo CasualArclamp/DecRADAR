@@ -73,6 +73,15 @@ sliders. The distance is over the ground. `Flies` selects its direction: to the 
 the map). The aircraft flies to the radar by default and stays at its altitude. To
 see it, set `Tilt` to the elevation that `Hint` shows.
 
+`Civil traffic` in the Target tab keeps 8 airliners and 4 Cessnas in the air. A new one comes from the edge
+when one is far away. The map shows the airways as thin blue lines with a triangle at each waypoint.
+
+- Airliners (737, 757, 747 and ATR-72) fly from waypoint to waypoint. Eastbound flights use the odd levels,
+  and westbound flights use the even ones.
+- The Cessnas fly at 2000 to 4600 ft and 110 kt, not on the airways. Their speed is near that of the ground,
+  so they are difficult to find. Select a low `Tilt`.
+- `Hint` shows their type. The `Hot`, `Beam` and `Cold` buttons do not change their routes.
+
 On the HEIGHT display, a track in the direction of the beam is white, and the other tracks are grey.
 Pulse mode shows no single echoes there, because most of them are the ground.
 
@@ -150,7 +159,7 @@ yourself, drag a box over it. A click makes a small box.
 
 ## Type of the target
 
-Each target is one of 11 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72 or UH-60.
+Each target is one of 12 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60 or Cessna 172.
 In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in its title to go back.
 
 - NCTR gives the type with its probability. Green is a safe decision, and `UNKNOWN` is not safe.

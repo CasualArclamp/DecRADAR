@@ -149,7 +149,7 @@ fn dish_follows() {
 #[test]
 fn faster_than_real_time() {
     for (mode, _) in Mode::ALL {
-        let mut e = Engine::new(Controls { mode, scenario: Scenario::Raid, ..Default::default() }, 1);
+        let mut e = Engine::new(Controls { mode, scenario: Scenario::Raid, traffic: true, ..Default::default() }, 1);
         let t = std::time::Instant::now();
         run(&mut e, 3.0);
         let load = t.elapsed().as_secs_f64() / 3.0;
@@ -1192,4 +1192,79 @@ fn a_pair_has_two_steady_tracks() {
     for ((good, looks), least) in sums.into_inner().unwrap().into_iter().zip([90, 50, 50]) {
         assert!(good * 100 > least * looks, "{good} of {looks}");
     }
+}
+
+/// Civil aircraft are always there, they stay on their routes, and the Cessnas are low and slow.
+#[test]
+fn civil_traffic_does_not_end() {
+    use decradar::world::{AIRLINERS, KT, LIGHT, World};
+    for (platform, reach) in [(Platform::Airborne, 80.0), (Platform::Ground, 115.0), (Platform::Ground, 15.0)] {
+        let mut rng = decradar::dsp::Rng::new(5);
+        let mut w = World::new(platform, Scenario::Pair, reach * NM, 0.0);
+        w.traffic = true;
+        w.step(0.1, &mut rng);
+        let near = World::near(platform, reach * NM);
+        let (mut full, mut off, mut turns, mut ids) = (0, 0f64, 0, std::collections::BTreeSet::new());
+        let mut legs = std::collections::BTreeMap::new();
+        for _ in 0..6000 {
+            w.step(0.2, &mut rng);
+            let civil: Vec<_> = w.targets.iter().filter(|t| t.leg.is_some()).collect();
+            full += i32::from(civil.len() == AIRLINERS + LIGHT);
+            for t in &civil {
+                let l = t.leg.unwrap();
+                // Distance from the line between the two waypoints.
+                let (a, c) = (l.net.place(l.from), l.course());
+                let side = (t.pos[0] - a.0) * c.cos() - (t.pos[1] - a.1) * c.sin();
+                off = off.max(side.abs() / l.net.size);
+                turns += i32::from(legs.insert(t.id, l).is_some_and(|o| o != l));
+                if ids.insert(t.id) && w.time > 5.0 {
+                    let r = w.look(t).range / NM;
+                    assert!(r > 8.0 * near.min(1.0) || near < 0.5, "a new aircraft at {r:.1} nm");
+                }
+                assert!(!l.net.low || (t.pos[2] < 5000.0 * FT && t.speed < 130.0 * KT));
+            }
+        }
+        println!("{platform:?} {reach} nm: full {:.0} %, {} aircraft in 20 min, {turns} new legs, {:.0} % of a leg off the line", f64::from(full) / 60.0, ids.len(), off * 100.0);
+        assert!(full > 5700 && turns > 10 && off < 0.25);
+        w.traffic = false;
+        w.step(0.1, &mut rng);
+        assert_eq!(w.targets.len(), 2);
+    }
+}
+
+/// The radar finds airliners and Cessnas, and its tracks are real aircraft.
+#[test]
+fn radar_tracks_civil_traffic() {
+    let (mut good, mut bad, mut light) = (0, 0, 0);
+    let runs: Vec<_> = (1..9)
+        .map(|seed| {
+            // The Cessnas are far below the aircraft.
+            let tilt = if seed % 2 == 0 { -7.0 } else { 1.0 };
+            std::thread::spawn(move || {
+                let mut e = Engine::new(Controls { mode: Mode::Mprf, scan: 60.0, tilt, traffic: true, ..Default::default() }, seed);
+                run(&mut e, 45.0);
+                let mut n = (0, 0, 0);
+                let low: Vec<_> = e.world.targets.iter().filter(|q| q.leg.is_some_and(|l| l.net.low)).map(|q| e.world.look(q)).map(|l| format!("{:.0} nm {:.0}°/{:.0}° {:.0} kt", l.range / NM, l.az.to_degrees(), l.el.to_degrees(), l.closure / 0.5144)).collect();
+                println!("tilt {tilt}: {low:?}");
+                for t in e.tracks.iter().filter(|t| t.firm()) {
+                    let dt = e.world.time - t.last;
+                    let q = e.world.targets.iter().find(|q| (q.pos[0] - t.pos[0] - t.vel[0] * dt).hypot(q.pos[1] - t.pos[1] - t.vel[1] * dt) < 1.5 * NM);
+                    match q {
+                        Some(q) => {
+                            n.0 += 1;
+                            n.2 += i32::from(q.leg.is_some_and(|l| l.net.low));
+                        }
+                        None => n.1 += 1,
+                    }
+                }
+                n
+            })
+        })
+        .collect();
+    for r in runs {
+        let n = r.join().unwrap();
+        (good, bad, light) = (good + n.0, bad + n.1, light + n.2);
+    }
+    println!("{good} real tracks, {light} of them Cessnas, {bad} false");
+    assert!(good >= 16 && light >= 2 && bad * 8 <= good);
 }

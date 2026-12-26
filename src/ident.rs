@@ -57,7 +57,7 @@ const fn t(name: &'static str, model: usize, rcs: f64, speed: f64, turn: f64, po
 }
 
 /// The types. The engine values are approximate: from the number of blades and the usual speed.
-pub static TYPES: [Type; 11] = [
+pub static TYPES: [Type; 12] = [
     t("F-16", models::F16, 4.0, 520.0, 4.0, Power::Jet, 32.0, 140.0),
     t("F-15", models::F15, 8.0, 520.0, 4.0, Power::Jet, 38.0, 165.0),
     t("A-10", models::A10, 10.0, 320.0, 3.0, Power::Jet, 28.0, 117.0),
@@ -69,6 +69,8 @@ pub static TYPES: [Type; 11] = [
     t("737", models::B737, 25.0, 450.0, 1.0, Power::Jet, 24.0, 86.0),
     t("ATR-72", models::ATR72, 18.0, 270.0, 1.0, Power::Propeller, 6.0, 20.0),
     t("UH-60", models::UH60, 10.0, 140.0, 1.5, Power::Rotor, 4.0, 4.3),
+    // A Cessna 172: two blades at 2400 turns per minute.
+    t("Cessna", models::CESSNA, 2.5, 110.0, 0.5, Power::Propeller, 2.0, 40.0),
 ];
 
 pub const F16: usize = 0;
@@ -79,6 +81,11 @@ pub const KC135: usize = 4;
 pub const C130: usize = 5;
 pub const B747: usize = 6;
 pub const B757: usize = 7;
+pub const B737: usize = 8;
+pub const ATR72: usize = 9;
+pub const CESSNA: usize = 11;
+/// The first types: all that fly at height with the scenarios.
+pub const HIGH: usize = 11;
 
 /// A part that reflects: metres to the nose, to the right wing and up, and its share of the echo.
 #[derive(Clone, Copy)]

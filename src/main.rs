@@ -49,7 +49,8 @@ Options:
   --keys             show the list of keys
   --fighter FT,NM    spawn an aircraft: altitude and distance
   --course DEG       its compass course. Without this, it flies to the radar
-  --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60
+  --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna
+  --no-traffic       no civil aircraft
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --hold-at AZ,NM    with --lock: hold this place
@@ -73,6 +74,7 @@ fn parse() -> Result<Args, String> {
     let mut a = Args { opt: Options { seed: 1, after: 10.0, ..Default::default() }, render: None, secs: 30.0, help: false };
     let mut it = std::env::args().skip(1);
     let c = &mut a.opt.controls;
+    c.traffic = true;
     let (mut tilt, mut scan, mut select, mut any) = (None, None, false, false);
     let (mut band, mut size, mut feed, mut power) = (None, None, None, None);
     let (mut ghz, mut kind, mut track) = (None, None, None);
@@ -126,6 +128,7 @@ fn parse() -> Result<Args, String> {
                 });
             }
             "--select" => select = true,
+            "--no-traffic" => c.traffic = false,
             "--scenario" => {
                 let n: usize = num(val()?)?;
                 c.scenario = Scenario::ALL.get(n.wrapping_sub(1)).ok_or("--scenario needs 1 to 5")?.0;

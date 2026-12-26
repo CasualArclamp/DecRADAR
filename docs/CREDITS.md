@@ -22,7 +22,8 @@ From [FGAddon](https://svn.code.sf.net/p/flightgear/fgaddon/trunk/Aircraft/):
 | A-10 | Lee Elliott, Alexis Bory, David Bastien |
 | UH-60 | Emmanuel Baranger |
 
-The engines of the ATR-72 are not in its file, so `tools/models.py` adds a simple shape.
+The engines of the ATR-72 are not in its file, so `tools/models.py` adds a simple shape. The
+Cessna 172 is not from FlightGear: `tools/models.py` makes a simple shape from the main sizes of the aircraft.
 
 ## Buildings and ships
 
