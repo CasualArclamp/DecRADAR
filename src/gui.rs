@@ -1491,7 +1491,11 @@ impl App {
             p.rect_stroke(r, 0.0, Stroke::new(1.0, OK), StrokeKind::Middle);
         }
         for x in [-v.notch, v.notch] {
-            p.vline(ax.at(x / 1e3), s.plot.y_range(), Stroke::new(1.0, TRACE.gamma_multiply(0.5)));
+            // LPRF uses the notch only at the ranges where the beam sees the ground.
+            for (a, b) in &v.notch_gates {
+                let y = |g: usize| ay.at((g as f64 * w.gate_m() / NM).clamp(bottom, top));
+                p.vline(ax.at(x / 1e3), y(*b)..=y(*a), Stroke::new(1.0, TRACE.gamma_multiply(0.5)));
+            }
         }
         if let Some((az, b)) = self.read_box(&s, Some(rd.clone()), v.az) {
             let gate = |y: f32| ay.inv(y) * NM / w.gate_m() - 0.5;

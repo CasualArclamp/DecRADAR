@@ -41,7 +41,7 @@ column at the left has these tabs:
 | Display | Contents |
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
-| RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. Pulse mode shows an A-scope here. |
+| RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. The two blue lines are the clutter notch, and LPRF has them only at the ranges where the beam sees the ground. Pulse mode shows an A-scope here. |
 | MAP | The ground, the beam and the tracks. North is up. Click a track to lock it. |
 | HEIGHT | Click `HEIGHT` in the title to show it in place of the map. Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
@@ -165,7 +165,8 @@ you point it.
 - A dish on the ground turns with its motors, so it can be behind the keys. Its limit is 85° up.
 - An antenna in the nose goes to 60° up or down, and to 70° from the nose. In Pulse mode, `MTI` has no
   last scan to subtract in manual steering.
-- LPRF of an aircraft radar is almost blind to the side of the nose, also in a scan. Use MPRF or HPRF there.
+- LPRF of an aircraft radar is almost blind to the side of the nose when the beam sees the ground. Point the beam up,
+  or use MPRF or HPRF there.
 
 ## Select a signal with a box
 

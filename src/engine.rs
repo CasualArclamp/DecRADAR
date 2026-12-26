@@ -12,7 +12,7 @@ use crate::sar::{self, Sar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
-use crate::world::{Antenna, BEND, C, Hardware, KT, Look, NM, Platform, Scenario, Target, Turn, World};
+use crate::world::{Antenna, BEND, C, Hardware, KT, Look, NM, Platform, RE, Scenario, Target, Turn, World};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -426,6 +426,8 @@ pub struct View {
     pub wave: Wave,
     pub vm: f64,
     pub notch: f64,
+    /// Range gates in which the notch is in use, first and end.
+    pub notch_gates: Vec<(usize, usize)>,
     pub hw: Hardware,
     pub rd: Option<Arc<RdMap>>,
     pub profile: Arc<Vec<f32>>,
@@ -1051,6 +1053,33 @@ impl Engine {
         spread + still + if self.mode() == Mode::Pulse { 0.0 } else { 4.0 * w.prf() / w.pulses as f64 }
     }
 
+    /// True where the ground in the main beam can be stronger than the noise in one filter: only there
+    /// the notch is necessary. The altitude, the beam and the power give this level. An LPRF gate has
+    /// the ground of one range, and of the ranges beyond the pulse interval.
+    fn ground_gate(&self, w: &Wave, (az, el): (f64, f64), g: f64) -> bool {
+        if self.mode() != Mode::Lprf || self.ctl.platform == Platform::Ground {
+            return true;
+        }
+        let h = self.world.own[2];
+        let spread = 2.0 * self.world.own_speed / self.hw.lambda * az.sin().abs() * self.hw.bw_az;
+        let filters = (spread * w.duration()).max(1.0);
+        let snr = self.hw.snr1(w.tx as f64 * w.tg) * w.pulses as f64 / filters;
+        (0..8).map(|m| (g.rem_euclid(w.gates as f64) + f64::from(m) * w.gates as f64 + 0.5) * w.gate_m()).any(|r| {
+            let slope = h / r - r / (2.0 * RE);
+            // Some gates of margin around the nearest ground, which is very strong.
+            if r < h - 8.0 * w.gate_m() || slope <= 0.0 {
+                return false;
+            }
+            if r < h + 12.0 * w.gate_m() {
+                return true;
+            }
+            let down = (h / r + r / (2.0 * RE)).min(1.0).asin();
+            let beam = 10f64.powf(2.0 * self.hw.pattern_db(0.0, down + el) / 10.0);
+            // The strongest terrain: ten times the mean.
+            snr * beam * slope * w.gate_m() * self.hw.bw_az / r.powi(3) > 0.5
+        })
+    }
+
     /// Make the samples of one CPI and move the world on by its duration.
     fn receive(&mut self, wave: Wave, az: f64, el: f64) -> Cpi {
         let vm = clutter::main_lobe_speed(&self.world, az, el);
@@ -1163,7 +1192,7 @@ impl Engine {
     }
 
     /// CFAR detection on the Doppler map (or on the mean power, for the pulse mode).
-    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 4], power: &[f32], notch: f64, az: f64) -> Vec<Det> {
+    fn detect(&self, cpi: &Cpi, sp: &[Vec<C32>; 4], power: &[f32], notch: f64, (az, el): (f64, f64)) -> Vec<Det> {
         let w = &cpi.wave;
         let (ng, n) = (w.gates, w.pulses);
         let mut out = vec![];
@@ -1222,14 +1251,16 @@ impl Engine {
         // Very strong ground near the radar leaks into all filters of its gate. The leak is 80 to
         // 115 dB below the ground, so an echo must be stronger. HPRF folds all ranges together.
         let leak: Vec<f32> = power.chunks_exact(n).map(|r| if ng < 40 { 0.0 } else { LEAK * r.iter().copied().fold(0.0, f32::max) }).collect();
+        let ground: Vec<bool> = (0..ng).map(|g| self.ground_gate(w, (az, el), g as f64)).collect();
         for k in 0..n {
             let f = circ(k as f64 * bin, w.prf());
-            if f > low && f < high {
-                continue;
-            }
+            let blind = f > low && f < high;
             let at = |g: usize, k: usize| power[(g % ng) * n + k % n];
             for g in w.tx..ng {
                 let p = power[g * n + k];
+                if blind && ground[g] {
+                    continue;
+                }
                 if p < leak[g].max(12.0) || p < at(g, k + 1) || p <= at(g, k + n - 1) {
                     continue;
                 }
@@ -1405,6 +1436,7 @@ impl Engine {
                 let fd = 2.0 * (s.closure - vm) / self.hw.lambda;
                 let base = wave::dwell(self.mode(), self.ctl.scale, 0)[0];
                 let notch = self.notch(s.az, &base) - 4.0 * base.prf() / base.pulses as f64;
+                let notch = if self.ground_gate(&base, (s.az, s.el), base.fold(s.range)) { notch } else { 0.0 };
                 let w = wave::track(self.mode(), self.ctl.scale, s.range, fd, notch, self.altitude(vm), s.wave);
                 if let Some((b, _)) = s.pick {
                     // The box is correct only for the PRF of its map.
@@ -1535,7 +1567,7 @@ impl Engine {
                         self.map.write(self.bar, az, spread(self.hw.bw_az, el), &power, wave.gate_m(), self.world.time, self.frame_s);
                     }
                 }
-                let dets = self.detect(&cpi, &sp, &power, notch, az);
+                let dets = self.detect(&cpi, &sp, &power, notch, (az, el));
                 self.dets = dets.len();
                 let d = self.dwell.as_mut().unwrap();
                 d.dets.push(dets);
@@ -2224,6 +2256,7 @@ impl Engine {
         }
         // The gate at the start of the CPI and the filter for its centre.
         let g = w.fold(s.range);
+        let notch = if self.ground_gate(&w, (s.az, s.el), g) { notch } else { 0.0 };
         let fp = 2.0 * (s.closure - cpi.vm) / self.hw.lambda + w.ramp * 2.0 * s.range / C;
         let ranging = w.ramp > 0.0;
         let bin = w.prf() / n as f64;
@@ -2604,6 +2637,14 @@ impl Engine {
             mode: self.mode(),
             wave: self.last_wave,
             notch: self.notch(az, &self.last_wave),
+            notch_gates: {
+                let on: Vec<bool> = (0..self.last_wave.gates).map(|g| self.ground_gate(&self.last_wave, (az, el), g as f64)).collect();
+                let mut at = 0;
+                on.chunk_by(|a, b| a == b).filter_map(|c| {
+                    at += c.len();
+                    c[0].then_some((at - c.len(), at))
+                }).collect()
+            },
             vm,
             hw: self.hw,
             rd: self.rd.clone(),

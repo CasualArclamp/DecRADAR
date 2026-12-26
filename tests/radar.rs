@@ -1309,8 +1309,9 @@ fn manual_steering_finds_a_target() {
         (Mode::Pulse, Platform::Airborne, 9.0, 20.0),
         (Mode::Hprf, Platform::Airborne, 9.0, 20.0),
         (Mode::Mprf, Platform::Airborne, 9.0, 20.0),
-        // To the side, the ground has all speeds of this low PRF.
-        (Mode::Lprf, Platform::Airborne, 9.0, 3.0),
+        (Mode::Lprf, Platform::Airborne, 9.0, 20.0),
+        // To the side, the ground has all speeds of this low PRF, but the beam does not see it.
+        (Mode::Lprf, Platform::Airborne, 9.0, 45.0),
         (Mode::Mprf, Platform::Airborne, -8.0, 20.0),
         (Mode::Hprf, Platform::Airborne, -8.0, 20.0),
         (Mode::Pulse, Platform::Ground, 35.0, 20.0),
@@ -1347,5 +1348,35 @@ fn manual_steering_finds_a_target() {
         let held = e.stt.is_some_and(|s| (s.range - l.range).abs() < 500.0 && (s.az - l.az).abs() * l.el.cos() < 0.02);
         println!("{mode:?} {platform:?} el {el}: {good} of {firm} tracks are the target, lock {held}");
         assert!(good == 1 && firm == 1 && held);
+    }
+}
+
+/// When the beam looks up, the airborne LPRF also tracks targets far to the side of the nose.
+#[test]
+fn lprf_sees_to_the_side() {
+    for seed in 1..4 {
+        let mut e = Engine::new(Controls { mode: Mode::Lprf, scale: 40.0, tilt: 3.0, traffic: false, ..Default::default() }, seed);
+        e.world.targets.clear();
+        for (i, az) in [-52f64, -37.0, 37.0, 52.0].into_iter().enumerate() {
+            let up = 4f64.to_radians().sin() * 20.0 * NM;
+            e.world.spawn(20.0 * NM, az.to_radians(), e.world.own[2] + up, 220.0, if i % 2 == 0 { Turn::Hot } else { Turn::Cold }, 0.0, 0);
+        }
+        let (mut seen, mut all, mut bad, mut next) = (0, 0, 0, 15.0);
+        while e.world.time < 35.0 {
+            e.step();
+            if e.world.time < next {
+                continue;
+            }
+            next += 1.0;
+            let off = |t: &decradar::engine::Track, x: usize| {
+                let dt = e.world.time - t.last;
+                (0..2).map(|i| (t.pos[i] + t.vel[i] * dt - e.world.targets[x].pos[i]).powi(2)).sum::<f64>().sqrt()
+            };
+            all += 4;
+            seen += (0..4).filter(|x| e.tracks.iter().any(|t| t.firm() && off(t, *x) < 2500.0)).count();
+            bad += e.tracks.iter().filter(|t| t.firm() && (0..4).all(|x| off(t, x) > 2500.0)).count();
+        }
+        println!("seed {seed}: {seen} of {all}, {bad} false");
+        assert!(seen * 100 > all * 90 && bad == 0);
     }
 }
