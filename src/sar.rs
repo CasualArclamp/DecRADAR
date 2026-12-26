@@ -58,8 +58,8 @@ impl Type {
         }
     }
     /// Largest angle from the nose to the middle of a patch, degrees.
-    pub fn aim_limit(self) -> f64 {
-        70.0 - self.sharp().1.to_degrees()
+    pub fn aim_limit(self, gimbal: f64) -> f64 {
+        gimbal.min(70.0) - self.sharp().1.to_degrees()
     }
 }
 
@@ -79,6 +79,8 @@ pub struct Setup {
     pub looks: usize,
     /// Strip and spotlight: find the objects that move, at the same time.
     pub gmti: bool,
+    /// Largest angle between the antenna and the nose, degrees.
+    pub gimbal: f64,
     /// Place for the spotlight. None: the next landmark.
     pub spot: Option<(f64, f64)>,
     /// Height of the image, pixels. A spotlight image has the same width.
@@ -89,7 +91,17 @@ pub struct Setup {
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, aim: 35.0, right: true, looks: 3, gmti: false, spot: None, rows: 720, detail: None }
+        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, aim: 35.0, right: true, looks: 3, gmti: false, gimbal: crate::engine::GIMBAL, spot: None, rows: 720, detail: None }
+    }
+}
+
+impl Setup {
+    /// A landmark that the antenna can see for some time. `back`: degrees from the usual direction, to the nose.
+    pub fn landmark(&self, own: [f64; 3], back: f64) -> (f64, f64) {
+        let d = ((self.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
+        let az = ((self.gimbal - 24.0).min(80.0) - back).to_radians();
+        let side = if self.right { 1.0 } else { -1.0 };
+        scene::landmark(own[0] + side * d * az.sin(), own[1] + d * az.cos())
     }
 }
 
@@ -611,7 +623,7 @@ impl Sar {
                 if kind.patch() {
                     near = near.max((1.0 - deep) * range);
                 }
-                let limit = kind.aim_limit();
+                let limit = kind.aim_limit(n.set.gimbal);
                 let mid = if kind.patch() { n.set.aim.clamp(-limit, limit).to_radians() } else { 0.0 };
                 let plan = Plan {
                     kind: n.set.kind,
@@ -1123,10 +1135,8 @@ impl Sar {
         }
         // The aperture starts when the antenna has turned and the ground is ready.
         own[1] += v * SPOT_DT * (SPOT_N / SPOT_CAST) as f64;
-        let side = if set.right { 1.0 } else { -1.0 };
         let mut centre = set.spot.unwrap_or_else(|| {
-            let d = ((set.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
-            scene::landmark(own[0] + side * d, own[1] + 3000.0)
+            set.landmark(own, 0.0)
         });
         let (dx, dy) = (centre.0 - own[0], centre.1 - own[1]);
         let right = dx >= 0.0;
@@ -1149,6 +1159,14 @@ impl Sar {
         let rc = d.hypot(own[2] + d * d / (2.0 * RE));
         let cos = d / rc;
         let turn = |res: f64| WIDE / res * n.hw.lambda / 2.0 / cos;
+        // The antenna must see the place during the full aperture. The depression angle counts too.
+        let limit = (set.gimbal.to_radians().cos() / cos).clamp(-1.0, 1.0).acos();
+        if a + (turn(set.res) / 2.0).min(0.05) > limit {
+            self.message = Some("GIMBAL LIMIT: SELECT ANOTHER PLACE");
+            self.fill = 0.0;
+            self.job = Job::None;
+            return;
+        }
         let time = |res: f64| {
             // Fly until the angle has changed by this much.
             let end = (a + turn(res)).min(PI - 0.05);
@@ -1160,7 +1178,7 @@ impl Sar {
         // The bandwidth of the pulse is 1 GHz at most.
         let sharp = set.res.max(0.15 / cos);
         let mut across = sharp;
-        while time(across) > if ahead { 20.0 } else { 14.0 } || a + turn(across) > PI - 0.2 || turn(across) > 1.0 {
+        while time(across) > if ahead { 20.0 } else { 14.0 } || a + turn(across) > limit.min(PI - 0.2) || turn(across) > 1.0 {
             across *= 1.1;
         }
         let res = if ahead { sharp.max(across / 4.0) } else { across };

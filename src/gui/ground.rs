@@ -1096,7 +1096,7 @@ impl App {
         // The three types of beam sharpening have one button here, and their own line below it.
         let mut kind = if s.kind.patch() { Type::Dbs } else { s.kind };
         let shown = kind;
-        choice(ui, "Type", &mut kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS"), (Type::Gmti, "GMTI")]);
+        choice(ui, "Type", &mut kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS"), (Type::Gmti, "GMTI")][usize::from(s.gimbal < 90.0)..]);
         if kind != shown {
             s.kind = kind;
         }
@@ -1104,7 +1104,7 @@ impl App {
             choice(ui, "Sharpness", &mut s.kind, &[(Type::Dbs, "DBS"), (Type::Dbs1, "DBS1"), (Type::Dbs2, "DBS2")]);
         }
         if s.kind.patch() {
-            let limit = s.kind.aim_limit();
+            let limit = s.kind.aim_limit(s.gimbal);
             s.aim = s.aim.clamp(-limit, limit);
             slide(ui, "Centre", &mut s.aim, -limit..=limit, 1.0, "°");
         }
@@ -1134,9 +1134,8 @@ impl App {
             s.spot = None;
             let v = self.view.as_ref().map(|v| v.own);
             if let Some(own) = v {
-                let side = if s.right { 1.0 } else { -1.0 };
-                let d = ((s.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
-                s.spot = Some(scene::landmark(own[0] + side * d, own[1] + 9000.0));
+                s.spot = Some(s.landmark(own, 20.0));
+                s.detail = None;
             }
         }
     }

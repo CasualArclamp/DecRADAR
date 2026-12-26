@@ -9,6 +9,7 @@ use crate::clutter::{self, Patch};
 use crate::dsp::{C32, Plans, Rng, circ, db, off_beam, on_beam, resample, spread, wrap};
 use crate::ident::{self, Id, Ident};
 use crate::sar::{self, Sar};
+use crate::radars::{RADARS, Radar};
 use crate::servo::{Axis, Click, Drive};
 use crate::sound::{Echo, Tone};
 use crate::wave::{self, MPRF_NEED, Mode, Wave};
@@ -27,6 +28,10 @@ pub struct Controls {
     pub mode: Mode,
     pub platform: Platform,
     pub antenna: Antenna,
+    /// A real radar of a fighter, from `RADARS`. It has only its own modes.
+    pub radar: Option<usize>,
+    /// A modern digital processor behind the old antenna: all modes, and maps of the ground.
+    pub modern: bool,
     /// The antenna for a lock, on the same mount. None: the search antenna, with its pencil beam.
     pub track: Option<Antenna>,
     pub scenario: Scenario,
@@ -87,29 +92,67 @@ impl Controls {
 /// The mean level in the filters of the notch at which an LPRF gate has ground, relative to the noise.
 const GROUND: f32 = 1.25;
 
-/// The largest angle between the airborne antenna and the nose, degrees.
+/// The largest angle between the airborne antenna and the nose, degrees. A real radar can have less.
 pub const GIMBAL: f64 = 100.0;
 
 impl Controls {
-    /// True if the airborne antenna cannot turn to this direction (radians).
-    pub fn past_gimbal(&self, az: f64, el: f64) -> bool {
-        self.platform == Platform::Airborne && (az.cos() * el.cos()).acos() > GIMBAL.to_radians()
+    /// The real radar in use, without a modern processor.
+    fn original(&self) -> Option<&'static Radar> {
+        self.radar.filter(|_| self.platform == Platform::Airborne && !self.modern).map(|i| &RADARS[i])
+    }
+    pub fn allows(&self, m: Mode) -> bool {
+        self.original().is_none_or(|r| r.modes.contains(&m))
+    }
+    /// The radar can make maps of the ground.
+    pub fn maps(&self) -> bool {
+        self.original().is_none_or(|r| r.maps)
+    }
+    /// The radar has MTI and finds the type of a target.
+    pub fn digital(&self) -> bool {
+        self.original().is_none_or(|r| r.digital)
+    }
+    /// Auto PRF needs two modes.
+    pub fn can_change_prf(&self) -> bool {
+        [Mode::Hprf, Mode::Mprf, Mode::Lprf].into_iter().filter(|&m| self.allows(m)).count() > 1
+    }
+    /// Largest angle between the airborne antenna and the nose, degrees.
+    pub fn gimbal(&self) -> f64 {
+        self.radar.map_or(GIMBAL, |i| RADARS[i].gimbal)
     }
 
-    /// Keep the scan of an airborne antenna in its limit.
+    /// True if the airborne antenna cannot turn to this direction (radians).
+    pub fn past_gimbal(&self, az: f64, el: f64) -> bool {
+        self.platform == Platform::Airborne && (az.cos() * el.cos()).acos() > self.gimbal().to_radians()
+    }
+
+    /// Keep the settings in the limits of the radar.
     pub fn fit(mut self) -> Self {
         if self.platform == Platform::Airborne {
-            self.scan = self.scan.min(GIMBAL);
+            self.scan = self.scan.min(self.gimbal());
+        } else {
+            self.radar = None;
+        }
+        if let Some(r) = self.original().filter(|r| !r.modes.contains(&self.mode)) {
+            self.mode = *r.modes.last().unwrap();
+        }
+        self.auto_prf &= self.can_change_prf();
+        self.mti &= self.digital();
+        self.hear &= self.digital();
+        self.sar.on &= self.maps();
+        self.sar.gimbal = self.gimbal();
+        // A strip map needs an antenna that looks to the side.
+        if self.sar.gimbal < 90.0 && self.sar.kind == sar::Type::Strip {
+            (self.sar.kind, self.sar.res) = (sar::Type::Spot, 1.0);
         }
         self
     }
 
-    /// How far the middle of the scan can move, degrees. An airborne antenna turns to `GIMBAL`.
+    /// How far the middle of the scan can move, degrees. An airborne antenna turns to `gimbal`.
     pub fn centre_limit(&self) -> f64 {
         if self.scan >= 180.0 {
             0.0
         } else if self.platform == Platform::Airborne {
-            (GIMBAL - self.scan).max(0.0)
+            (self.gimbal() - self.scan).max(0.0)
         } else {
             180.0
         }
@@ -132,6 +175,8 @@ impl Default for Controls {
             mode: Mode::Mprf,
             platform: Platform::Airborne,
             antenna: Antenna::of(Platform::Airborne),
+            radar: None,
+            modern: false,
             track: None,
             scenario: Scenario::Pair,
             traffic: false,
@@ -1417,6 +1462,7 @@ impl Engine {
         let (r, up) = if now == Mode::Lprf { (12.0, 0.6) } else { (10.0, 0.9) };
         let lprf = range < r && s.range < 0.95 * self.ctl.scale * NM && s.el > up * self.beams[1].bw_el;
         let ok = |m: Mode| self.avoid.0 != m || self.world.time > self.avoid.1;
+        let ok = |m: Mode| ok(m) && self.ctl.allows(m);
         if hprf && ok(Mode::Hprf) {
             Mode::Hprf
         } else if lprf && ok(Mode::Lprf) {

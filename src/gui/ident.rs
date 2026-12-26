@@ -18,7 +18,7 @@ impl App {
     }
 
     pub(super) fn locked_on(&self) -> bool {
-        !self.c.mapping() && self.view.as_ref().and_then(|v| v.stt.as_ref()).is_some_and(|s| !s.hold)
+        !self.c.mapping() && self.c.digital() && self.view.as_ref().and_then(|v| v.stt.as_ref()).is_some_and(|s| !s.hold)
     }
 
     /// The small display: image, type, engine lines and range profile.

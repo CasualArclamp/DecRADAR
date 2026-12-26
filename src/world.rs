@@ -105,6 +105,8 @@ pub struct Antenna {
     pub feed: Feed,
     /// Transmit power, relative to the usual power of the band.
     pub power: f64,
+    /// More loss than the usual receiver and processor, dB.
+    pub loss_db: f64,
 }
 
 impl Antenna {
@@ -117,7 +119,7 @@ impl Antenna {
     /// An antenna with the usual frequency, type and feed.
     pub fn new(p: Platform, band: Band, size: f64) -> Self {
         let (kind, feed) = if p == Platform::Ground { (Kind::Dish, Feed::Wide) } else { (Kind::Flat, Feed::Pencil) };
-        Self { band, ghz: band.ghz()[1], kind, size, feed, power: 1.0 }
+        Self { band, ghz: band.ghz()[1], kind, size, feed, power: 1.0, loss_db: 0.0 }
     }
     /// Lowest and highest power, relative to the usual power.
     pub const POWER: (f64, f64) = (0.001, 30.0);
@@ -188,7 +190,7 @@ impl Hardware {
         let (_, eff, lobes_db) = a.kind.values();
         let lambda = a.lambda();
         let bw = a.beam().to_radians();
-        let loss_db = if p == Platform::Airborne { 6.0 } else { 8.0 };
+        let loss_db = a.loss_db + if p == Platform::Airborne { 6.0 } else { 8.0 };
         let peak_w = a.usual_w(p) * a.power;
         let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
         let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
