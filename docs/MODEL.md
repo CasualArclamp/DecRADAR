@@ -215,8 +215,13 @@ In a spotlight image, GMTI also corrects the objects that move. Buildings are as
 program first compares two halves of the antenna, which pass the same point one after the other. Fixed ground
 is equal in both and goes away (35 dB). Objects that move stay. The program removes the measured motion
 from the raw samples and tries near values of the speed, and keeps the sharpest result. The object is then
-compact. The program takes it out of the raw samples and puts it at its true place. A strip image has no
-such correction.
+compact. The program takes it out of the raw samples and puts it at its true place.
+
+A strip image uses the same method for each object, with the pulses around the moment at which its Doppler
+is zero. The Doppler then gives the exact change of range, so the program tries only values of the speed
+along the flight. The true place comes from the direction that GMTI measures. The image waits a short time
+for the correction. If the true place is in a part that you see already, the program adds the object there.
+A train is longer than the area that the program corrects, so it can stay out of focus.
 
 The aircraft flies exactly straight, so there is no motion error and no autofocus.
 

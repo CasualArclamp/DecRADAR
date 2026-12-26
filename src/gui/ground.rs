@@ -71,7 +71,18 @@ impl Ground {
                     self.polar[i * DBS_ROWS..(i + 1) * DBS_ROWS].copy_from_slice(&c);
                     self.fresh = true;
                 }
-                Out::Column(i, c) => self.pending.push_back((i, c)),
+                // The radar can send a column again, with an object that it put in focus.
+                Out::Column(i, c) => {
+                    let start = self.next - self.cols.len();
+                    if let Some(p) = self.pending.iter_mut().find(|p| p.0 == i) {
+                        p.1 = c;
+                    } else if i >= start && i < self.next {
+                        self.cols[i - start] = c;
+                        self.drawn = self.drawn.min(i);
+                    } else if i >= self.next || self.cols.is_empty() {
+                        self.pending.push_back((i, c));
+                    }
+                }
                 Out::Image(v, part) => {
                     self.image = Some((v, part));
                     self.fresh = true;
@@ -257,7 +268,7 @@ impl App {
                 let dt = (m.pos.1 - m.away * m.range / own - then) / own;
                 m.pos = (m.pos.0 + m.away * m.az.sin() * dt, m.pos.1 + m.away * m.az.cos() * dt);
             }
-            let focus = self.ground.focus.iter().find(|f| f.0 == m.id && plan.kind == Type::Spot);
+            let focus = self.ground.focus.iter().find(|f| f.0 == m.id);
             if let Some(f) = focus {
                 m.pos = f.1;
             }

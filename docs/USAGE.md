@@ -139,7 +139,8 @@ for the wide map, or set `Movers` to `GMTI` on a strip or a spotlight image.
 
 - Red goes away from the radar, and blue comes nearer. The dots on the wide map have a trail.
 - On an image, the symbol is at the true place. The thin line goes to the wrong place in the image.
-- In a spotlight image, GMTI also puts the object in focus at its true place. The thin line then goes away.
+- In a strip or a spotlight image, GMTI also puts the object in focus at its true place. The thin line then
+  goes away. In a strip, the object can come into a part that you see already.
   An object that moves at less than about 1.5 m/s to or from the radar stays as it is.
 - `MOVERS` shows the range, the azimuth, the speed and the expected error of the place.
 - The radar measures only the speed to or from it. It cannot see an object that moves across the beam, or

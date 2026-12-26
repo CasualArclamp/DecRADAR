@@ -5,7 +5,7 @@ use decradar::dsp::Rng;
 use decradar::gmti::{Found, SLOW};
 use decradar::sar::{DBS_COLS, DBS_HALF, Mark, Out, Plan, Sar, Setup, Type, test_points};
 use decradar::scene;
-use decradar::world::{Antenna, Band, Hardware, Platform, RE, Scenario, World};
+use decradar::world::{Antenna, Band, Hardware, NM, Platform, RE, Scenario, World};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -332,4 +332,54 @@ fn gmti_focuses_on_land() {
     }
     println!("{other} of {n} pixels are new and bright");
     assert!(other < 1500);
+}
+
+/// GMTI puts the movers of a strip in focus at their true places, and removes the wrong ones.
+fn strip_movers(set: Setup, secs: f64) -> (usize, usize) {
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| shoot(Band::X, set, secs));
+        (live(Band::X, Setup { gmti: true, ..set }, secs), a.join().unwrap())
+    });
+    let (a, b) = (b, a);
+    let (first, last) = (*a.cols.keys().next().unwrap() as f64, *b.cols.keys().last().unwrap() as f64);
+    let (mut good, mut all) = (0, 0);
+    println!("{:?} {} m: {} in focus, longest step {:.0} ms", if set.right { "land" } else { "sea" }, a.plan.res, b.focus.len(), b.longest * 1e3);
+    for m in &a.marks {
+        let (w, t) = (a.plan.pixel(m.image.0, m.image.1), a.plan.pixel(m.real.0, m.real.1));
+        let inside = |p: (f64, f64)| p.0 > first + 30.0 && p.0 < last - 30.0 && p.1 > 20.0 && p.1 < set.rows as f64 - 20.0;
+        if !inside(w) || !inside(t) || (w.0 - t.0).abs() < 25.0 {
+            continue;
+        }
+        let near = b.focus.iter().map(|f| (f.1.0 - m.real.0).hypot(f.1.1 - m.real.1)).fold(f64::MAX, f64::min);
+        let reach = 12;
+        let v = [a.peak(t.0, t.1, reach).2, b.peak(t.0, t.1, reach).2, a.peak(w.0, w.1, 6).2, b.peak(w.0, w.1, 6).2];
+        all += 1;
+        good += usize::from(near < 80.0 && (v[1] > v[0] + 6.0 || v[2] - v[3] > 6.0));
+        println!("  {:?} {:.0} m/s moved {:.0} px: symbol error {near:.0} m; true place {:.0} then {:.0} dB; wrong place {:.0} then {:.0} dB", m.kind, m.speed, w.0 - t.0, v[0], v[1], v[2], v[3]);
+    }
+    println!("  {good} of {all} at the true place");
+    (good, all)
+}
+
+#[test]
+fn gmti_focuses_the_strip_at_sea() {
+    // The first ship that moves and that the radar passes after its aperture is full.
+    let ship = scene::points(0.0, (-30_000.0, -12_000.0), (2500.0, 25_000.0)).into_iter().filter(|p| p.lead && p.kind == scene::Kind::Ship && (2.0..6.0).contains(&p.vel[0].abs())).inspect(|p| println!("{:?} {:?}", p.pos, p.vel)).min_by(|a, b| a.pos[1].total_cmp(&b.pos[1])).expect("a ship");
+    let range = ship.pos[0].hypot(6096.0) / NM;
+    let (good, all) = strip_movers(Setup { right: false, range, ..Setup::default() }, ship.pos[1] / 247.0 + 9.0);
+    assert!(all >= 1 && good * 2 > all);
+}
+
+/// The radar must not wait for the focus, also with fine resolution.
+#[test]
+fn strip_focus_is_faster_than_real_time() {
+    let s = shoot(Band::X, Setup { gmti: true, res: 1.0, ..Setup::default() }, 32.0);
+    println!("1 m strip with GMTI: {} in focus, {:.0} % load, longest step {:.0} ms", s.focus.len(), s.load * 100.0, s.longest * 1e3);
+    assert!(s.longest < 0.08 && s.load < 0.75);
+}
+
+#[test]
+fn gmti_focuses_the_strip_on_land() {
+    let (good, all) = strip_movers(Setup::default(), 39.0);
+    assert!(all >= 8 && good * 4 >= all * 3);
 }
