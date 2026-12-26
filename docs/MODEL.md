@@ -69,7 +69,8 @@ PRF then shows at the other. The line of an aircraft stays at one place while th
 The clutter notch removes the ground in the main beam. In LPRF, each gate has the ground of a known range, so the
 aircraft radar calculates how strong the ground can be there: from the altitude, the beam and the power. Gates in
 which the ground is below the noise have no notch. Ground beyond the pulse interval folds in, so a level beam
-still needs the notch.
+still needs the notch. The radar also measures the ground level around each gate, and a gate with no more than the
+noise has no notch.
 
 On the 160 nm scale, Pulse has 14 pulses and LPRF has 32. In a lock the engine selects a PRF that
 keeps the echo clear of the transmitter pulse, the clutter and the altitude return.

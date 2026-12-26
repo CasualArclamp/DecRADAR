@@ -14,6 +14,8 @@ struct Shot {
     cols: BTreeMap<usize, Vec<f32>>,
     marks: Vec<Mark>,
     found: Arc<Found>,
+    /// Fine detail: its plan, image and the part of the aperture.
+    fine: Option<(Arc<Plan>, Arc<Vec<f32>>, f32)>,
     /// Movers in focus, and their places.
     focus: Vec<(u32, (f64, f64))>,
     load: f64,
@@ -39,6 +41,7 @@ fn run(band: Band, set: Setup, secs: f64, clock: bool, from: f64) -> Shot {
     let (mut plan, mut cols, mut marks) = (None, BTreeMap::new(), vec![]);
     let mut found = Arc::default();
     let mut focus = vec![];
+    let mut fine = None;
     let t = std::time::Instant::now();
     let mut longest = 0f64;
     while w.time < secs {
@@ -65,13 +68,14 @@ fn run(band: Band, set: Setup, secs: f64, clock: bool, from: f64) -> Shot {
                     cols.insert(i, c);
                 }
                 Out::Image(v, _) => cols = v.chunks((v.len() as f64).sqrt() as usize).map(<[f32]>::to_vec).enumerate().collect(),
+                Out::Detail(p, v, part) => fine = Some((p, v, part)),
                 Out::Mark(m) => marks.push(m),
                 Out::Movers(f) => found = f,
                 Out::Focus(id, at) => focus.push((id, at)),
             }
         }
     }
-    Shot { plan: plan.expect("a plan"), cols, marks, found, focus, load: t.elapsed().as_secs_f64() / secs, longest }
+    Shot { plan: plan.expect("a plan"), cols, marks, found, fine, focus, load: t.elapsed().as_secs_f64() / secs, longest }
 }
 
 impl Shot {
@@ -137,6 +141,37 @@ fn spotlight_puts_reflectors_at_their_place() {
     let p = test_points(0.0)[2].pos;
     assert!(reflectors(Band::X, Setup { kind: Type::Spot, res: 1.0, spot: Some((p[0], p[1])), ..Setup::default() }, 3.6) >= 2);
     assert!(reflectors(Band::Ku, Setup { kind: Type::Spot, res: 0.3, spot: Some((p[0], p[1])), ..Setup::default() }, 6.0) >= 1);
+}
+
+/// A box on a spotlight image gets a finer scan. The image around it stays, and a reflector has the
+/// same place in both.
+#[test]
+fn a_box_gets_fine_detail() {
+    let p = test_points(0.0)[2].pos;
+    let set = Setup { kind: Type::Spot, res: 1.0, spot: Some((p[0] + 60.0, p[1] - 40.0)), ..Setup::default() };
+    let (s, plain) = std::thread::scope(|t| {
+        let a = t.spawn(|| run(Band::X, Setup { detail: Some(((p[0], p[1]), 60.0)), ..set }, 19.0, false, 0.0));
+        let b = t.spawn(|| run(Band::X, set, 6.0, false, 0.0));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (plan, img, part) = s.fine.as_ref().expect("a fine image");
+    println!("{:.2} m, {} rows, {:.1} s, part {part:.2}, load {:.0} %, longest {:.0} ms", plan.across, plan.rows, plan.time, s.load * 100.0, s.longest * 1e3);
+    assert!(*part == 1.0 && plan.across < 0.2 && plan.res < 0.2);
+    assert_eq!(s.cols.len(), plain.cols.len());
+    let n = plan.rows;
+    let top = (0..n * n).max_by(|&a, &b| img[a].total_cmp(&img[b])).unwrap();
+    // The place of the strongest echo on the ground, in the two images.
+    let fine = plan.world((top / n) as f64 + 0.5, (top % n) as f64 + 0.5, [0.0; 3]);
+    let (c, r) = s.plan.pixel(fine.0, fine.1);
+    let (a, b, v) = s.peak(c - 0.5, r - 0.5, 6);
+    println!("fine {:.1} dB at {c:.1},{r:.1}, coarse {v:.1} dB at {a:.0},{b:.0}", img[top]);
+    // The aircraft moved between the images, so a high object can lie to another side by a small distance.
+    assert!((a + 0.5 - c).abs() < 2.6 && (b + 0.5 - r).abs() < 2.6);
+    // The narrow line: 0.4 m from the peak the echo is weak.
+    let step = (0.4 / plan.px).round() as usize;
+    for k in [top + step, top - step, top + step * n, top - step * n] {
+        assert!(img[k] < img[top] - 12.0, "{} of {}", img[k], img[top]);
+    }
 }
 
 /// Near the flight path the image is coarse along, but each reflector is at its place. Directly ahead
