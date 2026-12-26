@@ -508,6 +508,8 @@ pub struct View {
     /// Range gates in which the notch is in use, first and end.
     pub notch_gates: Vec<(usize, usize)>,
     pub hw: Hardware,
+    /// The search beam on the axis of the antenna. An array has a wider beam away from it.
+    pub axis: Hardware,
     pub rd: Option<Arc<RdMap>>,
     pub profile: Arc<Vec<f32>>,
     pub plots: Vec<Plot>,
@@ -3116,6 +3118,7 @@ impl Engine {
             },
             vm,
             hw: self.hw,
+            axis: self.beams[0],
             rd: self.rd.clone(),
             profile: self.profile.clone(),
             plots: self.plots.iter().copied().collect(),
