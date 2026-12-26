@@ -193,6 +193,11 @@ gives the brightness, the shadows and the random phase.
 - Strip map: each ground line goes into the samples with its phase history and its change of range. The
   processor corrects the change of range and compresses the azimuth with a matched filter.
 - Spotlight: an FFT in two directions makes the image. The resolution improves as the aperture grows.
+- Spotlight near the flight path (less than 17° from the nose): the angle changes slowly, so the resolution along the
+  image is coarser than in range, 4 times at most. The aperture takes up to 20 s. The ground on the other side of
+  the flight path has the same range and Doppler. If the beam covers it, its echo falls on the image. Vehicles on that side
+  are not in the model. The middle of the image stays 0.6° or more from the flight path. Its distance from the point below the aircraft
+  is 0.2 times the altitude or more.
 - Beam sharpening: an FFT of 64 pulses divides the beam into narrow parts. Near the nose, all parts have
   the same Doppler, so the radar shows the beam with no division. The parts are 1/23 of the beam. `DBS1` uses 128 pulses (1/46)
   and `DBS2` 256 pulses (1/92). Their image stays on the ground during a sweep. The model leaves out the bend of the

@@ -139,6 +139,7 @@ impl App {
             Type::Dbs1 | Type::Dbs2 => format!("{:.0} m range rows · {:.0}° sector · click a place for a spotlight image", p.px, 2.0 * p.half.to_degrees()),
             Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
             Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
+            Type::Spot if p.across > 1.05 * p.res => format!("DBS spotlight · {:.1} m in range, {:.1} m along · limited by the flight path", p.res, p.across),
             _ => format!("{:.1} m · {} look{}{} · click a place for a spotlight image", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }),
         });
         let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA", "DOPPLER BEAM SHARPENING 1", "DOPPLER BEAM SHARPENING 2"][kind as usize];
@@ -170,7 +171,11 @@ impl App {
             let up = plan.right;
             note(&p, s.plot.min + vec2(8.0, 6.0), Align2::LEFT_TOP, if up { "near range" } else { "far range" }, TEXT);
             note(&p, pos2(s.plot.min.x + 8.0, s.plot.max.y - 6.0), Align2::LEFT_BOTTOM, if up { "far range" } else { "near range" }, TEXT);
-            note(&p, pos2(s.plot.max.x - 8.0, s.plot.min.y + 6.0), Align2::RIGHT_TOP, "flight north >", TEXT);
+            // A spotlight image near the flight path goes from east to west, not along the flight.
+            let (x, y) = plan.along();
+            let point = (x.atan2(y).to_degrees() / 45.0).round().rem_euclid(8.0) as usize;
+            let name = ["flight north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"][point];
+            note(&p, pos2(s.plot.max.x - 8.0, s.plot.min.y + 6.0), Align2::RIGHT_TOP, &format!("{name} >"), TEXT);
         }
         // Scale bar.
         let metres = nice(per_px * f64::from(ppp) * 130.0);
@@ -193,7 +198,7 @@ impl App {
             Type::Spot => {
                 let part = self.ground.image.as_ref().map_or(0.0, |i| i.1);
                 if part < 1.0 {
-                    note(&p, pos2(s.plot.center().x, s.plot.min.y + 6.0), Align2::CENTER_TOP, &format!("resolution now {:.1} m", (plan.res / f64::from(part.max(0.01))).min(999.0)), AMBER);
+                    note(&p, pos2(s.plot.center().x, s.plot.min.y + 6.0), Align2::CENTER_TOP, &format!("resolution now {:.1} m", (plan.across / f64::from(part.max(0.01))).min(999.0)), AMBER);
                 }
             }
             _ => {

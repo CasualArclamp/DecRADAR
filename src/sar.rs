@@ -104,6 +104,8 @@ pub const DBS_HALF: f64 = PI / 3.0;
 pub struct Plan {
     pub kind: Type,
     pub res: f64,
+    /// Resolution along the image. Near the flight path it is coarser than `res`, the one in range.
+    pub across: f64,
     /// Pixel size on the ground, metres. For the beam-sharpened map: the size of a range row.
     pub px: f64,
     pub rows: usize,
@@ -130,7 +132,7 @@ pub struct Plan {
 
 impl Plan {
     /// The direction on the ground in which the columns go.
-    fn along(&self) -> (f64, f64) {
+    pub fn along(&self) -> (f64, f64) {
         let (x, y) = self.look;
         if self.right { (-y, x) } else { (y, -x) }
     }
@@ -391,6 +393,8 @@ struct Spot {
     dphi: f64,
     m: usize,
     lines: Vec<C32>,
+    /// Amplitude of the ground on the other side of the flight path: it has the same range and Doppler.
+    mirror: f32,
     cast: usize,
     raw: Vec<C32>,
     /// Difference of two parts of the antenna that pass the same point one after the other: without
@@ -416,6 +420,8 @@ const SPOT_N: usize = 2048;
 /// Lines of ground that one step prepares, and the time of a step.
 const SPOT_CAST: usize = 128;
 const SPOT_DT: f64 = 0.02;
+/// Smallest angle between the flight path and the middle of a spotlight image, radians.
+const NOSE: f64 = 0.01;
 
 struct Wide {
     plan: Arc<Plan>,
@@ -586,6 +592,7 @@ impl Sar {
                 let plan = Plan {
                     kind: n.set.kind,
                     res: 0.0,
+                    across: 0.0,
                     rows: DBS_ROWS,
                     px: ((far - near) / DBS_ROWS as f64).max(8.0),
                     looks: 2,
@@ -661,6 +668,7 @@ impl Sar {
             half: 0.0,
             kind: Type::Strip,
             res,
+            across: res,
             px,
             rows,
             looks,
@@ -1085,18 +1093,24 @@ impl Sar {
         // The aperture starts when the antenna has turned and the ground is ready.
         own[1] += v * SPOT_DT * (SPOT_N / SPOT_CAST) as f64;
         let side = if set.right { 1.0 } else { -1.0 };
-        let centre = set.spot.unwrap_or_else(|| {
+        let mut centre = set.spot.unwrap_or_else(|| {
             let d = ((set.range * NM).powi(2) - own[2] * own[2]).max(1e6).sqrt();
             scene::landmark(own[0] + side * d, own[1] + 3000.0)
         });
         let (dx, dy) = (centre.0 - own[0], centre.1 - own[1]);
         let right = dx >= 0.0;
-        let d = dx.hypot(dy);
-        self.az = dx.atan2(dy);
-        // Near the flight path the angle does not change, so there is no aperture.
-        let a = self.az.abs();
-        if a < 0.3 || a > PI - 0.45 || d < 0.6 * own[2] {
-            self.message = Some(if a > 1.0 { "THE PLACE IS BEHIND: SELECT ANOTHER ONE" } else { "NO SAR NEAR THE FLIGHT PATH" });
+        // Directly ahead no angle changes, and directly below there is no range on the ground. Then the
+        // middle of the image is a small distance to the side.
+        let (d, least) = (dx.hypot(dy), 0.2 * own[2]);
+        let most = if d < least { PI / 2.0 } else { PI };
+        let az = if right { 1.0 } else { -1.0 } * dx.abs().atan2(dy).clamp(NOSE, most);
+        let d = d.max(least);
+        let (dx, dy) = (d * az.sin(), d * az.cos());
+        centre = (own[0] + dx, own[1] + dy);
+        self.az = az;
+        let a = az.abs();
+        if a > PI - 0.45 {
+            self.message = Some("THE PLACE IS BEHIND: SELECT ANOTHER ONE");
             self.fill = 0.0;
             self.job = Job::None;
             return;
@@ -1109,27 +1123,38 @@ impl Sar {
             let end = (a + turn(res)).min(PI - 0.05);
             (dy - dx.abs() / end.tan()) / v
         };
-        let mut res = set.res;
-        while time(res) > 14.0 || a + turn(res) > PI - 0.2 {
-            res *= 1.1;
+        // Near the flight path the angle changes slowly. The radar then divides the beam by Doppler, as in
+        // beam sharpening, with a long aperture. The range stays finer than the angle.
+        let ahead = a < 0.3;
+        // The bandwidth of the pulse is 1 GHz at most.
+        let sharp = set.res.max(0.15 / cos);
+        let mut across = sharp;
+        while time(across) > if ahead { 20.0 } else { 14.0 } || a + turn(across) > PI - 0.2 || turn(across) > 1.0 {
+            across *= 1.1;
         }
-        let t = time(res);
+        let res = if ahead { sharp.max(across / 4.0) } else { across };
+        let t = time(across);
         let middle = own[1] + v * t / 2.0;
         let l = (dx / dx.hypot(centre.1 - middle), (centre.1 - middle) / dx.hypot(centre.1 - middle));
         let px = 0.8 * res;
         let dv = px / 2.0;
         let dphi = n.hw.lambda / (2.0 * cos * dv * SPOT_N as f64);
-        let rows = set.rows.clamp(ROWS.0, ROWS.1);
+        // The image stops before the ground directly below.
+        let rows = set.rows.clamp(ROWS.0, ROWS.1).min(((1.6 * d / px) as usize).max(64));
         let size = px * rows as f64;
         let slant = |d: f64| d.hypot(own[2] + d * d / (2.0 * RE));
         let g = Gates::new(slant(d - size / 2.0), slant(d + size / 2.0), res * cos, cos);
-        let m = (turn(res) / dphi) as usize;
+        let m = (turn(across) / dphi) as usize;
+        // The beam also sees the other side of the flight path when it is wide enough.
+        let mirror = 2.0 * n.hw.pattern_db(2.0 * l.0.abs().asin(), 0.0);
+        let mirror = if l.1 > 0.0 && mirror > -35.0 { 10f64.powf(mirror / 20.0) as f32 } else { 0.0 };
         let noise = (noise_m2(n.hw, own[2], rc, t) * m as f64).sqrt() * g.scale;
         let plan = Arc::new(Plan {
             mid: 0.0,
             half: 0.0,
             kind: Type::Spot,
             res,
+            across,
             px,
             rows,
             looks: 1,
@@ -1140,7 +1165,7 @@ impl Sar {
             aperture: v * t,
             time: t,
             band: m as f64 / t,
-            limited: res > 1.02 * set.res,
+            limited: across > 1.02 * set.res,
         });
         if !self.again {
             self.out.push(Out::Start(plan.clone()));
@@ -1157,6 +1182,7 @@ impl Sar {
             dphi,
             m,
             lines: vec![C32::default(); cells],
+            mirror,
             cast: 0,
             raw: vec![],
             diff: vec![],
@@ -1206,7 +1232,14 @@ impl Sar {
                     let from = (q.centre.0 - look.0 * d + along.0 * v, q.centre.1 - look.1 * d + along.1 * v);
                     let id = (j as u64) ^ (q.centre.0.to_bits() ^ q.centre.1.to_bits().rotate_left(17));
                     let ray = Ray { id, from, dir: look, width: q.dv };
-                    cast(&ray, q.alt, ((d - half - 30.0).max(100.0), d + half + 30.0 + 60.0 * q.alt / d), &q.g, table, o);
+                    let ground = ((d - half - 30.0).max(100.0), d + half + 30.0 + 60.0 * q.alt / d);
+                    cast(&ray, q.alt, ground, &q.g, table, o);
+                    if q.mirror > 0.0 {
+                        let ray = Ray { id: !id, from: (2.0 * own[0] - from.0, from.1), dir: (-look.0, look.1), width: q.dv };
+                        let mut other = vec![C32::default(); o.len()];
+                        cast(&ray, q.alt, ground, &q.g, table, &mut other);
+                        o.iter_mut().zip(other).for_each(|(a, b)| *a += b * q.mirror);
+                    }
                 }
             });
             s.lines = lines;
@@ -1280,7 +1313,7 @@ impl Sar {
             s.done = to;
         }
         self.fill = s.done as f32 / s.m as f32;
-        self.message = None;
+        self.message = (s.mirror > 0.1).then_some("LEFT AND RIGHT OVERLAP");
         if s.done == s.m || n.w.time - s.shown > 0.24 && s.done > 8 {
             s.shown = n.w.time;
             if s.done == s.m {
