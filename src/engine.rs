@@ -117,7 +117,8 @@ impl Controls {
     }
     /// Largest angle between the airborne antenna and the nose, degrees.
     pub fn gimbal(&self) -> f64 {
-        self.radar.map_or(GIMBAL, |i| RADARS[i].gimbal)
+        let own = if self.antenna.kind == crate::world::Kind::Array { crate::world::ARRAY_SCAN } else { GIMBAL };
+        self.radar.map_or(own, |i| RADARS[i].gimbal)
     }
 
     /// True if the airborne antenna cannot turn to this direction (radians).
@@ -262,7 +263,12 @@ pub struct Track {
     var: [f64; 3],
     /// Hits that confirm the track: two when the Doppler agrees also.
     need: u32,
+    /// Time of the last beam that an array sent to this track.
+    asked: f64,
 }
+
+/// An array sends a beam to each track after this time, seconds.
+const UPDATE: f64 = 1.0;
 
 /// Speed noise of a target that turns with about 1.5 g, for the track filter.
 const TURN: f64 = 15.0 * 15.0;
@@ -478,6 +484,8 @@ pub struct View {
     pub az: f64,
     pub el: f64,
     pub bar: usize,
+    /// Array: this beam goes to a track.
+    pub visit: bool,
     /// The mode in use: Auto PRF can change it in a lock.
     pub mode: Mode,
     pub wave: Wave,
@@ -671,6 +679,10 @@ pub struct Engine {
     frame_start: f64,
     frame_s: f64,
     dwell: Option<Dwell>,
+    /// Array: the direction of this dwell when it is a beam to a track, and not a part of the scan.
+    visit: Option<(f64, f64)>,
+    /// The last dwell was a beam to a track.
+    visited: bool,
     /// The first of the two CPIs of a Pulse scan.
     first: Option<Cpi>,
     pub stt: Option<Stt>,
@@ -742,6 +754,8 @@ impl Engine {
             frame_start: 0.0,
             frame_s: 5.0,
             dwell: None,
+            visit: None,
+            visited: false,
             first: None,
             stt: None,
             tracks: vec![],
@@ -790,7 +804,7 @@ impl Engine {
     fn track_snr(&self, s: &Stt) -> f64 {
         let high = self.world.own[2] + s.range * s.el.sin();
         let level = |h: &Hardware| 10.0 * (h.snr1(1e-6) * h.air(self.world.own[2], high, s.range)).log10();
-        f64::from(s.snr_db) + level(&self.beams[1]) - level(&self.hw)
+        f64::from(s.snr_db) + level(&self.beams[1].steered(s.az, s.el)) - level(&self.hw)
     }
 
     pub fn control(&mut self, c: Controls) {
@@ -817,6 +831,7 @@ impl Engine {
         if old.platform != c.platform || old.antenna.usual() != c.antenna.usual() {
             self.beams = c.beams();
             self.hw = self.beams[0];
+            self.sar.stop();
             self.patch_time = -1.0;
             self.world = World::new(c.platform, c.scenario, c.scene(), self.world.time);
             self.clear();
@@ -1578,7 +1593,7 @@ impl Engine {
 
     /// Fly and map the ground for a short time.
     fn map_ground(&mut self) {
-        self.hw = self.beams[0];
+        self.hw = self.beams[0].steered(self.sar.az, 0.0);
         self.clicks.clear();
         let dt = self.sar.step(&self.world, &self.hw, self.ctl.sar);
         self.world.step(dt, &mut self.rng);
@@ -1639,6 +1654,7 @@ impl Engine {
             }
             None => {
                 if self.dwell.is_none() {
+                    self.visit = self.due();
                     // LPRF keeps its PRF for one scan of all bars, and for 2 s or more. A change at each beam position
                     // would move the line of an aircraft many times each second. Each bar gets the other PRF the next time.
                     let turn = match (self.mode(), self.ctl.steer) {
@@ -1659,9 +1675,11 @@ impl Engine {
                     self.dwell = Some(Dwell { waves, next: 0, dets: vec![], beams: vec![], heard: vec![] });
                 }
                 let d = self.dwell.as_ref().unwrap();
-                (d.waves[d.next], self.az, self.scan_el(), d.next)
+                let (a, e) = self.visit.unwrap_or((self.az, self.scan_el()));
+                (d.waves[d.next], a, e, d.next)
             }
         };
+        self.hw = self.hw.steered(az, el);
         // The angle that the radar believes (az, el), and where the beam is (true_az, true_el).
         let (mut az, mut el) = (az, el);
         let (mut true_az, mut true_el) = (az, el);
@@ -1783,7 +1801,9 @@ impl Engine {
                     let plots = self.resolve(&d, cpi.vm);
                     self.hear(&d, &plots);
                     self.associate(plots);
-                    self.advance();
+                    if self.visit.take().is_none() {
+                        self.advance();
+                    }
                 }
             }
         }
@@ -2282,7 +2302,7 @@ impl Engine {
                     let t = &mut self.tracks[i];
                     let dt = now - t.last;
                     // The same target in the next beam position: no new hit.
-                    let fresh = dt > same_pass || self.ctl.steer.is_some() && now - t.seen > same_pass;
+                    let fresh = dt > same_pass || self.ctl.steer.is_some() && now - t.seen > same_pass || self.visit.is_some() && dt > 0.0;
                     // Kalman filter for a target that can turn with about 1.5 g.
                     let [x, c, v] = t.var;
                     let turn = TURN * dt;
@@ -2350,6 +2370,7 @@ impl Engine {
                         hits: 1,
                         last: now,
                         seen: now,
+                        asked: 0.0,
                         snr_db: p.snr_db,
                         // The Doppler gives the speed along the beam, but not across it.
                         var: [noise, 0.0, if radial.is_some() { 200f64.powi(2) } else { 400f64.powi(2) }],
@@ -2435,6 +2456,30 @@ impl Engine {
             self.dir = -self.dir;
         }
         self.end_bar();
+    }
+
+    /// An array can put its beam on a track between two beams of the scan. A new track gets a second look
+    /// immediately, and each track gets a look each second. Not more than each second beam goes to a track.
+    fn due(&mut self) -> Option<(f64, f64)> {
+        let now = self.world.time;
+        if !self.beams[0].array || self.ctl.steer.is_some() || self.mode() == Mode::Pulse || std::mem::take(&mut self.visited) {
+            return None;
+        }
+        let span = self.ctl.scan.to_radians();
+        let mut best: Option<(f64, usize, (f64, f64))> = None;
+        for (i, t) in self.tracks.iter().enumerate() {
+            let wait = if t.firm() || t.asked > t.last { UPDATE } else { -1.0 };
+            let late = now - t.last.max(t.asked) - wait;
+            let dt = now - t.last;
+            let l = self.world.look_at(std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt), [0.0; 3]);
+            if late > 0.0 && self.ctl.from_middle(l.az).abs() < span && !self.ctl.past_gimbal(l.az, l.el) && best.is_none_or(|b| late > b.0) {
+                best = Some((late, i, (l.az, l.el)));
+            }
+        }
+        let (_, i, beam) = best?;
+        self.tracks[i].asked = now;
+        self.visited = true;
+        Some(beam)
     }
 
     fn end_bar(&mut self) {
@@ -2597,7 +2642,7 @@ impl Engine {
             let strict = low && s.good > 40;
             let wide = if s.memory { (0.35 + 0.04 * s.coast).min(0.7) } else { (0.35 + 0.4 * s.coast).min(0.8) };
             // The wide feed has less gain than the pencil beam, on transmit and on receive.
-            let less = 2.0 * (self.beams[1].gain_db - self.hw.gain_db).max(0.0);
+            let less = 2.0 * (self.beams[1].steered(s.az, s.el).gain_db - self.hw.gain_db).max(0.0);
             let usual = if strict { 10f64.powf((s.level - less - 15.0) / 10.0) as f32 } else { 0.0 };
             let window = match mode {
                 Mode::Lprf => w.prf(),
@@ -2912,7 +2957,7 @@ impl Engine {
     pub fn view(&self, load: f32) -> View {
         let (az, el) = match &self.stt {
             Some(s) => (s.az, s.el),
-            None => (self.az, self.scan_el()),
+            None => self.visit.unwrap_or((self.az, self.scan_el())),
         };
         let vm = clutter::main_lobe_speed(&self.world, az, el);
         View {
@@ -2920,6 +2965,7 @@ impl Engine {
             az,
             el,
             bar: self.bar,
+            visit: self.visit.is_some() && self.stt.is_none(),
             mode: self.mode(),
             wave: self.last_wave,
             notch: self.notch(az, &self.last_wave),

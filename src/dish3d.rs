@@ -249,7 +249,7 @@ fn feed(c: &mut Canvas, dish: &M, kind: Kind) {
             }
             c.spin(dish, &[[0.0, 0.64], [0.10, 0.66], [0.21, 0.71], [0.21, 0.74], [0.0, 0.75]], 40, |_| WHITE);
         }
-        Kind::Flat => {}
+        Kind::Flat | Kind::Array => {}
     }
 }
 
@@ -314,7 +314,7 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
 
     if pose.plate {
         // A slotted plate or a small reflector on two gimbals.
-        if pose.kind == Kind::Flat {
+        if pose.kind.plate() {
             c.slots(&dish);
         } else {
             c.reflector(&dish, 0.27);
@@ -326,14 +326,14 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
         c.bar([0.0, 0.6, 0.0], [0.0, 0.1, 0.0], 0.16, CASE);
     } else {
         const DEPTH: f32 = 0.27;
-        if pose.kind == Kind::Flat {
+        if pose.kind.plate() {
             c.slots(&dish);
         } else {
             c.reflector(&dish, DEPTH);
         }
         // Something fixed to the reflector: a frame on its skirt or on its surface.
         let bolts = [0.15f32, 0.75, 1.35, 1.8, 2.4, 3.0, 3.3, 3.9, 4.5, 4.95, 5.5, 6.1];
-        for t in bolts.into_iter().filter(|_| pose.kind != Kind::Flat) {
+        for t in bolts.into_iter().filter(|_| !pose.kind.plate()) {
             let out = turn(&dish, [t.cos(), t.sin(), 0.0]);
             let side = turn(&dish, [-t.sin(), t.cos(), 0.0]);
             let m: M = [side, dish[2], out, at(&dish, [1.02 * t.cos(), 1.02 * t.sin(), DEPTH - 0.05])];

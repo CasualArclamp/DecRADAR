@@ -68,10 +68,16 @@ pub enum Kind {
     Cassegrain,
     /// A flat plate with slots. It has low sidelobes.
     Flat,
+    /// A fixed plate of many small antennas. It moves its beam with the phase of each one, with no motors.
+    Array,
 }
 
 impl Kind {
-    pub const ALL: [(Kind, &'static str); 3] = [(Kind::Dish, "Dish"), (Kind::Cassegrain, "Cassegrain"), (Kind::Flat, "Flat")];
+    pub const ALL: [(Kind, &'static str); 4] = [(Kind::Dish, "Dish"), (Kind::Cassegrain, "Cassegrain"), (Kind::Flat, "Flat"), (Kind::Array, "Array")];
+    /// A flat plate, not a reflector.
+    pub fn plate(self) -> bool {
+        matches!(self, Kind::Flat | Kind::Array)
+    }
     pub fn name(self) -> &'static str {
         Self::ALL.iter().find(|k| k.0 == self).unwrap().1
     }
@@ -80,7 +86,7 @@ impl Kind {
         match self {
             Kind::Dish => (70.0, 0.60, [-30.0, -40.0]),
             Kind::Cassegrain => (65.0, 0.66, [-26.0, -38.0]),
-            Kind::Flat => (70.0, 0.61, [-35.0, -48.0]),
+            Kind::Flat | Kind::Array => (70.0, 0.61, [-35.0, -48.0]),
         }
     }
 }
@@ -154,6 +160,10 @@ impl Antenna {
     pub fn fit(mut self, p: Platform) -> Self {
         let [lo, _, hi] = self.band.ghz();
         self.ghz = self.ghz.clamp(lo, hi);
+        // The array is fixed in the nose of an aircraft. A ground antenna turns on its mount.
+        if p == Platform::Ground && self.kind == Kind::Array {
+            self.kind = Kind::Flat;
+        }
         let (a, b) = self.limits(p);
         self.size = self.size.clamp(a, b);
         self.power = self.power.clamp(Self::POWER.0, Self::POWER.1);
@@ -176,7 +186,14 @@ pub struct Hardware {
     pub loss_db: f64,
     /// Loss in air at sea level, dB/km, one way.
     pub air_db: f64,
+    /// A fixed array: the beam moves with no motors.
+    pub array: bool,
+    /// Gain that the array loses because its beam points away from its axis, dB, one way.
+    pub scan_db: f64,
 }
+
+/// Largest angle between the beam of an array and its axis, degrees.
+pub const ARRAY_SCAN: f64 = 60.0;
 
 /// The value at which the difference is equal to the sum, in beam widths: 1 / (2 a q). The field of a
 /// beam is exp(-a x x) with -3 dB at half a width (a = 0.6 ln 10), and the two beams are at +q and -q
@@ -195,7 +212,19 @@ impl Hardware {
         let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
         let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
         let bw_el = if wide { (5.0 * bw).min(30f64.to_radians()) } else { bw };
-        Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db }
+        Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db, array: a.kind == Kind::Array, scan_db: 0.0 }
+    }
+    /// The beam of an array that points `az` and `el` away from the axis of the array. From there, the array
+    /// looks smaller by the cosine of the angle: the beam becomes wider in that direction, and the gain
+    /// decreases. Each small antenna also has less gain to the side. Together: cosine to the power 1.5.
+    pub fn steered(self, az: f64, el: f64) -> Self {
+        if !self.array {
+            return self;
+        }
+        let least = (ARRAY_SCAN + 10.0).to_radians().cos();
+        let (ca, ce) = (az.cos().max(least), el.cos().max(least));
+        let scan_db = 15.0 * (ca * ce).log10();
+        Self { bw_az: self.bw_az / ca, bw_el: self.bw_el / ce, gain_db: self.gain_db + scan_db, scan_db, ..self }
     }
     /// Loss in the air on the way out and back, as a power factor. The air gets thin with
     /// height (`h1` to `h2`, metres), and the loss with it.
