@@ -1501,6 +1501,8 @@ fn real_radars_have_only_their_modes() {
     let f14d = c("f14d", Mode::Lprf, false);
     assert!(f14d.mode == Mode::Mprf && f14d.auto_prf && f14d.mapping() && f14d.digital() && f14d.allows(Mode::Pulse) && f14d.scan == 65.0);
     let ex = c("f15ex", Mode::Lprf, false);
+    assert!(ex.antenna.kind == Kind::Array && c("typhoon", Mode::Mprf, false).beams()[0].steered(1.0, 0.0).scan_db > -0.6);
+    assert!(c("f15", Mode::Mprf, false).antenna.kind == Kind::Flat);
     assert!(ex.mode == Mode::Lprf && ex.mapping() && ex.scan == 60.0 && ex.sar.kind == decradar::sar::Type::Spot);
     let f15 = c("f15", Mode::Pulse, false);
     assert!(f15.mode == Mode::Mprf && f15.auto_prf && !f15.mapping());

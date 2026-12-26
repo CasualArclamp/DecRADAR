@@ -38,7 +38,8 @@ The second row has the radars of six fighters. Each one has only the modes that 
 | `Typhoon` | Captor-E | HPRF, MPRF, LPRF, Auto PRF, SAR | ±100° |
 
 The buttons of the other modes are dark. The F-4S and the F-14A also have no MTI and do not find the
-type of a target. The F-15EX has the antenna of the AN/APG-63(V)3, the radar of the last F-15C (Golden Eagle).
+type of a target. The F-15EX and the Typhoon have the generic `Array` antenna, with track beams, `NCTR` in the scan and a
+scan during a lock. The F-15EX has the antenna of the AN/APG-63(V)3, the radar of the last F-15C (Golden Eagle).
 
 `Modern DSP` in the bar at the top puts a modern digital processor behind the old antenna. Then the radar has
 all modes, and SAR. The antenna and its scan limit stay the same. These antennas cannot look to the side, so

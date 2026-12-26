@@ -82,12 +82,13 @@ the LPRF of the AN/APG-82(V)1 and the other values are estimates:
 | AN/AWG-9 | Flat, 0.91 m | 10 kW | -4 dB | 110 nm |
 | AN/APG-71 | Flat, 0.91 m | 10 kW | -6 dB | 122 nm |
 | AN/APG-63 | Flat, 0.91 m | 5.2 kW | -1 dB | 83 nm |
-| AN/APG-82(V)1 | Flat, 0.91 m | 20 kW | -6 dB | 143 nm |
-| Captor-E | Flat, 0.70 m | 14 kW | -5 dB | 100 nm |
+| AN/APG-82(V)1 | Array, 0.91 m | 20 kW | -6 dB | 143 nm |
+| Captor-E | Array, 0.70 m | 14 kW | -5 dB | 100 nm |
 
 The loss contains the receiver, the integration and the pulse length. The pulses and the PRFs are those of this
-program, not those of the real radars. The Captor-E and the AN/APG-82(V)1 move their beams as a mechanical antenna does: the fast
-electronic scan is not in the model. `Modern DSP` assumes that the processor measures the phase of each
+program, not those of the real radars. The Captor-E and the AN/APG-82(V)1 use the generic `Array` of this program: see above. The
+array of the Captor-E is on a mount that turns it by 40° to each side, so its beam reaches ±100°, and only
+the angle above 40° has a scan loss. These are not models of the real arrays. `Modern DSP` assumes that the processor measures the phase of each
 transmitted pulse. The Doppler modes and SAR need this.
 
 ## Modes

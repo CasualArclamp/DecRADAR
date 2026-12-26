@@ -96,7 +96,7 @@ pub const RADARS: [Radar; 6] = [
         digital: true,
         maps: true,
         gimbal: 60.0,
-        kind: Kind::Flat,
+        kind: Kind::Array,
         ghz: 9.8,
         size: 0.91,
         peak_w: 20e3,
@@ -111,7 +111,7 @@ pub const RADARS: [Radar; 6] = [
         digital: true,
         maps: true,
         gimbal: 100.0,
-        kind: Kind::Flat,
+        kind: Kind::Array,
         ghz: 9.7,
         size: 0.7,
         peak_w: 14e3,
@@ -121,7 +121,7 @@ pub const RADARS: [Radar; 6] = [
 
 impl Radar {
     pub fn antenna(&self) -> Antenna {
-        // Airborne X band has 20 kW in this program.
-        Antenna { band: Band::X, ghz: self.ghz, kind: self.kind, size: self.size, feed: Feed::Pencil, power: self.peak_w / 20e3, loss_db: self.loss_db }
+        // Airborne X band has 20 kW in this program. The array of the Captor-E is on a mount that turns it.
+        Antenna { band: Band::X, ghz: self.ghz, kind: self.kind, size: self.size, feed: Feed::Pencil, power: self.peak_w / 20e3, loss_db: self.loss_db, turn: if self.id == "typhoon" { 40.0 } else { 0.0 } }
     }
 }
