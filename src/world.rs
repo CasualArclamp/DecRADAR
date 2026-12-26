@@ -1,7 +1,7 @@
 //! The air picture: the radar platform, the targets and their geometry.
 
 use crate::airways::{Leg, Net};
-use crate::ident::{A10, ATR72, B52, B737, B747, B757, CESSNA, F15, F16, HIGH, KC135, TYPES};
+use crate::ident::{A10, ATR72, B52, B737, B747, B757, CESSNA, F16, HIGH, KC135, MIG29, SU33, TYPES};
 use crate::dsp::{C32, Rng, wrap};
 use std::f64::consts::FRAC_PI_2;
 
@@ -308,7 +308,7 @@ pub enum React {
 
 /// Fighters, bombers, tankers, transports and helicopters of an air force.
 pub fn military(kind: usize) -> bool {
-    kind < 6 || kind == 10
+    kind < 6 || kind == 10 || kind == MIG29 || kind == SU33
 }
 
 /// A pilot starts the turn this long after the warning, seconds.
@@ -422,13 +422,13 @@ impl World {
         self.targets.retain(|t| t.leg.is_some());
         // range nm, azimuth deg, altitude ft, speed kt, aspect, cycle s, aircraft
         let list: &[(f64, f64, f64, f64, Turn, f64, usize)] = match s {
-            Scenario::Pair => &[(45.0, -8.0, 24e3, 480.0, Turn::Hot, 0.0, F16), (46.5, -5.5, 25e3, 480.0, Turn::Hot, 0.0, F15)],
+            Scenario::Pair => &[(45.0, -8.0, 24e3, 480.0, Turn::Hot, 0.0, MIG29), (46.5, -5.5, 25e3, 480.0, Turn::Hot, 0.0, SU33)],
             Scenario::LookDown => &[(30.0, 12.0, 1500.0, 450.0, Turn::Hot, 0.0, F16)],
-            Scenario::Beam => &[(30.0, 10.0, 18e3, 460.0, Turn::Hot, 25.0, F15)],
-            Scenario::Chase => &[(12.0, 3.0, 19e3, 430.0, Turn::Cold, 0.0, F15)],
+            Scenario::Beam => &[(30.0, 10.0, 18e3, 460.0, Turn::Hot, 25.0, SU33)],
+            Scenario::Chase => &[(12.0, 3.0, 19e3, 430.0, Turn::Cold, 0.0, MIG29)],
             Scenario::Raid => &[
                 (38.0, -40.0, 26e3, 480.0, Turn::Hot, 0.0, F16),
-                (40.0, -30.0, 22e3, 500.0, Turn::Hot, 0.0, F15),
+                (40.0, -30.0, 22e3, 500.0, Turn::Hot, 0.0, SU33),
                 (52.0, -12.0, 30e3, 450.0, Turn::Hot, 0.0, B52),
                 (33.0, 0.0, 12e3, 440.0, Turn::Hot, 30.0, F16),
                 (27.0, 14.0, 20e3, 440.0, Turn::Beam, 0.0, B757),

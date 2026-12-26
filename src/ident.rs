@@ -57,7 +57,7 @@ const fn t(name: &'static str, model: usize, rcs: f64, speed: f64, turn: f64, po
 }
 
 /// The types. The engine values are approximate: from the number of blades and the usual speed.
-pub static TYPES: [Type; 12] = [
+pub static TYPES: [Type; 14] = [
     t("F-16", models::F16, 4.0, 520.0, 4.0, Power::Jet, 32.0, 140.0),
     t("F-15", models::F15, 8.0, 520.0, 4.0, Power::Jet, 38.0, 165.0),
     t("A-10", models::A10, 10.0, 320.0, 3.0, Power::Jet, 28.0, 117.0),
@@ -71,6 +71,9 @@ pub static TYPES: [Type; 12] = [
     t("UH-60", models::UH60, 10.0, 140.0, 1.5, Power::Rotor, 4.0, 4.3),
     // A Cessna 172: two blades at 2400 turns per minute.
     t("Cessna", models::CESSNA, 2.5, 110.0, 0.5, Power::Propeller, 2.0, 40.0),
+    // Two RD-33 engines, and two AL-31F engines. The blade numbers and the shaft speeds are estimates.
+    t("MiG-29", models::MIG29, 5.0, 520.0, 4.0, Power::Jet, 29.0, 173.0),
+    t("Su-33", models::SU33, 12.0, 520.0, 4.0, Power::Jet, 23.0, 170.0),
 ];
 
 pub const F16: usize = 0;
@@ -84,6 +87,8 @@ pub const B757: usize = 7;
 pub const B737: usize = 8;
 pub const ATR72: usize = 9;
 pub const CESSNA: usize = 11;
+pub const MIG29: usize = 12;
+pub const SU33: usize = 13;
 /// The first types: all that fly at height with the scenarios.
 pub const HIGH: usize = 11;
 
