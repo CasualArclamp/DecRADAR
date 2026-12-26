@@ -8,7 +8,7 @@ mod ident;
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
 use crate::ident::TYPES;
-use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
+use crate::engine::{Box2, Cmd, Controls, GIMBAL, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -839,13 +839,14 @@ impl App {
             heading(ui, "SCAN");
             self.mode_state(ui);
             choice(ui, &format!("Scale {}", self.u.dist), &mut self.c.scale, &self.u.scales());
-            choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
+            let widest = if self.c.platform == Platform::Airborne { (GIMBAL, "±100°") } else { (180.0, "360°") };
+            choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), widest]);
             let mut manual = self.c.steer.is_some();
             choice(ui, "Steering", &mut manual, &[(false, "Scan"), (true, "Manual")]);
             if manual != self.c.steer.is_some() {
                 self.set_steer(manual);
             }
-            if self.c.scan < 180.0 {
+            if self.c.scan < 180.0 && self.c.centre_limit() > 0.0 {
                 let limit = self.c.centre_limit();
                 self.c.centre = self.c.middle();
                 slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
@@ -1095,6 +1096,9 @@ impl App {
                     ("Drag on RANGE-DOPPLER or A-SCOPE", "lock the signal in the box"),
                     ("Arrows, Enter", "move the cursor, lock at the cursor"),
                     ("Ctrl + arrows", "move the scan centre and the tilt. SAR: the range"),
+    ("Knobs", "SAR image: drag up or down. Double-click: usual value"),
+    ("Wheel", "zoom the map or the SAR image at the pointer"),
+    ("Middle button", "hold to move the map or the image. Double-click: reset"),
                     ("S", "manual steering: the arrows move the beam, Enter locks in it"),
                     ("1 2 3 4 5", "Pulse, HPRF, MPRF, LPRF, SAR"),
                     ("L", "lock the best track"),

@@ -9,6 +9,52 @@ use crate::scene;
 /// dB of the black and the white end of the grey scale, sigma zero.
 const GREY: (f32, f32) = (-33.0, 2.0);
 
+/// Zoom and centre of a display. The centre is an image pixel, or metres north and east of the aircraft.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    zoom: f64,
+    centre: (f64, f64),
+}
+
+/// Where the image is on the screen: pixel `from` is at `at`, and an image pixel has `zoom` screen pixels.
+struct Place {
+    from: (f64, f64),
+    at: egui::Pos2,
+    zoom: f64,
+}
+
+impl Look {
+    /// The wheel zooms at the pointer, and the middle button moves the picture. `usual`: the look
+    /// with no zoom. `unit`: how much one point is with no zoom, to the right and down.
+    fn change(ui: &mut Ui, name: &str, resp: &egui::Response, now: Option<Look>, usual: (f64, f64), unit: (f64, f64), least: f64) -> Option<Look> {
+        let plot = resp.rect;
+        let mut l = now.unwrap_or(Look { zoom: 1.0, centre: usual });
+        let wheel = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        if let Some(q) = resp.hover_pos().filter(|_| wheel != 0.0) {
+            let d = q - plot.center();
+            let old = l.zoom;
+            l.zoom = (old * (f64::from(wheel) * 0.004).exp()).clamp(least, 40.0);
+            let k = 1.0 / old - 1.0 / l.zoom;
+            l.centre.0 += f64::from(d.x) * unit.0 * k;
+            l.centre.1 += f64::from(d.y) * unit.1 * k;
+        }
+        if resp.dragged_by(egui::PointerButton::Middle) {
+            let d = resp.drag_delta();
+            l.centre.0 -= f64::from(d.x) * unit.0 / l.zoom;
+            l.centre.1 -= f64::from(d.y) * unit.1 / l.zoom;
+        }
+        let next = (now.is_some() || l != Look { zoom: 1.0, centre: usual }).then_some(l);
+        let l = next?;
+        // The way back to the usual picture.
+        let at = pos2(plot.center().x, plot.max.y - 8.0);
+        let text = format!("zoom {:.1} · reset", l.zoom);
+        let field = Align2::CENTER_BOTTOM.anchor_size(at, vec2(110.0, 16.0));
+        let reset = ui.interact(field, ui.id().with((name, "reset")), Sense::click());
+        note(&ui.painter().with_clip_rect(plot), at, Align2::CENTER_BOTTOM, &text, if reset.hovered() { Color32::WHITE } else { AMBER });
+        if reset.clicked() || resp.double_clicked_by(egui::PointerButton::Middle) || l.zoom <= 1.0 && least >= 1.0 && wheel < 0.0 { None } else { Some(l) }
+    }
+}
+
 /// What the ground displays keep.
 #[derive(Default)]
 pub struct Ground {
@@ -35,12 +81,27 @@ pub struct Ground {
     drawn: usize,
     /// Beam sharpening: first column, number of columns, and row of each pixel.
     table: Vec<[u16; 3]>,
+    /// The look for which the table is correct.
+    spread: Option<Look>,
+    /// Width of the strip display, columns.
+    shown: usize,
     /// A new image height, and the time since it is stable.
     want: Option<(usize, Instant)>,
+    /// Zoom of the image, and the kind and place of the image that it belongs to.
+    look: Option<Look>,
+    looked: (Option<Type>, (f64, f64)),
+    /// What the zoomed picture shows: the look, the next column and the gain.
+    seen: Option<(Look, usize, u32, usize, usize)>,
+    near: Picture,
+    /// The knobs: gain in dB, and contrast in steps of two times.
+    bright: f32,
+    contrast: f32,
+    /// Zoom of the map.
+    map_look: Option<Look>,
     map: Picture,
     map_rows: VecDeque<Vec<Color32>>,
     /// Metres for each pixel, width, height, ground radar, and the top row of the map.
-    map_key: Option<(u64, usize, usize, bool)>,
+    map_key: Option<(u64, usize, usize, bool, u32)>,
     map_top: i64,
 }
 
@@ -97,8 +158,40 @@ impl Ground {
     }
 }
 
-fn grey(db: f32, gain: f32) -> Color32 {
-    Color32::from_gray((((db + gain - GREY.0) / (GREY.1 - GREY.0)).clamp(0.0, 1.0) * 255.0) as u8)
+/// Grey from 0 to 1. `tone`: gain in dB, and contrast around the middle grey.
+fn level(db: f32, tone: (f32, f32)) -> f32 {
+    (((db + tone.0 - GREY.0) / (GREY.1 - GREY.0) - 0.5) * tone.1 + 0.5).clamp(0.0, 1.0)
+}
+
+fn grey(db: f32, tone: (f32, f32)) -> Color32 {
+    Color32::from_gray((level(db, tone) * 255.0) as u8)
+}
+
+/// A knob: drag up or down, or use the wheel. A double-click sets the usual value.
+fn knob(ui: &mut Ui, at: egui::Pos2, name: &str, v: &mut f32, r: (f32, f32), usual: f32, text: &str) {
+    const R: f32 = 15.0;
+    let field = Rect::from_center_size(at, vec2(58.0, 64.0));
+    let resp = ui.interact(field, ui.id().with(name), Sense::click_and_drag());
+    let wheel = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    *v = (*v + (wheel * 0.3 - resp.drag_delta().y) * (r.1 - r.0) / 150.0).clamp(r.0, r.1);
+    if resp.double_clicked() {
+        *v = usual;
+    }
+    let p = ui.painter();
+    p.rect_filled(field, 0.0, SCOPE.gamma_multiply(0.85));
+    p.text(at - vec2(0.0, 30.0), Align2::CENTER_TOP, name, font(10.5), MUTED);
+    p.text(at + vec2(0.0, 30.0), Align2::CENTER_BOTTOM, text, font(10.5), TEXT);
+    // The scale goes from lower left to lower right.
+    let turn = |x: f32| {
+        let a = (-135.0 + 270.0 * (x - r.0) / (r.1 - r.0)).to_radians();
+        vec2(a.sin(), -a.cos())
+    };
+    let arc = |a: f32, b: f32| (0..=24).map(|i| at + turn(a + (b - a) * i as f32 / 24.0) * R).collect::<Vec<_>>();
+    p.line(arc(r.0, r.1), Stroke::new(2.0, LINE));
+    p.line(arc(usual, *v), Stroke::new(2.0, TRACE));
+    p.circle_filled(at, R - 4.0, if resp.hovered() || resp.dragged() { SELECT } else { LINE });
+    p.circle_stroke(at, R - 4.0, Stroke::new(1.0, MUTED));
+    p.line_segment([at + turn(*v) * 3.0, at + turn(*v) * (R - 4.0)], Stroke::new(2.0, Color32::WHITE));
 }
 
 /// Colour of a mover: red goes away, blue comes nearer.
@@ -131,6 +224,16 @@ impl App {
         s.spot = Some((x, y));
     }
 
+    /// Gain and contrast of the image.
+    fn tone(&self) -> (f32, f32) {
+        (self.gain + self.ground.bright, 2f32.powf(self.ground.contrast))
+    }
+    /// A number that changes with the tone.
+    fn tone_mark(&self) -> u32 {
+        let t = self.tone();
+        t.0.to_bits() ^ t.1.to_bits().rotate_left(11)
+    }
+
     pub(super) fn sar_image(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
         let Some(v) = self.view.clone() else { return };
         let plan = self.ground.plan.clone();
@@ -150,17 +253,38 @@ impl App {
             return;
         };
         let ppp = ui.ctx().pixels_per_point();
+        // An image of another place ends the zoom. A spotlight makes a new image of the same place.
+        let now = (Some(kind), match kind {
+            Type::Strip => (self.ground.starts as f64, 0.0),
+            Type::Spot => plan.origin,
+            _ => (0.0, 0.0),
+        });
+        let old = self.ground.looked;
+        // Without a click, the middle of a spotlight moves a small distance from image to image.
+        let play = if kind == Type::Spot { plan.rows as f64 * plan.px / 4.0 } else { 0.5 };
+        if old.0 != now.0 || (old.1.0 - now.1.0).hypot(old.1.1 - now.1.1) > play {
+            self.ground.look = None;
+        }
+        self.ground.looked = now;
+        let look = self.ground.look;
+        let mut sector = egui::Pos2::ZERO;
         let place = match kind {
             Type::Strip => self.draw_strip(&s, &plan, v.own_vel[1], dt),
             Type::Spot => self.draw_spot(&s, &plan),
-            _ => self.draw_dbs(&s, &plan, v.own),
+            _ => {
+                sector = self.draw_dbs(&s, &plan, v.own);
+                Place { from: (0.0, 0.0), at: s.plot.min, zoom: 1.0 }
+            }
         };
         let p = s.painter();
         // Screen place of an image pixel, and the opposite.
-        let first = self.ground.next.saturating_sub(s.w) as f64;
-        let to_screen = |c: f64, r: f64| place.min + vec2((c - if kind == Type::Strip { first } else { 0.0 }) as f32, r as f32) / ppp;
+        let to_screen = |c: f64, r: f64| place.at + vec2(((c - place.from.0) * place.zoom) as f32, ((r - place.from.1) * place.zoom) as f32) / ppp;
+        let to_image = |q: egui::Pos2| {
+            let d = (q - place.at) * ppp;
+            (place.from.0 + f64::from(d.x) / place.zoom, place.from.1 + f64::from(d.y) / place.zoom)
+        };
         let base = plan.from(v.own);
-        let per_px = if kind.sector() { Self::sector_view(&s, &plan, v.own).0 } else { plan.px };
+        let per_px = if kind.sector() { Self::sector_view(&s, &plan, v.own, look).0 } else { plan.px / place.zoom };
         if !kind.sector() {
             if self.hint {
                 self.draw_marks(&p, &plan, to_screen);
@@ -180,7 +304,7 @@ impl App {
         // Scale bar.
         let metres = nice(per_px * f64::from(ppp) * 130.0);
         let long = (metres / per_px) as f32 / ppp;
-        let end = s.plot.max - vec2(12.0, 14.0);
+        let end = s.plot.max - vec2(144.0, 14.0);
         let label = if metres >= 1000.0 { format!("{:.0} km", metres / 1000.0) } else { format!("{metres:.0} m") };
         note(&p, end - vec2(long / 2.0, 8.0), Align2::CENTER_BOTTOM, &label, Color32::WHITE);
         p.rect_filled(Rect::from_min_max(end - vec2(long, 2.0), end), 0.0, Color32::WHITE);
@@ -188,11 +312,20 @@ impl App {
             Type::Strip => {
                 let near = plan.near / NM;
                 let far = near + plan.rows as f64 * plan.px / NM;
-                let a = Axis(if plan.right { near } else { far }, if plan.right { far } else { near }, place.min.y, place.min.y + plan.rows as f32 / ppp);
-                s.y_ticks(a, &even(near, far, 4, |v| format!("{:.1}", v * self.u.far)), false);
-                let a = s.x(first * plan.px / 1000.0, (first + s.w as f64) * plan.px / 1000.0);
-                let step = nice(s.w as f64 * plan.px / 4000.0);
-                let ticks: Vec<_> = (0..60).map(|i| ((a.0 / step).ceil() + f64::from(i)) * step).filter(|v| *v <= a.1).map(|v| (v, if step < 1.0 { format!("{v:.1} km") } else { format!("{v:.0} km") })).collect();
+                let n = plan.rows as f64;
+                // The rows that the display shows.
+                let (top, end) = (to_image(s.plot.min).1.clamp(0.0, n), to_image(s.plot.max).1.clamp(0.0, n));
+                let at = |r: f64| if plan.right { near + (far - near) * r / n } else { far - (far - near) * r / n };
+                let a = Axis(at(top), at(end), to_screen(0.0, top).y, to_screen(0.0, end).y);
+                let fine = usize::from(place.zoom > 2.0) + 1;
+                if end - top > 1.0 {
+                    s.y_ticks(a, &even(at(top).min(at(end)), at(top).max(at(end)), 4, |v| format!("{:.fine$}", v * self.u.far)), false);
+                }
+                let (first, wide) = (to_image(s.plot.min).0, s.w as f64 / place.zoom);
+                let a = s.x(first * plan.px / 1000.0, (first + wide) * plan.px / 1000.0);
+                let step = nice(wide * plan.px / 4000.0);
+                let digits = (-step.log10().floor()).max(0.0) as usize;
+                let ticks: Vec<_> = (0..60).map(|i| ((a.0 / step).ceil() + f64::from(i)) * step).filter(|v| *v <= a.1).map(|v| (v, format!("{v:.digits$} km"))).collect();
                 s.x_ticks(a, &ticks, false);
             }
             Type::Spot => {
@@ -202,7 +335,7 @@ impl App {
                 }
             }
             _ => {
-                let own = place.max;
+                let own = sector;
                 let far = (plan.near + DBS_ROWS as f64 * plan.px) / NM;
                 let near = if kind.patch() { plan.near / NM } else { 0.0 };
                 let u = self.u;
@@ -240,16 +373,29 @@ impl App {
         }
         s.border();
         let plot = s.plot;
-        let resp = ui.interact(plot, ui.id().with("sar"), Sense::click());
+        let resp = ui.interact(plot, ui.id().with("sar"), Sense::click_and_drag());
+        let (centre, unit) = if kind.sector() {
+            let (m, ox, oy) = Self::sector_view(&s, &plan, v.own, None);
+            let m1 = m * f64::from(ppp);
+            (((s.w as f64 / 2.0 - ox) * m, (oy - s.h as f64 / 2.0) * m), (m1, -m1))
+        } else {
+            (to_image(plot.center()), (f64::from(ppp), f64::from(ppp)))
+        };
+        let at = plot.max - vec2(98.0, 38.0);
+        let g = &mut self.ground;
+        let (b, c) = (format!("{:+.0} dB", g.bright + 0.0), format!("× {:.1}", 2f32.powf(g.contrast)));
+        knob(ui, at, "Bright", &mut g.bright, (-20.0, 20.0), 0.0, &b);
+        knob(ui, at + vec2(62.0, 0.0), "Contrast", &mut g.contrast, (-2.0, 2.0), 0.0, &c);
+        self.ground.look = Look::change(ui, "sar", &resp, look, centre, unit, 1.0);
         if let Some(q) = resp.interact_pointer_pos()
             && resp.clicked()
         {
-            let d = (q - place.min) * ppp;
             let at = if kind.sector() {
-                let d = (q - place.max) * ppp;
+                let d = (q - sector) * ppp;
                 (base[0] + f64::from(d.x) * per_px, base[1] - f64::from(d.y) * per_px)
             } else {
-                plan.world(f64::from(d.x) + if kind == Type::Strip { first } else { 0.0 }, f64::from(d.y), v.own)
+                let (c, r) = to_image(q);
+                plan.world(c, r, v.own)
             };
             self.spotlight(at.0, at.1);
         }
@@ -362,7 +508,46 @@ impl App {
         }
     }
 
-    fn draw_strip(&mut self, s: &Scope, plan: &Plan, speed: f64, dt: f32) -> Rect {
+    /// Draw a zoomed part of an image on the processor, with smooth steps between the image pixels.
+    fn draw_near(&mut self, s: &Scope, look: Look, size: (usize, usize), rows: usize, at: impl Fn(&Ground, usize, usize) -> Option<f32>) -> Place {
+        let (tone, mark) = (self.tone(), self.tone_mark());
+        let g = &mut self.ground;
+        let z = look.zoom;
+        let from = (look.centre.0 - s.w as f64 / 2.0 / z, look.centre.1 - s.h as f64 / 2.0 / z);
+        // With no zoom, the pixels stay whole.
+        let from = if z == 1.0 { (from.0.round(), from.1.round()) } else { from };
+        let key = (look, if size.0 == 0 { g.next } else { g.drawn }, mark, s.w, s.h);
+        if g.seen != Some(key) {
+            let split = |i: usize, f: f64| {
+                let x = f + (i as f64 + 0.5) / z - 0.5;
+                (x.floor(), (x - x.floor()) as f32)
+            };
+            let across: Vec<_> = (0..s.w).map(|i| split(i, from.0)).collect();
+            // The image columns that show, in grey, one time only.
+            let first = across[0].0.max(0.0) as usize;
+            let last = across[s.w - 1].0.max(0.0) as usize + 1;
+            let part: Vec<f32> = (first..=last).flat_map(|c| (0..rows).map(move |r| (c, r))).map(|(c, r)| at(g, c, r).map_or(-1.0, |d| level(d, tone))).collect();
+            let get = |c: f64, r: f64| if c < first as f64 || c > last as f64 || r < 0.0 || r >= rows as f64 { -1.0 } else { part[(c as usize - first) * rows + r as usize] };
+            let mut px = Vec::with_capacity(s.w * s.h);
+            for j in 0..s.h {
+                let (r, b) = split(j, from.1);
+                px.extend(across.iter().map(|&(c, a)| {
+                    let q = [get(c, r), get(c + 1.0, r), get(c, r + 1.0), get(c + 1.0, r + 1.0)];
+                    if q.iter().any(|v| *v < 0.0) {
+                        return SCOPE;
+                    }
+                    Color32::from_gray((((q[0] * (1.0 - a) + q[1] * a) * (1.0 - b) + (q[2] * (1.0 - a) + q[3] * a) * b) * 255.0) as u8)
+                }));
+            }
+            g.near.set(s.ui, "near", s.w, s.h, px);
+            g.seen = Some(key);
+        }
+        g.near.draw(&s.painter(), s.plot);
+        Place { from, at: s.plot.min, zoom: z }
+    }
+
+    fn draw_strip(&mut self, s: &Scope, plan: &Plan, speed: f64, dt: f32) -> Place {
+        let (tone, mark) = (self.tone(), self.tone_mark());
         let g = &mut self.ground;
         // Columns come in groups: give them out at the speed of the flight.
         if !self.c.paused {
@@ -384,12 +569,22 @@ impl App {
                     }
                 }
             }
-            while g.cols.len() > s.w {
+            // Old columns stay for some time: a zoomed picture can move back to them.
+            while g.cols.len() > 4 * s.w {
                 g.cols.pop_front();
             }
         }
+        g.shown = s.w;
+        if let Some(l) = g.look {
+            // The picture stays on one place of the ground. The columns of the last seconds can change.
+            return self.draw_near(s, l, (0, 0), plan.rows, |g, c, r| {
+                let start = g.next - g.cols.len();
+                g.cols.get(c.checked_sub(start)?)?.get(r).copied()
+            });
+        }
+        let g = &mut self.ground;
         let (w, h) = (s.w, plan.rows);
-        let key = (w, h, self.gain.to_bits(), g.starts);
+        let key = (w, h, mark, g.starts);
         let start = g.next - g.cols.len();
         // The texture is a ring: column i is always at i modulo the width.
         if g.key != Some(key) {
@@ -397,14 +592,14 @@ impl App {
             g.pic.set(s.ui, "sar", w, h, vec![SCOPE; w * h]);
             g.drawn = start;
         }
-        g.drawn = g.drawn.max(start);
+        g.drawn = g.drawn.max(start).max(g.next.saturating_sub(w));
         while g.drawn < g.next {
             let x = g.drawn % w;
             let n = (g.next - g.drawn).min(w - x);
             let mut px = vec![SCOPE; n * h];
             for i in 0..n {
                 for (r, v) in g.cols[g.drawn + i - start].iter().enumerate() {
-                    px[r * n + i] = grey(*v, self.gain);
+                    px[r * n + i] = grey(*v, tone);
                 }
             }
             if let Some(t) = &mut g.pic.tex {
@@ -425,30 +620,41 @@ impl App {
                 p.image(t.id(), Rect::from_min_max(pos2(x, place.min.y), place.max), Rect::from_min_max(pos2(0.0, 0.0), pos2(u, 1.0)), Color32::WHITE);
             }
         }
-        place
+        Place { from: (g.next.saturating_sub(w) as f64, 0.0), at: place.min, zoom: 1.0 }
     }
 
-    fn draw_spot(&mut self, s: &Scope, plan: &Plan) -> Rect {
+    fn draw_spot(&mut self, s: &Scope, plan: &Plan) -> Place {
         let n = plan.rows;
+        if let Some(l) = self.ground.look {
+            if self.ground.fresh {
+                (self.ground.fresh, self.ground.seen, self.ground.key) = (false, None, None);
+            }
+            return self.draw_near(s, l, (n, n), n, |g, c, r| g.image.as_ref().filter(|i| c < n && i.0.len() == n * n).map(|i| i.0[c * n + r]));
+        }
         let ppp = s.ui.ctx().pixels_per_point();
         let off = |a: usize| ((a as f32 - n as f32) / 2.0).floor() / ppp;
         let place = Rect::from_min_size(s.plot.min + vec2(off(s.w), off(s.h)), vec2(n as f32, n as f32) / ppp);
+        let (tone, mark) = (self.tone(), self.tone_mark());
         let g = &mut self.ground;
-        let key = (n, n, self.gain.to_bits(), g.starts);
+        let key = (n, n, mark, g.starts);
         if let Some((v, _)) = g.image.as_ref().filter(|i| i.0.len() == n * n) {
             if g.fresh || g.key != Some(key) {
                 g.key = Some(key);
                 g.fresh = false;
-                let px = (0..n * n).map(|i| grey(v[i % n * n + i / n], self.gain)).collect();
+                let px = (0..n * n).map(|i| grey(v[i % n * n + i / n], tone)).collect();
                 g.pic.set(s.ui, "sar", n, n, px);
             }
             g.pic.draw(&s.painter(), place);
         }
-        place
+        Place { from: (0.0, 0.0), at: place.min, zoom: 1.0 }
     }
 
     /// Metres on the ground for each pixel of a sector, and the pixel of the aircraft: x and y.
-    fn sector_view(s: &Scope, plan: &Plan, own: [f64; 3]) -> (f64, f64, f64) {
+    fn sector_view(s: &Scope, plan: &Plan, own: [f64; 3], look: Option<Look>) -> (f64, f64, f64) {
+        if let Some(l) = look {
+            let m = Self::sector_view(s, plan, own, None).0 / l.zoom;
+            return (m, s.w as f64 / 2.0 - l.centre.0 / m, s.h as f64 / 2.0 + l.centre.1 / m);
+        }
         let ground = |r: f64| (r * r - own[2] * own[2]).max(1.0).sqrt();
         let (w, h) = (s.w as f64, s.h as f64);
         let far = ground(plan.near + DBS_ROWS as f64 * plan.px);
@@ -469,14 +675,17 @@ impl App {
         (m, w / 2.0 - (b[0] + b[1]) / 2.0 / m, h / 2.0 + (b[2] + b[3]) / 2.0 / m)
     }
 
-    fn draw_dbs(&mut self, s: &Scope, plan: &Plan, own: [f64; 3]) -> Rect {
-        let (m, ox, oy) = Self::sector_view(s, plan, own);
+    fn draw_dbs(&mut self, s: &Scope, plan: &Plan, own: [f64; 3]) -> egui::Pos2 {
+        let look = self.ground.look;
+        let (m, ox, oy) = Self::sector_view(s, plan, own, look);
         let (w, h) = (s.w, s.h);
         // The ground is dim below the movers.
-        let gain = self.gain - if plan.kind == Type::Gmti { 9.0 } else { 0.0 };
+        let gain = self.tone().0 - if plan.kind == Type::Gmti { 9.0 } else { 0.0 };
+        let (tone, mark) = (self.tone(), self.tone_mark());
         let g = &mut self.ground;
-        let key = (w, h, self.gain.to_bits(), g.starts);
-        if g.key.map(|k| (k.0, k.1, k.3)) != Some((w, h, g.starts)) || g.table.len() != w * h {
+        let key = (w, h, mark, g.starts);
+        if g.key.map(|k| (k.0, k.1, k.3)) != Some((w, h, g.starts)) || g.table.len() != w * h || g.spread != look {
+            g.spread = look;
             let across = DBS_COLS as f64 / (2.0 * plan.half);
             g.table = (0..w * h)
                 .map(|i| {
@@ -506,14 +715,14 @@ impl App {
                 }
                 let i = c as usize * DBS_ROWS + r as usize;
                 let v = if n == 1 { polar[i] } else { crate::dsp::db((0..n as usize).map(|k| power[i + k * DBS_ROWS]).sum::<f32>() / f32::from(n)) };
-                if polar[i] == f32::NEG_INFINITY { SCOPE } else { grey(v, gain) }
+                if polar[i] == f32::NEG_INFINITY { SCOPE } else { grey(v, (gain, tone.1)) }
             });
             let px = px.collect();
             g.pic.set(s.ui, "sar", w, h, px);
         }
         g.pic.draw(&s.painter(), s.plot);
-        // The last corner of this rectangle is the place of the aircraft.
-        Rect::from_min_max(s.plot.min, s.plot.min + vec2(ox as f32, oy as f32) / s.ui.ctx().pixels_per_point())
+        // The place of the aircraft.
+        s.plot.min + vec2(ox as f32, oy as f32) / s.ui.ctx().pixels_per_point()
     }
 
     /// Objects that move: a square where the image shows them, and a line to their true place.
@@ -545,18 +754,49 @@ impl App {
         let full = !sar && self.c.scan >= 180.0;
         let scale = if sar { 1.2 * self.c.sar.range } else { self.c.scale };
         let below = if ground || full { 0.5 } else if sar { 0.3 } else { 0.12 };
-        let own = pos2(s.plot.center().x, s.plot.max.y - s.plot.height() * below);
+        let mut own = pos2(s.plot.center().x, s.plot.max.y - s.plot.height() * below);
         let ppp = ui.ctx().pixels_per_point();
         // Points for one nautical mile. The range circle must fit.
         let up = (own.y - s.plot.min.y).min(if full || ground || sar { s.plot.width() / 2.0 } else { f32::MAX });
-        let k = 0.95 * up / scale as f32;
-        self.map_ground(&s, NM / f64::from(k * ppp), f64::from((s.plot.max.y - own.y) * ppp), v.own, ground);
+        let mut k = 0.95 * up / scale as f32;
+        // Metres to the right and down for one point, and the middle of the map, with no zoom.
+        let unit = (NM / f64::from(k), -NM / f64::from(k));
+        let usual = (0.0, f64::from(s.plot.center().y - own.y) * unit.1);
+        let look = self.ground.map_look;
+        let zoom = look.map_or(1.0, |l| l.zoom);
+        if let Some(l) = look {
+            k *= zoom as f32;
+            own = s.plot.center() - vec2((l.centre.0 * zoom / unit.0) as f32, (l.centre.1 * zoom / unit.1) as f32);
+            // Whole pixels, so that the ground does not change its shape.
+            own = pos2((own.x * ppp).round() / ppp, (own.y * ppp).round() / ppp);
+        }
+        self.map_ground(&s, NM / f64::from(k * ppp), ((own.x - s.plot.min.x) * ppp, f64::from((s.plot.max.y - own.y) * ppp)), v.own, ground);
         let p = s.painter();
         let at = |x: f64, y: f64| own + vec2(((x - v.own[0]) / NM) as f32 * k, -((y - v.own[1]) / NM) as f32 * k);
-        let step = nice(scale * self.u.far / 2.5) / self.u.far;
+        let shown = nice(scale * self.u.far / 2.5 / zoom);
+        let step = shown / self.u.far;
+        let digits = (-shown.log10().floor()).max(0.0) as usize;
+        if look.is_some() {
+            // The rings that cross the display. A part of a large ring is a line with many corners.
+            let to = [s.plot.left_top(), s.plot.right_top(), s.plot.left_bottom(), s.plot.right_bottom()].map(|q| (q - own).length());
+            let far = f64::from(to.iter().copied().fold(0.0, f32::max) / k);
+            let near = f64::from((s.plot.clamp(own) - own).length() / k);
+            let away = s.plot.center() - own;
+            let (mid, half) = if s.plot.contains(own) { (0.0, std::f32::consts::PI) } else { (away.x.atan2(-away.y), 1.7) };
+            for i in ((near / step).ceil().max(1.0) as i64..=(far / step) as i64).take(60) {
+                let r = (step * i as f64) as f32 * k;
+                let arc = (-240..=240).map(|j| mid + half * j as f32 / 240.0).map(|a| own + vec2(a.sin(), -a.cos()) * r).collect();
+                p.add(egui::Shape::line(arc, Stroke::new(1.0, GRID.gamma_multiply(1.4))));
+                let x = own.x.clamp(s.plot.min.x + 2.0, s.plot.max.x - 34.0);
+                let up = (r * r - (x - own.x).powi(2)).max(0.0).sqrt();
+                for y in [own.y - up, own.y + up] {
+                    p.text(pos2(x + 4.0, y), Align2::LEFT_TOP, format!("{:.digits$}", step * i as f64 * self.u.far), font(10.5), MUTED);
+                }
+            }
+        }
         for i in 1..=8 {
             let r = step * f64::from(i);
-            if r <= scale * 1.6 {
+            if look.is_none() && r <= scale * 1.6 {
                 p.circle_stroke(own, r as f32 * k, Stroke::new(1.0, GRID.gamma_multiply(1.4)));
                 p.text(own + vec2(4.0, -(r as f32) * k), Align2::LEFT_TOP, format!("{:.0}", r * self.u.far), font(10.5), MUTED);
             }
@@ -581,7 +821,7 @@ impl App {
             let n = plan.rows as f64;
             let corners: Vec<egui::Pos2> = match plan.kind {
                 Type::Strip => {
-                    let (a, b) = (self.ground.next.saturating_sub(self.ground.cols.len()) as f64, self.ground.next as f64);
+                    let (a, b) = (self.ground.next.saturating_sub(self.ground.cols.len().min(self.ground.shown)) as f64, self.ground.next as f64);
                     [(a, 0.0), (b, 0.0), (b, n), (a, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect()
                 }
                 Type::Spot => [(0.0, 0.0), (n, 0.0), (n, n), (0.0, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect(),
@@ -639,7 +879,8 @@ impl App {
         }
         s.border();
         let plot = s.plot;
-        let resp = ui.interact(plot, ui.id().with("map"), Sense::click());
+        let resp = ui.interact(plot, ui.id().with("map"), Sense::click_and_drag());
+        self.ground.map_look = Look::change(ui, "map", &resp, look, usual, unit, 0.25);
         if let Some(q) = resp.interact_pointer_pos()
             && resp.clicked()
         {
@@ -656,9 +897,9 @@ impl App {
 
     /// The ground below the map: sea, land, woods and towns, or hills for the ground radar.
     /// `m`: metres for each pixel. `below`: pixels below the radar.
-    fn map_ground(&mut self, s: &Scope, m: f64, below: f64, own: [f64; 3], ground: bool) {
+    fn map_ground(&mut self, s: &Scope, m: f64, (left, below): (f32, f64), own: [f64; 3], ground: bool) {
         let g = &mut self.ground;
-        let key = (m.to_bits(), s.w, s.h, ground);
+        let key = (m.to_bits(), s.w, s.h, ground, left.to_bits());
         // The rows have fixed places on the ground, so the picture moves by whole pixels.
         let top = (own[1] / m - below).floor() as i64 + s.h as i64;
         let same = g.map_key == Some(key);
@@ -669,7 +910,7 @@ impl App {
         let row = |j: i64| -> Vec<Color32> {
             (0..s.w)
                 .map(|i| {
-                    let (x, y) = (own[0] + (i as f64 + 0.5 - s.w as f64 / 2.0) * m, (j as f64 + 0.5) * m);
+                    let (x, y) = (own[0] + (i as f64 + 0.5 - f64::from(left)) * m, (j as f64 + 0.5) * m);
                     let rgb = |r: f64, g: f64, b: f64| Color32::from_rgb(r as u8, g as u8, b as u8);
                     if ground {
                         let h = (crate::clutter::hill(x, y) / 300.0).min(1.0);

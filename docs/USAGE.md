@@ -134,7 +134,11 @@ ground dish to the airborne radar.
 - `DBS1` and `DBS2` are in the line `Sharpness` when the type is `DBS`. `Centre` turns the sector, and `Range` moves
   it. `Ctrl` and the arrow keys do the same.
 - `Looks` averages some images. More looks make less grain.
-- `Gain` in the `View` tab makes the image brighter.
+- The knobs `Bright` and `Contrast` at the lower right change the image. Drag a knob up or down, or use the
+  wheel. A double-click sets the usual value. `Gain` in the `View` tab also makes the image brighter.
+- The wheel zooms an image or the map at the pointer. Hold the middle button to move the picture.
+- To go back to the usual picture, double-click the middle button or click `reset`.
+- A zoomed strip stays at its place on the ground while the aircraft flies on.
 - `Units` in the `View` tab changes between nm, ft and kt, and km, m and km/h. In metric units, the range scales are 36, 72,
   144 and 288 km. The option `--metric` does the same. The other command line options stay in nm, ft and kt.
 - `Hint` marks objects that move. The square is their place in the image, and the red cross is their true place.
@@ -166,9 +170,9 @@ you point it.
 - The sliders `Azimuth` and `Elevation` show the direction, and you can also drag them.
 - The radar continues to detect. A target that stays in the beam for some seconds becomes a track.
 - `Enter` locks the target nearest to the middle of the beam. After the lock, the beam stays there.
-- The beam stays on the B-scope. For a full circle, set `Scan` to `360°`.
+- The beam stays on the B-scope. For a full circle, use a dish on the ground and set `Scan` to `360°`.
 - A dish on the ground turns with its motors, so it can be behind the keys. Its limit is 85° up.
-- An antenna in the nose goes to 60° up or down, and to 70° from the nose. In Pulse mode, `MTI` has no
+- An antenna in the nose goes to 60° up or down, and to 100° from the nose. In Pulse mode, `MTI` has no
   last scan to subtract in manual steering.
 - LPRF of an aircraft radar is almost blind to the side of the nose when the beam sees the ground. Point the beam up,
   or use MPRF or HPRF there.
@@ -217,8 +221,8 @@ the echo. The strip shows `MEMORY`: the lock continues on the last good path and
 is as strong as the target. When the target turns again, the lock goes back to it. After 25 seconds with no
 echo, the lock ends.
 
-The airborne antenna turns to 70° from the nose. A lock ends there with `LOCK LOST AT GIMBAL LIMIT`. With
-the 360° scan, the antenna rotates and has no limit.
+The airborne antenna turns to 100° from the nose. A lock ends there with `LOCK LOST AT GIMBAL LIMIT`. A dish on
+the ground has no limit.
 
 ## Auto PRF
 

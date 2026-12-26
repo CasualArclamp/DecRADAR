@@ -84,14 +84,24 @@ impl Controls {
     }
 }
 
-/// The largest angle between the airborne antenna and the nose, degrees. A 360 degree scan has a
-/// rotating antenna, with no limit.
-pub const GIMBAL: f64 = 70.0;
+/// The mean level in the filters of the notch at which an LPRF gate has ground, relative to the noise.
+const GROUND: f32 = 1.25;
+
+/// The largest angle between the airborne antenna and the nose, degrees.
+pub const GIMBAL: f64 = 100.0;
 
 impl Controls {
     /// True if the airborne antenna cannot turn to this direction (radians).
     pub fn past_gimbal(&self, az: f64, el: f64) -> bool {
-        self.platform == Platform::Airborne && self.scan < 180.0 && (az.cos() * el.cos()).acos() > GIMBAL.to_radians()
+        self.platform == Platform::Airborne && (az.cos() * el.cos()).acos() > GIMBAL.to_radians()
+    }
+
+    /// Keep the scan of an airborne antenna in its limit.
+    pub fn fit(mut self) -> Self {
+        if self.platform == Platform::Airborne {
+            self.scan = self.scan.min(GIMBAL);
+        }
+        self
     }
 
     /// How far the middle of the scan can move, degrees. An airborne antenna turns to `GIMBAL`.
@@ -591,6 +601,8 @@ pub struct Engine {
     beams: [Hardware; 2],
     rng: Rng,
     plans: Plans,
+    /// LPRF: the measured ground level in each gate, relative to the noise.
+    ground: Vec<f32>,
     patches: Vec<Patch>,
     patch_time: f64,
     /// The beam for which the patches are correct: azimuth, elevation, pencil beam.
@@ -655,6 +667,7 @@ struct Cpi {
 
 impl Engine {
     pub fn new(ctl: Controls, seed: u64) -> Self {
+        let ctl = ctl.fit();
         let beams = ctl.beams();
         let mut e = Self {
             ctl,
@@ -683,6 +696,7 @@ impl Engine {
             next_track: 1,
             plots: VecDeque::new(),
             map: Map::default(),
+            ground: vec![],
             cursor: (0.0, 20.0 * NM),
             picked: None,
             avoid: (Mode::Mprf, 0.0),
@@ -727,6 +741,7 @@ impl Engine {
     }
 
     pub fn control(&mut self, c: Controls) {
+        let c = c.fit();
         let old = std::mem::replace(&mut self.ctl, c);
         if old.platform != c.platform {
             self.dish = (Axis::at(self.az), Axis::at(0.0));
@@ -1096,7 +1111,30 @@ impl Engine {
             let beam = 10f64.powf(2.0 * self.hw.pattern_db(0.0, down + el) / 10.0);
             // The strongest terrain: ten times the mean.
             snr * beam * slope * w.gate_m() * self.hw.bw_az / r.powi(3) > 0.5
-        })
+        }) && self.ground.get(g.rem_euclid(w.gates as f64) as usize).is_none_or(|l| *l > GROUND)
+    }
+
+    /// Measure the ground in each LPRF gate: the mean level of the filters in the notch, in the gates
+    /// before and after it. The gate itself does not count, because its echo can be an aircraft.
+    fn measure_ground(&mut self, w: &Wave, power: &[f32], notch: f64) {
+        if self.mode() != Mode::Lprf || self.ctl.platform == Platform::Ground {
+            self.ground.clear();
+            return;
+        }
+        let (ng, n) = (w.gates, w.pulses);
+        let k = ((notch * n as f64 / w.prf()) as usize).clamp(1, n / 2 - 1);
+        let level: Vec<f32> = power.chunks_exact(n).map(|r| (r[..=k].iter().sum::<f32>() + r[n - k..].iter().sum::<f32>()) / (2 * k + 1) as f32).collect();
+        let middle = |a: usize, b: usize| {
+            let b = b.min(ng);
+            let mut v = level[a.max(w.tx).min(b)..b].to_vec();
+            v.sort_by(f32::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let now = (0..ng).map(|g| middle(g.saturating_sub(15), g.saturating_sub(3)).max(middle(g + 4, g + 16)));
+        // In a lock the beam is steady, so a mean over some CPIs is more exact.
+        let part = if self.stt.is_some() && !self.ground.is_empty() { 0.3 } else { 1.0 };
+        let old = std::mem::take(&mut self.ground);
+        self.ground = now.enumerate().map(|(g, v)| old.get(g).map_or(v, |o| o + part * (v - o))).collect();
     }
 
     /// Make the samples of one CPI and move the world on by its duration.
@@ -1571,6 +1609,7 @@ impl Engine {
             sp[0].iter().map(|v| v.norm_sqr()).collect()
         };
         let notch = self.notch(az, &wave);
+        self.measure_ground(&wave, &power, notch);
         self.remember(&wave, &power, (az, el));
         self.pictures(&wave, &power, notch, (az, el), index);
         match self.stt.take() {
