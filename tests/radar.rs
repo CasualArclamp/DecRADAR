@@ -1268,3 +1268,27 @@ fn radar_tracks_civil_traffic() {
     println!("{good} real tracks, {light} of them Cessnas, {bad} false");
     assert!(good >= 16 && light >= 2 && bad * 8 <= good);
 }
+
+/// HPRF looks down at targets that cross at an angle. The FM slope must not put the far ground on them.
+#[test]
+fn hprf_finds_low_targets() {
+    for (alt, nm, course) in [(18_000.0, 25.0, 2.4), (9000.0, 25.0, 2.0), (9000.0, 40.0, 2.4), (9000.0, 40.0, 3.0)] {
+        let c = Controls { mode: Mode::Hprf, bars: 4, scan: 10.0, ..Default::default() };
+        let mut e = Engine::new(c, 1);
+        e.world.targets.clear();
+        e.world.spawn(nm * NM, 0.1, alt * 0.3048, 250.0, Turn::Course(course), 0.0, 0);
+        // The transmitter covers the echo at some ranges, so a track can stop for a short time.
+        let (mut all, mut on) = (0, 0);
+        while e.world.time < 12.0 {
+            e.step();
+            if e.world.time > 3.0 {
+                let t = &e.world.targets[0];
+                all += 1;
+                on += usize::from(e.tracks.iter().any(|k| k.firm() && (k.pos[0] - t.pos[0]).hypot(k.pos[1] - t.pos[1]) < 2000.0));
+                assert!(e.tracks.iter().filter(|k| k.firm()).count() < 2, "a false track");
+            }
+        }
+        println!("{alt} ft, {nm} nm, course {course}: a track for {} % of the time", 100 * on / all);
+        assert!(on * 10 > all * 6);
+    }
+}
