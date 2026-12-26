@@ -53,6 +53,8 @@ MODELS = [
     # Its parts are in Models/ of the aircraft, with no prefix "737-". "a-light" is a lamp.
     ("737", [(P + f"737-{f}.ac", 0, 0, 0) for f in ("800", "LWing", "RWing", "HorzStab", "VertStab", "winglet")], 0.2, "plane", "^a-light"),
     ("Cessna", [], 0.1, "plane", None),
+    ("MiG-29", [(P + "mig29.ac", 0, 0, 0)], 0.15, "plane", None),
+    ("Su-33", [(P + "su33.ac", 0, 0, 0)], 0.15, "plane", None),
 ]
 
 

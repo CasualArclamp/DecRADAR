@@ -55,7 +55,7 @@ Options:
   --fighter FT,NM    spawn an aircraft: altitude and distance
   --course DEG       its compass course. Without this, it flies to the radar
   --collide          it flies to the place where it meets the radar
-  --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna
+  --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna, MiG-29, Su-33
   --no-traffic       no civil aircraft
   --react WHAT       a locked military aircraft: on (flies on), away or beam
   --lock N           lock the best track after N seconds

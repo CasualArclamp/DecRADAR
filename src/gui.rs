@@ -1087,7 +1087,7 @@ impl App {
             }
         });
         heading(ui, "NEW AIRCRAFT");
-        for row in [0..4, 4..8, 8..12] {
+        for row in [0..4, 4..8, 8..12, 12..14] {
             let list: Vec<(usize, &str)> = row.map(|i| (i, TYPES[i].name)).collect();
             choice(ui, "", &mut self.kind, &list);
         }

@@ -233,7 +233,8 @@ yourself, drag a box over it. A click makes a small box.
 
 ## Type of the target
 
-Each target is one of 12 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60 or Cessna 172.
+Each target is one of 14 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna 172, MiG-29 or Su-33.
+The scenarios use the MiG-29 and the Su-33 as the fighters. FlightGear has no Su-27: the Su-33 is the carrier version of it.
 In a lock, the ID display takes the place of the map. It also appears when you select a track with one click.
 An `Array` then finds the type with its track beams, and other antennas need a lock for it. `Esc` ends the selection. Click `MAP` or `HEIGHT` in its title to go back.
 

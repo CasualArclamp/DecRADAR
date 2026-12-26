@@ -71,6 +71,8 @@ pub const TANK: usize = 29;
 pub const SHIP: usize = 30;
 pub const B737: usize = 34;
 pub const CESSNA: usize = 35;
+pub const MIG29: usize = 36;
+pub const SU33: usize = 37;
 
 impl Model {
     /// Length and width, metres.
@@ -136,7 +138,8 @@ mod tests {
         for (i, name) in [(B757, "757"), (B747, "747"), (ATR72, "ATR-72"), (C130, "C-130"), (KC135, "KC-135"), (B52, "B-52"), (F15, "F-15"), (F16, "F-16"), (A10, "A-10"), (UH60, "UH-60"), (TOWER, "tower a"), (HANGAR, "hangar a"), (TERMINAL, "terminal"), (HOUSE, "house a"), (TERRACE, "terrace"), (FLATS, "flats a"), (SHOPS, "shops"), (HOTEL, "hotel"), (OFFICE, "office"), (CONTAINERS, "containers"), (TANK, "tank"), (SHIP, "container ship"), (B737, "737"), (CESSNA, "Cessna")] {
             assert_eq!(ALL[i].name, name);
         }
-        assert_eq!(ALL.len(), CESSNA + 1);
+        assert_eq!((ALL[MIG29].name, ALL[SU33].name), ("MiG-29", "Su-33"));
+        assert_eq!(ALL.len(), SU33 + 1);
         assert_eq!(ALL.iter().filter_map(|m| m.below).map(|b| 2 * b.0.len()).sum::<usize>(), BELLIES.len());
         // The engines of a 757 hang below the wing: the lower side is much lower than the wing.
         let m = &ALL[B757];
