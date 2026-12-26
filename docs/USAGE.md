@@ -134,6 +134,9 @@ ground dish to the airborne radar.
 - `DBS1` and `DBS2` are in the line `Sharpness` when the type is `DBS`. `Centre` turns the sector, and `Range` moves
   it. `Ctrl` and the arrow keys do the same.
 - `Looks` averages some images. More looks make less grain.
+- Drag a box on a spotlight image to scan that part again in fine detail. The image around the box does not change.
+  The radar first completes the image. Then it scans the box with a resolution of up to 0.15 m, and the text
+  above the box shows the progress. Zoom in to see all the detail. `remove` removes the box.
 - The knobs `Bright` and `Contrast` at the lower right change the image. Drag a knob up or down, or use the
   wheel. A double-click sets the usual value. `Gain` in the `View` tab also makes the image brighter.
 - The wheel zooms an image or the map at the pointer. Hold the middle button to move the picture.

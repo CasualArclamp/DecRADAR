@@ -83,11 +83,13 @@ pub struct Setup {
     pub spot: Option<(f64, f64)>,
     /// Height of the image, pixels. A spotlight image has the same width.
     pub rows: usize,
+    /// Spotlight: scan this part of the image again in fine detail. Its middle, and its side in metres.
+    pub detail: Option<((f64, f64), f64)>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, aim: 35.0, right: true, looks: 3, gmti: false, spot: None, rows: 720 }
+        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, aim: 35.0, right: true, looks: 3, gmti: false, spot: None, rows: 720, detail: None }
     }
 }
 
@@ -189,6 +191,8 @@ pub enum Out {
     Column(usize, Vec<f32>),
     /// A full spotlight image, column after column, and the part of the aperture in it.
     Image(Arc<Vec<f32>>, f32),
+    /// The same for the part in fine detail, with its own plan.
+    Detail(Arc<Plan>, Arc<Vec<f32>>, f32),
     Mark(Mark),
     Movers(Arc<Found>),
     /// A spotlight image shows this mover in focus at this place.
@@ -414,7 +418,12 @@ struct Spot {
     due: bool,
     /// Output that goes out together with that image, so that the image before it stays until then.
     late: Vec<Out>,
+    /// The part in fine detail that this job makes.
+    detail: Option<((f64, f64), f64)>,
 }
+
+/// Finest resolution of a part in fine detail, metres. The 3D models have cells of the same size.
+const FINE: f64 = 0.15;
 
 const SPOT_N: usize = 2048;
 /// Lines of ground that one step prepares, and the time of a step.
@@ -478,6 +487,8 @@ pub struct Sar {
     pub span: f64,
     /// The first spotlight image for this place is complete.
     again: bool,
+    /// The part in fine detail that is complete.
+    fine: Option<((f64, f64), f64)>,
     pub gmti: Gmti,
     /// Time of the next GMTI dwell beside a strip or a spotlight.
     look: f64,
@@ -510,6 +521,7 @@ impl Sar {
             spectrum: None,
             span: 1000.0,
             again: false,
+            fine: None,
             gmti: Gmti::new(seed),
             look: 0.0,
             focus: None,
@@ -520,6 +532,7 @@ impl Sar {
         self.job = Job::None;
         self.key = None;
         self.again = false;
+        self.fine = None;
         self.fill = 0.0;
         self.gmti.clear();
         self.focus = None;
@@ -528,10 +541,21 @@ impl Sar {
     /// Fly and listen for about 20 ms. Returns the time that it used.
     pub fn step(&mut self, w: &World, hw: &Hardware, set: Setup) -> f64 {
         // GMTI runs beside the image: its switch does not start the image again.
-        let key = (Setup { gmti: false, ..set }, w.own[2].to_bits(), *hw);
+        // A box for fine detail also keeps the image, and it fixes the place that the radar chose.
+        let mut key = (Setup { gmti: false, detail: None, ..set }, w.own[2].to_bits(), *hw);
+        if let (Some((old, ..)), Some(_)) = (&self.key, set.detail) && old.spot.is_none() {
+            key.0.spot = None;
+        }
         if self.key != Some(key) {
             self.stop();
-            self.key = Some(key);
+        }
+        self.key = Some((Setup { gmti: false, detail: None, ..set }, key.1, key.2));
+        // A new box: the radar scans it when the image is complete.
+        if let Job::Spot(s) = &self.job
+            && if s.detail.is_some() { s.detail != set.detail } else { self.again && set.detail.is_some() && self.fine != set.detail }
+        {
+            self.job = Job::None;
+            self.focus = None;
         }
         let n = Now { w, hw, set };
         if matches!(self.job, Job::None) {
@@ -1089,7 +1113,14 @@ impl Sar {
     // ---- spotlight ----
 
     fn begin_spot(&mut self, n: &Now) {
-        let (mut own, v, set) = (n.w.own, n.w.own_speed, n.set);
+        let (mut own, v, mut set) = (n.w.own, n.w.own_speed, n.set);
+        // The image stays as it is while the box is there: a new image would have another direction.
+        let detail = set.detail.filter(|_| self.again);
+        if let Some((at, side)) = detail {
+            let res = (side / 0.8 / ROWS.1 as f64).max(FINE);
+            (set.spot, set.res, set.gmti) = (Some(at), res, false);
+            set.rows = (side / 0.8 / res) as usize;
+        }
         // The aperture starts when the antenna has turned and the ground is ready.
         own[1] += v * SPOT_DT * (SPOT_N / SPOT_CAST) as f64;
         let side = if set.right { 1.0 } else { -1.0 };
@@ -1140,7 +1171,7 @@ impl Sar {
         let dv = px / 2.0;
         let dphi = n.hw.lambda / (2.0 * cos * dv * SPOT_N as f64);
         // The image stops before the ground directly below.
-        let rows = set.rows.clamp(ROWS.0, ROWS.1).min(((1.6 * d / px) as usize).max(64));
+        let rows = if detail.is_some() { ((set.rows as f64 * set.res / res) as usize).clamp(64, ROWS.1) } else { set.rows.clamp(ROWS.0, ROWS.1) }.min(((1.6 * d / px) as usize).max(64));
         let size = px * rows as f64;
         let slant = |d: f64| d.hypot(own[2] + d * d / (2.0 * RE));
         let g = Gates::new(slant(d - size / 2.0), slant(d + size / 2.0), res * cos, cos);
@@ -1167,7 +1198,7 @@ impl Sar {
             band: m as f64 / t,
             limited: across > 1.02 * set.res,
         });
-        if !self.again {
+        if !self.again && detail.is_none() {
             self.out.push(Out::Start(plan.clone()));
         }
         let (g_n, cells) = (g.n, g.n * SPOT_N);
@@ -1197,6 +1228,7 @@ impl Sar {
             moved: vec![0.0; g_n * rows],
             due: false,
             late: vec![],
+            detail,
         }));
     }
 
@@ -1207,8 +1239,8 @@ impl Sar {
         if let Some(t) = s.end {
             // Look at the complete image for a moment, and then make it again.
             // First the movers, and then the image.
-            let last = n.w.time >= t + 1.5;
-            let busy = n.set.gmti && self.focus_movers(n.hw.lambda, s);
+            let last = n.w.time >= t + 1.5 && (s.detail.is_none() || s.detail != n.set.detail);
+            let busy = n.set.gmti && s.detail.is_none() && self.focus_movers(n.hw.lambda, s);
             self.message = busy.then_some("FOCUS");
             if !busy && std::mem::take(&mut s.due) {
                 self.out.append(&mut s.late);
@@ -1313,14 +1345,22 @@ impl Sar {
             s.done = to;
         }
         self.fill = s.done as f32 / s.m as f32;
-        self.message = (s.mirror > 0.1).then_some("LEFT AND RIGHT OVERLAP");
+        self.message = if s.detail.is_some() { Some("FINE DETAIL") } else { (s.mirror > 0.1).then_some("LEFT AND RIGHT OVERLAP") };
         if s.done == s.m || n.w.time - s.shown > 0.24 && s.done > 8 {
             s.shown = n.w.time;
             if s.done == s.m {
                 s.end = Some(n.w.time);
                 s.mid.2 = n.w.time - s.plan.time / 2.0;
             }
-            if s.done == s.m || !self.again {
+            if s.detail.is_some() {
+                // The first scan of a box shows its progress.
+                if s.done == s.m || self.fine != s.detail {
+                    self.spot_image(s);
+                }
+                if s.done == s.m {
+                    self.fine = s.detail;
+                }
+            } else if s.done == s.m || !self.again {
                 // With GMTI, a repeated image waits for the focus of the movers. The first one does not.
                 s.due = s.done == s.m && n.set.gmti && self.again;
                 if self.again {
@@ -1331,7 +1371,7 @@ impl Sar {
                     self.spot_image(s);
                 }
             }
-            if s.done == s.m {
+            if s.done == s.m && s.detail.is_none() {
                 self.again = true;
                 self.spot_marks(n, s);
             }
@@ -1384,7 +1424,8 @@ impl Sar {
         for c in 0..nr {
             img.extend(rows.read(|g| power[g * nr + c]));
         }
-        self.out.push(Out::Image(Arc::new(img), m as f32 / s.m as f32));
+        let part = m as f32 / s.m as f32;
+        self.out.push(if s.detail.is_some() { Out::Detail(s.plan.clone(), Arc::new(img), part) } else { Out::Image(Arc::new(img), part) });
     }
 
     /// Take the movers out of the samples, focus them, and put them at their true places. Another

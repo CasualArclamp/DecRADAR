@@ -93,6 +93,13 @@ pub struct Ground {
     /// What the zoomed picture shows: the look, the next column and the gain.
     seen: Option<(Look, usize, u32, usize, usize)>,
     near: Picture,
+    /// The part in fine detail: its plan, its pixels and the part of the aperture in them.
+    fine: Option<(Arc<Plan>, Arc<Vec<f32>>, f32)>,
+    fine_pic: Picture,
+    fine_key: Option<[u64; 9]>,
+    /// Width and height of the box, metres on the ground, and the corner at which its movement started.
+    boxed: (f64, f64),
+    corner: Option<egui::Pos2>,
     /// The knobs: gain in dB, and contrast in steps of two times.
     bright: f32,
     contrast: f32,
@@ -148,6 +155,7 @@ impl Ground {
                     self.image = Some((v, part));
                     self.fresh = true;
                 }
+                Out::Detail(p, v, part) => self.fine = Some((p, v, part)),
                 Out::Mark(m) => self.marks.push(m),
                 Out::Movers(f) => self.found = f,
                 Out::Focus(id, at) => self.focus.push((id, at)),
@@ -222,6 +230,90 @@ impl App {
         s.kind = Type::Spot;
         s.right = x >= 0.0;
         s.spot = Some((x, y));
+        s.detail = None;
+    }
+
+    /// The box on a spotlight image, with the fine detail in it. The image around it stays as it is.
+    fn draw_detail(&mut self, s: &mut Scope, plan: &Plan, place: &Place, own: [f64; 3]) {
+        let Some((middle, _)) = self.c.sar.detail else { return };
+        let ppp = s.ui.ctx().pixels_per_point();
+        let (c, r) = plan.pixel(middle.0, middle.1);
+        let half = (self.ground.boxed.0 / plan.px / 2.0, self.ground.boxed.1 / plan.px / 2.0);
+        // The box and the part of it on the display, in physical pixels from the corner of the display.
+        let at = (place.at - s.plot.min) * ppp;
+        let x = |c: f64| (f64::from(at.x) + (c - place.from.0) * place.zoom).round();
+        let y = |r: f64| (f64::from(at.y) + (r - place.from.1) * place.zoom).round();
+        let point = |a: f64, b: f64| s.plot.min + vec2(a as f32, b as f32) / ppp;
+        let all = Rect::from_min_max(point(x(c - half.0), y(r - half.1)), point(x(c + half.0), y(r + half.1)));
+        let (x0, x1) = (x(c - half.0).clamp(0.0, s.w as f64), x(c + half.0).clamp(0.0, s.w as f64));
+        let (y0, y1) = (y(r - half.1).clamp(0.0, s.h as f64), y(r + half.1).clamp(0.0, s.h as f64));
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let (tone, mark) = (self.tone(), self.tone_mark());
+        let g = &mut self.ground;
+        // The box of another place, or no result yet.
+        let near = |p: &Plan| (p.origin.0 - middle.0).hypot(p.origin.1 - middle.1) < 1.0;
+        let fine = g.fine.as_ref().filter(|f| near(&f.0));
+        let mut text = "waits for the image".to_string();
+        if let Some((p, v, part)) = fine {
+            let now = p.across / f64::from(part.max(0.01));
+            text = if *part < 1.0 { format!("scan {:.0} %", part * 100.0) } else { format!("{:.2} m", p.across) };
+            if now < plan.across && w > 0 && h > 0 {
+                let key = [Arc::as_ptr(v) as *const u8 as u64, place.from.0.to_bits(), place.from.1.to_bits(), place.zoom.to_bits(), u64::from(mark), x0 as u64, y0 as u64, w as u64, h as u64];
+                if g.fine_key != Some(key) {
+                    g.fine_key = Some(key);
+                    // The aircraft moved, so the fine image has another direction: turn it.
+                    let find = |i: f64, j: f64| {
+                        let q = ((x0 + i - f64::from(at.x)) / place.zoom + place.from.0, (y0 + j - f64::from(at.y)) / place.zoom + place.from.1);
+                        let q = plan.world(q.0, q.1, own);
+                        p.pixel(q.0, q.1)
+                    };
+                    let o = find(0.5, 0.5);
+                    let (a, b) = (find(1.5, 0.5), find(0.5, 1.5));
+                    let (a, b) = ((a.0 - o.0, a.1 - o.1), (b.0 - o.0, b.1 - o.1));
+                    let n = p.rows;
+                    // A screen pixel can cover more than one fine pixel: use the mean power.
+                    let many = (plan.px / place.zoom / p.px).ceil().clamp(1.0, 12.0) as usize;
+                    let power: Vec<f32> = v.iter().map(|d| 10f32.powf(d / 10.0)).collect();
+                    let get = |c: f64, r: f64| if c < 0.0 || r < 0.0 || c >= n as f64 || r >= n as f64 { None } else { Some(c as usize * n + r as usize) };
+                    let mut px = vec![Color32::TRANSPARENT; w * h];
+                    for (k, o2) in px.iter_mut().enumerate() {
+                        let (i, j) = ((k % w) as f64, (k / w) as f64);
+                        let q = (o.0 + a.0 * i + b.0 * j, o.1 + a.1 * i + b.1 * j);
+                        if many > 1 {
+                            let (mut sum, mut c) = (0.0, 0);
+                            for m in 0..many * many {
+                                let (e, f) = (((m % many) as f64 + 0.5) / many as f64 - 0.5, ((m / many) as f64 + 0.5) / many as f64 - 0.5);
+                                if let Some(k) = get(q.0 + a.0 * e + b.0 * f, q.1 + a.1 * e + b.1 * f) {
+                                    sum += power[k];
+                                    c += 1;
+                                }
+                            }
+                            if c > 0 {
+                                *o2 = grey(crate::dsp::db(sum / c as f32), tone);
+                            }
+                            continue;
+                        }
+                        let (c, r) = (q.0 - 0.5, q.1 - 0.5);
+                        let (e, f) = ((c - c.floor()) as f32, (r - r.floor()) as f32);
+                        let v = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|d| get(c.floor() + d.0, r.floor() + d.1).map(|k| level(v[k], tone)));
+                        if let [Some(a), Some(b), Some(c), Some(d)] = v {
+                            *o2 = Color32::from_gray((((a * (1.0 - e) + b * e) * (1.0 - f) + (c * (1.0 - e) + d * e) * f) * 255.0) as u8);
+                        }
+                    }
+                    g.fine_pic.set(s.ui, "fine", w, h, px);
+                }
+                g.fine_pic.draw(&s.painter(), Rect::from_min_size(point(x0, y0), vec2(w as f32, h as f32) / ppp));
+            }
+        }
+        let p = s.painter();
+        p.rect_stroke(all, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
+        let at = pos2(all.min.x.max(s.plot.min.x + 2.0), (all.min.y - 3.0).max(s.plot.min.y + 40.0));
+        let field = Align2::LEFT_BOTTOM.anchor_size(at, vec2(150.0, 16.0));
+        let resp = s.ui.interact(field, s.ui.id().with("unbox"), Sense::click());
+        note(&p, at + vec2(4.0, 0.0), Align2::LEFT_BOTTOM, &format!("{text} · remove"), if resp.hovered() { AMBER } else { Color32::WHITE });
+        if resp.clicked() {
+            self.c.sar.detail = None;
+        }
     }
 
     /// Gain and contrast of the image.
@@ -243,10 +335,10 @@ impl App {
             Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
             Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
             Type::Spot if p.across > 1.05 * p.res => format!("DBS spotlight · {:.1} m in range, {:.1} m along · limited by the flight path", p.res, p.across),
-            _ => format!("{:.1} m · {} look{}{} · click a place for a spotlight image", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }),
+            _ => format!("{:.1} m · {} look{}{} · {}", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }, if kind == Type::Spot { "drag a box for fine detail" } else { "click a place for a spotlight image" }),
         });
         let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA", "DOPPLER BEAM SHARPENING 1", "DOPPLER BEAM SHARPENING 2"][kind as usize];
-        let s = Scope::new(ui, rect, title, &text);
+        let mut s = Scope::new(ui, rect, title, &text);
         self.ask_height(if kind == Type::Spot { s.h.min(s.w) } else { s.h });
         let Some(plan) = plan.filter(|p| p.kind == kind) else {
             s.border();
@@ -276,6 +368,10 @@ impl App {
                 Place { from: (0.0, 0.0), at: s.plot.min, zoom: 1.0 }
             }
         };
+        if kind != Type::Spot || self.c.sar.spot.is_none() {
+            self.c.sar.detail = None;
+        }
+        self.draw_detail(&mut s, &plan, &place, v.own);
         let p = s.painter();
         // Screen place of an image pixel, and the opposite.
         let to_screen = |c: f64, r: f64| place.at + vec2(((c - place.from.0) * place.zoom) as f32, ((r - place.from.1) * place.zoom) as f32) / ppp;
@@ -387,9 +483,31 @@ impl App {
         knob(ui, at, "Bright", &mut g.bright, (-20.0, 20.0), 0.0, &b);
         knob(ui, at + vec2(62.0, 0.0), "Contrast", &mut g.contrast, (-2.0, 2.0), 0.0, &c);
         self.ground.look = Look::change(ui, "sar", &resp, look, centre, unit, 1.0);
-        if let Some(q) = resp.interact_pointer_pos()
-            && resp.clicked()
-        {
+        // A box: fine detail in a spotlight image, or a spotlight on its middle in the other images.
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            self.ground.corner = ui.input(|i| i.pointer.press_origin());
+        }
+        let mut made = None;
+        if let (Some(a), Some(b)) = (self.ground.corner, resp.interact_pointer_pos()) {
+            let r = Rect::from_two_pos(a, b).intersect(plot);
+            ui.painter().with_clip_rect(plot).rect(r, 0.0, Color32::from_white_alpha(18), Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                made = Some(r).filter(|r| r.width() > 6.0 && r.height() > 6.0);
+                self.ground.corner = None;
+            }
+        }
+        if let Some(r) = made.filter(|_| kind == Type::Spot) {
+            let (a, b) = (to_image(r.min), to_image(r.max));
+            // The middle of the box stays, and its size has limits.
+            let size = |x: f64| (x.abs() * plan.px).clamp(8.0, 300.0);
+            self.ground.boxed = (size(b.0 - a.0), size(b.1 - a.1));
+            let side = 1.08 * self.ground.boxed.0.max(self.ground.boxed.1);
+            let middle = plan.world((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, v.own);
+            self.ground.fine = None;
+            self.c.sar.spot = Some(self.c.sar.spot.unwrap_or(plan.origin));
+            self.c.sar.detail = Some((middle, side));
+        }
+        if let Some(q) = resp.interact_pointer_pos().filter(|_| resp.clicked_by(egui::PointerButton::Primary)).or(made.filter(|_| kind != Type::Spot).map(|r| r.center())) {
             let at = if kind.sector() {
                 let d = (q - sector) * ppp;
                 (base[0] + f64::from(d.x) * per_px, base[1] - f64::from(d.y) * per_px)
