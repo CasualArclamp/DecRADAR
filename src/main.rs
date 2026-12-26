@@ -57,6 +57,7 @@ Options:
   --collide          it flies to the place where it meets the radar
   --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna
   --no-traffic       no civil aircraft
+  --react WHAT       a locked military aircraft: on (flies on), away or beam
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --select-at AZ,NM  with --lock: select the track at this place, with no lock
@@ -189,6 +190,14 @@ fn parse() -> Result<Args, String> {
             "--keys" => a.opt.keys = true,
             "--hear" => c.hear = true,
             "--nctr" => c.nctr = true,
+            "--react" => {
+                c.react = match val()?.as_str() {
+                    "on" => decradar::world::React::On,
+                    "away" => decradar::world::React::Away,
+                    "beam" => decradar::world::React::Beam,
+                    _ => return Err("--react needs on, away or beam".into()),
+                }
+            }
             "--mti" => c.mti = true,
             "--auto-prf" => c.auto_prf = true,
             "--truth" => a.opt.truth = true,

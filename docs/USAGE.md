@@ -102,6 +102,14 @@ the map). `Collide` aims ahead of you, so the aircraft stays at one azimuth and 
 An aircraft that flies `To me` points at you, and passes to one side while you fly on. The aircraft flies to the radar by default and stays at its altitude. To
 see it, set `Tilt` to the elevation that `Hint` shows.
 
+`A locked target` in the Target tab sets what a military aircraft does when the radar locks it:
+
+- `Flies on`: it does not change its course.
+- `Turns away`: it turns its tail to the radar.
+- `Beams`: it flies across the line of sight. Its Doppler then goes to the clutter notch.
+
+The turn starts 2 seconds after the lock. When the lock ends, the aircraft goes back to its order. Civil aircraft always fly on.
+
 `Civil traffic` in the Target tab keeps 8 airliners and 4 Cessnas in the air. A new one comes from the edge
 when one is far away. The map shows the airways as thin blue lines with a triangle at each waypoint.
 

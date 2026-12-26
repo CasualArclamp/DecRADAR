@@ -64,6 +64,8 @@ pub struct Controls {
     pub clutter: bool,
     /// Remove echoes that are stronger in the guard channel.
     pub guard: bool,
+    /// What a military aircraft does when the radar locks it.
+    pub react: crate::world::React,
     /// The ground map modes, airborne radar only.
     pub sar: sar::Setup,
     /// Stepper drives of the dish, ground radar only.
@@ -199,6 +201,7 @@ impl Default for Controls {
             speed: 480.0,
             clutter: true,
             guard: true,
+            react: crate::world::React::On,
             sar: sar::Setup::default(),
             drive: Drive::default(),
             paused: false,
@@ -1695,6 +1698,10 @@ impl Engine {
     pub fn step(&mut self) {
         let t0 = self.world.time;
         self.step_beams();
+        // The locked aircraft hears the lock.
+        let id = self.stt.filter(|s| s.locked() && !s.hold).and_then(|s| self.nearest(&s).map(|t| t.id));
+        self.world.warned = id.map(|i| self.world.warned.filter(|w| w.0 == i).unwrap_or((i, self.world.time)));
+        self.world.react = self.ctl.react;
         self.turn_plate((self.world.time - t0).clamp(0.0, 0.5));
     }
 

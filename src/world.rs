@@ -297,6 +297,23 @@ pub enum Turn {
     Collide,
 }
 
+/// What a military aircraft does when a radar locks it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum React {
+    #[default]
+    On,
+    Away,
+    Beam,
+}
+
+/// Fighters, bombers, tankers, transports and helicopters of an air force.
+pub fn military(kind: usize) -> bool {
+    kind < 6 || kind == 10
+}
+
+/// A pilot starts the turn this long after the warning, seconds.
+pub const REACT_TIME: f64 = 2.0;
+
 #[derive(Clone, Debug)]
 pub struct Target {
     pub id: u32,
@@ -373,6 +390,10 @@ pub struct World {
     next_id: u32,
     /// Keep airliners on the airways and some light aircraft at low altitude.
     pub traffic: bool,
+    /// What a locked military aircraft does.
+    pub react: React,
+    /// The aircraft that the radar locks, and the time of its first warning.
+    pub warned: Option<(u32, f64)>,
 }
 
 impl World {
@@ -383,7 +404,7 @@ impl World {
             Platform::Ground => (20.0, 0.0),
         };
         let mut w =
-            Self { near: Self::near(platform, reach), platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time, start: time, targets: vec![], scenario, next_id: 1, traffic: false };
+            Self { near: Self::near(platform, reach), platform, own: [0.0, 0.0, alt], own_speed: spd, alt, time, start: time, targets: vec![], scenario, next_id: 1, traffic: false, react: React::On, warned: None };
         w.load(scenario);
         w
     }
@@ -451,6 +472,13 @@ impl World {
         }
         let to_radar = (self.own[0] - t.pos[0]).atan2(self.own[1] - t.pos[1]);
         let turn = if t.cycle > 0.0 && ((self.time - self.start) / t.cycle) as u64 % 2 == 1 { Turn::Beam } else { t.turn };
+        // The warning receiver hears the lock. Civil aircraft have none.
+        let warned = self.warned.is_some_and(|(id, t0)| id == t.id && self.time - t0 >= REACT_TIME) && military(t.kind);
+        let turn = match self.react {
+            React::Away if warned => Turn::Cold,
+            React::Beam if warned => Turn::Beam,
+            _ => turn,
+        };
         match turn {
             Turn::Hot => to_radar,
             // Beam to the radar line: the shorter way round.
