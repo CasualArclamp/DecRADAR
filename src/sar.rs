@@ -14,6 +14,7 @@ mod focus;
 
 use crate::dsp::{C32, Rng, db, wrap};
 use crate::gmti::{self, Beam, Found, Gmti, Mover};
+use focus::{Patch, Want};
 use crate::scene::{self, Kind, Point};
 use crate::sound::{Echo, Tone};
 use crate::world::{Hardware, NM, RE, World};
@@ -1049,7 +1050,7 @@ impl Sar {
                     let echo = C32::from_polar(q.rcs.sqrt() as f32, (phase % TAU) as f32);
                     s.g.add(column, &mut s.raw, s.rc + dr, echo);
                     let away = q.vel[0] * s.plan.look.0 + q.vel[1] * s.plan.look.1 + ph * (q.vel[0] * along.0 + q.vel[1] * along.1);
-                    let part = s.differ(away) + LEAK;
+                    let part = focus::differ(s.lag, away) + LEAK;
                     s.g.add(column, &mut s.diff, s.rc + dr, echo * part);
                 }
                 iq.push(s.raw[column(gates / 2)]);
@@ -1161,12 +1162,36 @@ impl Sar {
         }
         movers.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
         movers.truncate(MOST);
-        // The thread gets the difference of the channels, and not the samples of the image.
-        let (diff, raw, moved, late) = (std::mem::take(&mut s.diff), std::mem::take(&mut s.raw), std::mem::take(&mut s.moved), std::mem::take(&mut s.late));
-        let mut copy = s.clone();
-        (s.raw, s.moved, s.late) = (raw, moved, late);
-        copy.diff = diff;
-        self.focus = Some(std::thread::spawn(move || focus::all(lambda, &mut copy, &movers)));
+        // Their places in the middle of the aperture.
+        let place = |m: &Mover| {
+            let back = s.mid.2 - m.last;
+            Want { id: m.id, at: (m.pos.0 + m.away * m.az.sin() * back, m.pos.1 + m.away * m.az.cos() * back), away: m.away, sigma: m.sigma }
+        };
+        let list: Vec<Want> = movers.iter().map(place).collect();
+        let patch = Patch {
+            lambda,
+            n: SPOT_N,
+            m: s.m,
+            dphi: s.dphi,
+            dv: s.dv,
+            g: s.g.clone(),
+            centre: s.centre,
+            rc: s.rc,
+            cos: s.cos,
+            look: s.plan.look,
+            along: s.plan.along(),
+            d: s.mid.0,
+            v: s.mid.1,
+            time: s.plan.time,
+            res: s.plan.res,
+            lag: s.lag,
+            base: 0.0,
+            curved: false,
+            // The image does not need it.
+            diff: std::mem::take(&mut s.diff),
+        };
+        let width = s.plan.rows;
+        self.focus = Some(std::thread::spawn(move || focus::spot(patch, width, &list)));
         true
     }
 
@@ -1471,10 +1496,6 @@ impl Spot {
     /// FFT bin of a pulse. The first pulse has the largest angle.
     fn column(&self, p: usize) -> usize {
         (SPOT_N + self.m / 2 - p) % SPOT_N
-    }
-    /// Part of an echo in the difference of the channels, for a radial speed.
-    fn differ(&self, away: f64) -> C32 {
-        C32::new(1.0, 0.0) - C32::from_polar(1.0, (-self.lag * away) as f32)
     }
 }
 
