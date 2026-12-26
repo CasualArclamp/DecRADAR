@@ -264,6 +264,23 @@ pub fn render(w: usize, h: usize, back: [u8; 3], pose: Pose, size: f32) -> Vec<[
 }
 
 impl Canvas {
+    /// An active array: a dark plate with a thick frame and many small elements in a close grid.
+    fn elements(&mut self, m: &M) {
+        self.spin(m, &[[0.0, 0.0], [1.0, 0.0], [1.0, 0.10], [0.93, 0.10], [0.93, 0.07], [0.0, 0.07]], 64, |i| if i < 3 { CASE } else { BLACK });
+        const STEP: f32 = 0.062;
+        for i in -15i32..=15 {
+            let y = i as f32 * STEP * 0.866;
+            // Each second row moves a half step: a triangular grid.
+            let shift = if i % 2 == 0 { 0.0 } else { 0.5 * STEP };
+            for j in -15i32..=15 {
+                let x = j as f32 * STEP + shift;
+                if x * x + y * y < 0.87 * 0.87 {
+                    self.block(m, [x - 0.019, y - 0.019, 0.068], [x + 0.019, y + 0.019, 0.078], BRASS);
+                }
+            }
+        }
+    }
+
     /// A flat plate with slots.
     fn slots(&mut self, m: &M) {
         self.spin(m, &[[0.0, 0.0], [1.0, 0.0], [1.0, 0.07], [0.0, 0.07]], 64, |_| STEEL);
@@ -314,7 +331,9 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
 
     if pose.plate {
         // A slotted plate or a small reflector on two gimbals.
-        if pose.kind.plate() {
+        if pose.kind == Kind::Array {
+            c.elements(&dish);
+        } else if pose.kind.plate() {
             c.slots(&dish);
         } else {
             c.reflector(&dish, 0.27);
@@ -326,7 +345,9 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
         c.bar([0.0, 0.6, 0.0], [0.0, 0.1, 0.0], 0.16, CASE);
     } else {
         const DEPTH: f32 = 0.27;
-        if pose.kind.plate() {
+        if pose.kind == Kind::Array {
+            c.elements(&dish);
+        } else if pose.kind.plate() {
             c.slots(&dish);
         } else {
             c.reflector(&dish, DEPTH);

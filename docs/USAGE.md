@@ -11,7 +11,7 @@ The program starts with this screen. Click a dish, or build your own:
 | `Band` | L, S, C, X, Ku or Ka: transmitter power and loss in the air |
 | `Carrier` | The frequency in the band. A higher frequency makes a narrower beam |
 | `NCTR` | Array only. `In the scan` shows the type beside each track, with no lock |
-| `Type` | `Dish`, `Cassegrain` (more gain, higher sidelobes), `Flat` (low sidelobes) or `Array` (nose antenna only) |
+| `Type` | `Dish`, `Cassegrain` (more gain, higher sidelobes), `Flat` (low sidelobes) or `Array` (nose antenna only, shown as a plate with a grid of elements) |
 | `Diameter` | Beam width and gain. A large dish is heavy, so it turns slowly |
 | `TX power` | Peak power of the transmitter. 16 times the power doubles the range. The ground echoes also become stronger |
 | `Feed` | `Wide search`: a search beam that is five times as high. `Pencil`: the narrow beam also in search |
