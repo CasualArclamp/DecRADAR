@@ -96,6 +96,7 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | Arrow keys | Move the cursor, slowly with `Shift`. A held dish follows it |
 | `Enter` | Lock at the cursor. `Shift` + `Enter` holds the place |
 | `Ctrl` + arrow keys | Move the scan centre and the tilt. SAR: up and down change the range |
+| `S` | Manual steering, and back to the scan |
 | `1` to `5` | Pulse, HPRF, MPRF, LPRF, SAR |
 | `N` | Map or height display, and in a lock also the type (ID) |
 | `R` | In a lock: the large ISAR page |
@@ -146,6 +147,21 @@ for the wide map, or set `Movers` to `GMTI` on a strip or a spotlight image.
 - The radar measures only the speed to or from it. It cannot see an object that moves across the beam, or
   that is slower than about 5 km/h.
 - Click an object on the wide map to make a spotlight image of its place.
+
+## Manual steering
+
+Set `Steering` to `Manual` or push `S` to search the sky by hand. The scan stops, and the beam stays where
+you point it.
+
+- The arrow keys move the beam left, right, up and down. `Shift` makes the movement slow.
+- The sliders `Azimuth` and `Elevation` show the direction, and you can also drag them.
+- The radar continues to detect. A target that stays in the beam for some seconds becomes a track.
+- `Enter` locks the target nearest to the middle of the beam. After the lock, the beam stays there.
+- The beam stays on the B-scope. For a full circle, set `Scan` to `360°`.
+- A dish on the ground turns with its motors, so it can be behind the keys. Its limit is 85° up.
+- An antenna in the nose goes to 60° up or down, and to 70° from the nose. In Pulse mode, `MTI` has no
+  last scan to subtract in manual steering.
+- LPRF of an aircraft radar is almost blind to the side of the nose, also in a scan. Use MPRF or HPRF there.
 
 ## Select a signal with a box
 

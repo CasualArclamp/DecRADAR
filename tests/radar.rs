@@ -1272,6 +1272,14 @@ fn radar_tracks_civil_traffic() {
 /// HPRF looks down at targets that cross at an angle. The FM slope must not put the far ground on them.
 #[test]
 fn hprf_finds_low_targets() {
+    // Only HPRF has an FM slope.
+    for mode in [Mode::Pulse, Mode::Mprf, Mode::Lprf] {
+        let mut e = Engine::new(Controls { mode, tilt: -4.0, ..Default::default() }, 1);
+        while e.world.time < 1.0 {
+            e.step();
+            assert!(e.view(0.0).wave.ramp == 0.0, "{mode:?}");
+        }
+    }
     for (alt, nm, course) in [(18_000.0, 25.0, 2.4), (9000.0, 25.0, 2.0), (9000.0, 40.0, 2.4), (9000.0, 40.0, 3.0)] {
         let c = Controls { mode: Mode::Hprf, bars: 4, scan: 10.0, ..Default::default() };
         let mut e = Engine::new(c, 1);
@@ -1290,5 +1298,54 @@ fn hprf_finds_low_targets() {
         }
         println!("{alt} ft, {nm} nm, course {course}: a track for {} % of the time", 100 * on / all);
         assert!(on * 10 > all * 6);
+    }
+}
+
+/// Manual steering: the beam stays where the user points it, finds a target that the scan does not
+/// see, and locks it. The ground must not make tracks.
+#[test]
+fn manual_steering_finds_a_target() {
+    for (mode, platform, el, az) in [
+        (Mode::Pulse, Platform::Airborne, 9.0, 20.0),
+        (Mode::Hprf, Platform::Airborne, 9.0, 20.0),
+        (Mode::Mprf, Platform::Airborne, 9.0, 20.0),
+        // To the side, the ground has all speeds of this low PRF.
+        (Mode::Lprf, Platform::Airborne, 9.0, 3.0),
+        (Mode::Mprf, Platform::Airborne, -8.0, 20.0),
+        (Mode::Hprf, Platform::Airborne, -8.0, 20.0),
+        (Mode::Pulse, Platform::Ground, 35.0, 20.0),
+        (Mode::Mprf, Platform::Ground, 35.0, 20.0),
+        (Mode::Lprf, Platform::Ground, 35.0, 20.0),
+    ] {
+        let ground = platform == Platform::Ground;
+        let c = Controls { mode, platform, antenna: Antenna::of(platform), scan: if ground { 180.0 } else { 60.0 }, steer: Some((-40.0, 20.0)), ..Default::default() };
+        let mut e = Engine::new(c, 2);
+        e.world.targets.clear();
+        let range = if ground { 9.0 } else { 14.0 } * NM;
+        let (r, az) = (range * f64::to_radians(el).cos(), f64::to_radians(az));
+        let alt = e.world.own[2] + range * f64::to_radians(el).sin();
+        e.world.spawn(r, az, alt, 200.0, Turn::Hot, 0.0, 0);
+        while e.world.time < 6.0 {
+            e.step();
+        }
+        let look = |e: &Engine| e.world.look(&e.world.targets[0]);
+        let near = |e: &Engine, t: &decradar::engine::Track| (0..3).map(|i| (t.pos[i] - e.world.targets[0].pos[i]).powi(2)).sum::<f64>().sqrt() < 1500.0;
+        assert!(!e.tracks.iter().any(|t| t.firm() && near(&e, t)), "the beam looks at another place");
+        // The user moves the beam to the target and follows it.
+        while e.world.time < 14.0 {
+            let l = look(&e);
+            e.control(Controls { steer: Some((l.az.to_degrees() + 0.3, l.el.to_degrees() - 0.3)), ..c });
+            e.step();
+        }
+        let good = e.tracks.iter().filter(|t| t.firm() && near(&e, t)).count();
+        let firm = e.tracks.iter().filter(|t| t.firm()).count();
+        e.command(Cmd::LockBeam);
+        while e.world.time < 18.0 {
+            e.step();
+        }
+        let l = look(&e);
+        let held = e.stt.is_some_and(|s| (s.range - l.range).abs() < 500.0 && (s.az - l.az).abs() * l.el.cos() < 0.02);
+        println!("{mode:?} {platform:?} el {el}: {good} of {firm} tracks are the target, lock {held}");
+        assert!(good == 1 && firm == 1 && held);
     }
 }

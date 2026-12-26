@@ -41,6 +41,8 @@ pub struct Controls {
     pub bars: usize,
     /// Elevation of the scan centre, degrees.
     pub tilt: f64,
+    /// Manual steering: azimuth and elevation of the beam in search, degrees. None: the beam scans.
+    pub steer: Option<(f64, f64)>,
     /// HPRF velocity search: no FM ranging, the B-scope shows velocity.
     pub velocity: bool,
     /// After the lock, select HPRF, MPRF or LPRF for the target.
@@ -128,6 +130,7 @@ impl Default for Controls {
             centre: 0.0,
             bars: 2,
             tilt: 0.0,
+            steer: None,
             velocity: false,
             auto_prf: false,
             mti: false,
@@ -152,6 +155,8 @@ pub enum Cmd {
     Hold(f64, f64),
     /// Lock the best track.
     LockBest,
+    /// Lock the target nearest to the middle of the beam.
+    LockBeam,
     /// Move the lock to the strongest echo in a box on the range-Doppler map or the A-scope.
     Pick(Box2),
     Unlock,
@@ -195,6 +200,8 @@ pub struct Track {
     pub vel: [f64; 3],
     pub hits: u32,
     pub last: f64,
+    /// Time of the last hit that counts: a beam that stays on a target gives one hit each second.
+    seen: f64,
     pub snr_db: f32,
     /// Variances of the place and the speed on each axis, and between them.
     var: [f64; 3],
@@ -753,6 +760,18 @@ impl Engine {
                 self.tracks.clear();
             }
         }
+        if old.steer.is_some() != c.steer.is_some() {
+            // The last scan does not agree with a beam that stays at one place.
+            self.map = Map::default();
+            self.dwell = None;
+            self.frame_start = self.world.time;
+            if c.steer.is_some() {
+                self.frame_s = 3.0;
+            }
+        }
+        if let Some((az, _)) = c.steer {
+            self.cursor.0 = wrap(az.to_radians());
+        }
         if old.scan != c.scan || old.bars != c.bars || old.middle() != c.middle() {
             self.video.fill(0.0);
             // Keep the cursor on the scope.
@@ -777,7 +796,7 @@ impl Engine {
     }
 
     pub fn command(&mut self, c: Cmd) {
-        if self.ctl.mapping() && matches!(c, Cmd::Lock(..) | Cmd::Hold(..) | Cmd::LockBest | Cmd::Pick(_) | Cmd::Cursor(..)) {
+        if self.ctl.mapping() && matches!(c, Cmd::Lock(..) | Cmd::Hold(..) | Cmd::LockBest | Cmd::LockBeam | Cmd::Pick(_) | Cmd::Cursor(..)) {
             return;
         }
         match c {
@@ -837,6 +856,26 @@ impl Engine {
                 match best.map(|t| self.stt_from_track(t)) {
                     Some(s) => self.start_stt(s),
                     None => self.say("NO TRACK TO LOCK"),
+                }
+            }
+            Cmd::LockBeam => {
+                let beam = (self.az, self.scan_el());
+                let q = |s: &Stt| {
+                    let (a, e) = off_beam(beam, s.az, s.el);
+                    (a / self.hw.bw_az).hypot(e / self.hw.bw_el)
+                };
+                let tracks = self.tracks.iter().filter(|t| t.firm()).map(|t| self.stt_from_track(t));
+                let plots = self.plots.iter().filter_map(|p| {
+                    let (r, vc, dt) = (p.range?, p.closure.unwrap_or(0.0), self.world.time - p.time);
+                    let blur = if p.closure.is_some() || self.mode() == Mode::Pulse { 0.0 } else { 350.0 * dt };
+                    (dt < 1.5).then(|| Stt { blur, ..self.stt_new(r - vc * dt, vc, p.az, p.el) })
+                });
+                // A track is better than one plot.
+                let near = |s: &Stt| q(s) < 1.0;
+                let best = tracks.filter(near).min_by(|a, b| q(a).total_cmp(&q(b))).or_else(|| plots.filter(near).min_by(|a, b| q(a).total_cmp(&q(b))));
+                match best {
+                    Some(s) => self.start_stt(s),
+                    None => self.say("NO TARGET IN THE BEAM"),
                 }
             }
             Cmd::Pick(b) => {
@@ -935,6 +974,9 @@ impl Engine {
 
     /// Elevation of the present scan bar.
     fn scan_el(&self) -> f64 {
+        if let Some((_, el)) = self.ctl.steer {
+            return el.to_radians();
+        }
         let c = (self.ctl.bars as f64 - 1.0) / 2.0;
         (self.ctl.tilt.to_radians() + (self.bar as f64 - c) * 0.7 * self.beams[0].bw_el).min(88f64.to_radians())
     }
@@ -1398,7 +1440,7 @@ impl Engine {
                     }
                     // The FM slope moves far ground through many filters. When the beam sees the
                     // ground, the slope goes down: the ground then moves away from closing targets.
-                    if self.ctl.platform == Platform::Airborne && self.scan_el() < 0.5 * self.hw.bw_el {
+                    if self.mode() == Mode::Hprf && self.ctl.platform == Platform::Airborne && self.scan_el() < 0.5 * self.hw.bw_el {
                         waves.iter_mut().zip([0.0, -0.5, -1.0]).for_each(|(w, k)| w.ramp = k * wave::RAMP);
                     }
                     self.turn += 1;
@@ -1488,7 +1530,10 @@ impl Engine {
                         let az = (TAU / self.hw.bw_az * 2.0).ceil() as usize;
                         self.map = Map { cells: vec![Cell::default(); Map::BARS * az * Map::RANGE], az, dr };
                     }
-                    self.map.write(self.bar, az, spread(self.hw.bw_az, el), &power, wave.gate_m(), self.world.time, self.frame_s);
+                    // A steady beam has no last scan to compare with.
+                    if self.ctl.steer.is_none() {
+                        self.map.write(self.bar, az, spread(self.hw.bw_az, el), &power, wave.gate_m(), self.world.time, self.frame_s);
+                    }
                 }
                 let dets = self.detect(&cpi, &sp, &power, notch, az);
                 self.dets = dets.len();
@@ -1867,10 +1912,14 @@ impl Engine {
     fn associate(&mut self, plots: Vec<Plot>) {
         let now = self.world.time;
         // Engine blade lines are at the place of the body, but weaker and with a wrong speed.
+        // With a steady beam, the transmitter can cover the body at one moment, so use the last second.
+        let recent: Vec<Plot> = self.plots.iter().filter(|q| self.ctl.steer.is_some() && now - q.time < 1.0).copied().collect();
         let blade = |p: &Plot| {
-            plots.iter().any(|q| {
-                let near = p.range.zip(q.range).is_some_and(|(a, b)| (a - b).abs() < 400.0);
-                near && q.snr_db > p.snr_db + 10.0 && off_beam((q.az, q.el), p.az, p.el).0.abs() < self.hw.bw_az
+            plots.iter().chain(&recent).any(|q| {
+                let near = p.range.zip(q.range).is_some_and(|(a, b)| (a - b).abs() < if q.time < now { 1500.0 } else { 400.0 });
+                // The same line again is not a blade line.
+                let line = q.time == now || p.closure.zip(q.closure).is_some_and(|(a, b)| (a - b).abs() > 20.0);
+                near && line && q.snr_db > p.snr_db + 10.0 && off_beam((q.az, q.el), p.az, p.el).0.abs() < self.hw.bw_az
             })
         };
         let plots: Vec<Plot> = plots.iter().filter(|p| !blade(p)).copied().collect();
@@ -1941,7 +1990,7 @@ impl Engine {
                     let t = &mut self.tracks[i];
                     let dt = now - t.last;
                     // The same target in the next beam position: no new hit.
-                    let fresh = dt > same_pass;
+                    let fresh = dt > same_pass || self.ctl.steer.is_some() && now - t.seen > same_pass;
                     // Kalman filter for a target that can turn with about 1.5 g.
                     let [x, c, v] = t.var;
                     let turn = TURN * dt;
@@ -1973,7 +2022,18 @@ impl Engine {
                     t.last = now;
                     t.snr_db = p.snr_db;
                     t.hits += u32::from(fresh);
+                    if fresh {
+                        t.seen = now;
+                    }
                 }
+                // A steady beam gives many plots of one target, and some have a large range error.
+                None if self.ctl.steer.is_some()
+                    && self.tracks.iter().any(|t| {
+                        let dt = now - t.last;
+                        let e: [f64; 3] = std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt - pos[k]);
+                        let v: f64 = (0..3).map(|k| t.vel[k] * dir[k]).sum();
+                        e[0].hypot(e[1]) < 3000.0 && radial.is_some_and(|x| (x - v).abs() < 20.0)
+                    }) => {}
                 None if self.tracks.len() < 200 => {
                     let v = radial.unwrap_or(0.0);
                     self.tracks.push(Track {
@@ -1982,6 +2042,7 @@ impl Engine {
                         vel: dir.map(|d| d * v),
                         hits: 1,
                         last: now,
+                        seen: now,
                         snr_db: p.snr_db,
                         // The Doppler gives the speed along the beam, but not across it.
                         var: [noise, 0.0, if radial.is_some() { 200f64.powi(2) } else { 400f64.powi(2) }],
@@ -2008,6 +2069,11 @@ impl Engine {
                 a.run(&d, goal, s.az_rate.clamp(-0.5, 0.5), 9.0, dur, &mut clicks);
                 e.run(&d, el, s.el_rate.clamp(-0.5, 0.5), 9.0, dur, &mut clicks);
             }
+            None if self.ctl.steer.is_some() => {
+                let to = self.ctl.steer.map_or(0.0, |s| s.0.to_radians());
+                a.run(&d, a.count + wrap(to - a.count), 0.0, 9.0, dur, &mut clicks);
+                e.run(&d, el, 0.0, 9.0, dur, &mut clicks);
+            }
             None => {
                 // One beam step in the time of one dwell.
                 let dwell: f64 = wave::dwell(self.ctl.mode, self.ctl.scale, 0).iter().map(Wave::duration).sum();
@@ -2027,6 +2093,10 @@ impl Engine {
     /// Move the beam to the next position.
     fn advance(&mut self) {
         let span = self.ctl.scan.to_radians();
+        if let Some((az, _)) = self.ctl.steer {
+            self.az = wrap(if self.ctl.platform == Platform::Ground { self.dish.0.count } else { az.to_radians() });
+            return;
+        }
         if self.ctl.platform == Platform::Ground {
             let az = wrap(self.dish.0.count);
             let end = if self.ctl.scan >= 180.0 { az < self.az - 3.0 } else { self.ctl.from_middle(az) * self.dir >= span };

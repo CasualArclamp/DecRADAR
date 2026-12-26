@@ -32,6 +32,7 @@ Options:
   --scan N           half of the scan width in degrees; 180 is a full turn
   --centre N         middle of the scan, degrees from boresight
   --tilt N           antenna elevation in degrees
+  --steer AZ,EL      no scan: the beam stays at this azimuth and elevation
   --velocity         HPRF velocity search
   --sar T            map the ground: strip | spot | dbs (airborne radar)
   --res N            SAR resolution in metres
@@ -135,6 +136,11 @@ fn parse() -> Result<Args, String> {
             }
             "--scale" => c.scale = num::<f64>(val()?)?.clamp(20.0, 160.0),
             "--centre" => c.centre = num::<f64>(val()?)?.clamp(-180.0, 180.0),
+            "--steer" => {
+                let s = val()?;
+                let (a, e) = s.split_once(',').ok_or("--steer needs AZ,EL")?;
+                c.steer = Some((num(a.into())?, num::<f64>(e.into())?.clamp(-60.0, 85.0)));
+            }
             "--scan" => scan = Some(num::<f64>(val()?)?.clamp(5.0, 180.0)),
             "--tilt" => tilt = Some(num(val()?)?),
             "--velocity" => c.velocity = true,

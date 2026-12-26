@@ -509,6 +509,7 @@ impl App {
         if self.c.platform != p {
             let ground = p == Platform::Ground;
             self.c.tilt = if ground { 3.0 } else { 0.0 };
+            self.c.steer = None;
             self.c.bars = if ground { 1 } else { 2 };
         }
         if self.select || self.c.platform != p {
@@ -778,15 +779,31 @@ impl App {
             self.mode_state(ui);
             choice(ui, "Scale nm", &mut self.c.scale, &[(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")]);
             choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
+            let mut manual = self.c.steer.is_some();
+            choice(ui, "Steering", &mut manual, &[(false, "Scan"), (true, "Manual")]);
+            if manual != self.c.steer.is_some() {
+                self.set_steer(manual);
+            }
             if self.c.scan < 180.0 {
                 let limit = self.c.centre_limit();
                 self.c.centre = self.c.middle();
                 slide(ui, "Centre", &mut self.c.centre, -limit..=limit, 1.0, "°");
             }
-            choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
-            // The dish on the ground can look almost straight up.
-            let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
-            slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
+            if let Some((mut az, mut el)) = self.c.steer {
+                let (lo, hi) = self.steer_limits();
+                let span = self.c.scan;
+                // The scope is around the middle of the scan.
+                let mid = self.c.middle();
+                az = mid + circ(az - mid, 360.0);
+                slide(ui, "Azimuth", &mut az, mid - span..=mid + span, 0.1, "°");
+                slide(ui, "Elevation", &mut el, lo..=hi, 0.1, "°");
+                self.steer_to(az, el);
+            } else {
+                choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
+                // The dish on the ground can look almost straight up.
+                let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
+                slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
+            }
         }
         if self.c.platform == Platform::Airborne {
             heading(ui, "AIRCRAFT");
@@ -1007,6 +1024,7 @@ impl App {
                     ("Drag on RANGE-DOPPLER or A-SCOPE", "lock the signal in the box"),
                     ("Arrows, Enter", "move the cursor, lock at the cursor"),
                     ("Ctrl + arrows", "move the scan centre and the tilt. SAR: the range"),
+                    ("S", "manual steering: the arrows move the beam, Enter locks in it"),
                     ("1 2 3 4 5", "Pulse, HPRF, MPRF, LPRF, SAR"),
                     ("L", "lock the best track"),
                     ("Esc", "release the lock. SAR: back to the strip map"),
@@ -1133,6 +1151,7 @@ impl App {
             Some(_) => ("ACQUIRE", AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             None if self.c.paused => ("PAUSED", AMBER, BAR),
             None if sar => ("MAP", TRACE, BAR),
+            None if self.c.steer.is_some() => ("MANUAL", TRACE, BAR),
             None => ("SEARCH", TRACE, BAR),
         };
         p.rect(rect, 1.0, bg, Stroke::new(1.0, if v.stt.is_some() { c } else { BORDER }), StrokeKind::Inside);
@@ -1185,8 +1204,10 @@ impl App {
             }
             None => {
                 item(feet(v.cursor.1, v.el), &format!("ft beam at {:.0} nm", v.cursor.1 / NM), BIG);
-                item(format!("{}/{}", v.bar + 1, self.c.bars), "bar", 20.0);
-                item(format!("{:4.1}", v.frame_s), "s frame", 20.0);
+                if self.c.steer.is_none() {
+                    item(format!("{}/{}", v.bar + 1, self.c.bars), "bar", 20.0);
+                    item(format!("{:4.1}", v.frame_s), "s frame", 20.0);
+                }
             }
         }
         let used = x;
@@ -1655,6 +1676,53 @@ impl App {
         ui.ctx().request_repaint();
     }
 
+    /// Lowest and highest elevation of a beam that the user steers, degrees.
+    fn steer_limits(&self) -> (f64, f64) {
+        if self.c.platform == Platform::Ground { (-2.0, 85.0) } else { (-60.0, 60.0) }
+    }
+
+    /// Point the beam there, but not off the scope or past the gimbal limit.
+    fn steer_to(&mut self, az: f64, el: f64) {
+        let (lo, hi) = self.steer_limits();
+        let c = &mut self.c;
+        let az = if c.scan >= 180.0 { circ(az, 360.0) } else { c.middle() + circ(az - c.middle(), 360.0).clamp(-c.scan, c.scan) };
+        let el = el.clamp(lo, hi);
+        if !c.past_gimbal(az.to_radians(), el.to_radians()) {
+            c.steer = Some((az, el));
+        }
+    }
+
+    /// Manual steering starts where the beam is now.
+    fn set_steer(&mut self, on: bool) {
+        self.c.steer = None;
+        if on {
+            let (az, el) = self.view.as_ref().map_or((0.0, 0.0), |v| v.stt.map_or((v.az, v.el), |s| (s.az, s.el)));
+            self.c.steer = Some((self.c.middle(), 0.0));
+            self.steer_to(az.to_degrees(), el.to_degrees());
+        }
+    }
+
+    /// Manual steering: the arrow keys move the beam, slowly with Shift. Enter locks the target in it.
+    fn steer_beam(&mut self, ui: &Ui, (x, y): (f64, f64), slow: bool, enter: bool, dt: f64) {
+        let Some((az, el)) = self.c.steer else { return };
+        if let Some(s) = self.view.as_ref().and_then(|v| v.stt) {
+            // After the lock, the beam stays where the target was.
+            self.steer_to(s.az.to_degrees(), s.el.to_degrees());
+            return;
+        }
+        if x != 0.0 || y != 0.0 {
+            // Some beam widths in each second: a narrow beam must not jump over a target.
+            let hw = self.c.beams()[0];
+            let speed = |bw: f64| (5.0 * bw.to_degrees()).clamp(2.0, 25.0) * dt * if slow { 0.2 } else { 1.0 };
+            let across = speed(hw.bw_az) / el.to_radians().cos().max(0.1);
+            self.steer_to(az + x * across, el + y * speed(hw.bw_el));
+            ui.ctx().request_repaint();
+        }
+        if enter {
+            self.send(Cmd::LockBeam);
+        }
+    }
+
     /// The arrow keys move the cursor of the B-scope, slowly with Shift. Enter locks there.
     fn steer(&mut self, ui: &Ui) {
         let Some(v) = &self.view else { return };
@@ -1663,6 +1731,11 @@ impl App {
             let (x, y) = (k(Key::ArrowRight, Key::ArrowLeft), k(Key::ArrowUp, Key::ArrowDown));
             (x, y, i.modifiers.shift, i.key_pressed(Key::Enter), f64::from(i.stable_dt.min(0.1)))
         });
+        if self.c.steer.is_some() && !self.c.mapping() {
+            self.cursor = None;
+            self.steer_beam(ui, (x, y), slow, enter, dt);
+            return;
+        }
         if ui.input(|i| i.modifiers.ctrl) {
             self.cursor = None;
             self.steer_boresight(ui, x, y, dt * if slow { 0.2 } else { 1.0 });
@@ -1746,6 +1819,9 @@ impl App {
         }
         if hit(Key::P) {
             self.c.auto_prf = !self.c.auto_prf;
+        }
+        if hit(Key::S) && !self.c.mapping() {
+            self.set_steer(self.c.steer.is_none());
         }
         if hit(Key::H) {
             self.hint = !self.hint;
