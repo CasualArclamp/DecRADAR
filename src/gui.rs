@@ -88,6 +88,47 @@ pub struct Options {
     pub height: bool,
     /// Show the list of keys.
     pub keys: bool,
+    /// Show km, m and km/h.
+    pub metric: bool,
+}
+
+/// The units on the display. The controls and the axes stay in nautical miles, feet and knots.
+#[derive(Clone, Copy, PartialEq)]
+struct Units {
+    /// Shown distance for each nautical mile. It is also the shown speed for each knot.
+    far: f64,
+    /// Shown height for each foot.
+    high: f64,
+    dist: &'static str,
+    alt: &'static str,
+    speed: &'static str,
+}
+
+const AVIATION: Units = Units { far: 1.0, high: 1.0, dist: "nm", alt: "ft", speed: "kt" };
+const METRIC: Units = Units { far: NM / 1000.0, high: FT, dist: "km", alt: "m", speed: "km/h" };
+
+impl Units {
+    /// The range scales in nautical miles, with their labels.
+    fn scales(self) -> [(f64, &'static str); 4] {
+        if self == METRIC { [(36.0, "36"), (72.0, "72"), (144.0, "144"), (288.0, "288")].map(|(v, t)| (v / self.far, t)) } else { [(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")] }
+    }
+    /// The scale of these units that is nearest to `nm`.
+    fn scale(self, nm: f64) -> f64 {
+        self.scales().map(|s| s.0).into_iter().min_by(|a, b| (a / nm).ln().abs().total_cmp(&(b / nm).ln().abs())).unwrap_or(nm)
+    }
+    /// A distance in metres, in the shown unit.
+    fn far(self, metres: f64) -> f64 {
+        metres / NM * self.far
+    }
+    /// Thousand feet or kilometres.
+    fn tall(self, kft: f64) -> String {
+        if self == METRIC { format!("{:.1}", kft * self.high) } else { format!("{kft:.0}") }
+    }
+    /// A height in metres, rounded to 100 ft or 50 m.
+    fn height(self, metres: f64) -> f64 {
+        let step = if self == METRIC { 50.0 } else { 100.0 };
+        (metres / FT * self.high / step).round() * step + 0.0
+    }
 }
 
 /// The dishes on the selection screen.
@@ -154,6 +195,8 @@ struct App {
     mix: Mix,
     truth: bool,
     hint: bool,
+    /// The units on the display.
+    u: Units,
     /// The next fighter: altitude in feet and distance in nautical miles.
     fighter: (f64, f64),
     /// Its type, a place in `ident::TYPES`.
@@ -267,6 +310,17 @@ fn slide(ui: &mut Ui, label: &str, v: &mut f64, r: std::ops::RangeInclusive<f64>
     ui.horizontal(|ui| {
         tag(ui, label);
         ui.add(egui::Slider::new(v, r).step_by(step).suffix(unit));
+    });
+}
+
+/// A slider that shows `v` times `k`. The range and the step are in the shown unit.
+fn slide_as(ui: &mut Ui, label: &str, v: &mut f64, k: f64, r: std::ops::RangeInclusive<f64>, step: f64, unit: &str) {
+    ui.horizontal(|ui| {
+        tag(ui, label);
+        let mut x = *v * k;
+        if ui.add(egui::Slider::new(&mut x, r).step_by(step).fixed_decimals(usize::from(step < 1.0)).suffix(format!(" {unit}"))).changed() {
+            *v = x / k;
+        }
     });
 }
 
@@ -411,6 +465,10 @@ impl App {
     fn new(cc: &eframe::CreationContext, opt: Options) -> Self {
         style(&cc.egui_ctx);
         let sh = Shared::new(opt.controls, opt.mix);
+        let mut opt = opt;
+        if opt.metric {
+            opt.controls.scale = METRIC.scale(opt.controls.scale);
+        }
         let mut app = Self {
             sh,
             thread: None,
@@ -418,6 +476,7 @@ impl App {
             mix: opt.mix,
             truth: opt.truth,
             hint: opt.hint,
+            u: if opt.metric { METRIC } else { AVIATION },
             fighter: opt.fighter.unwrap_or((30_000.0, 20.0)),
             kind: opt.kind,
             way: if opt.course.is_some() { 2 } else if opt.collide { 3 } else { 0 },
@@ -520,7 +579,7 @@ impl App {
         if self.select {
             // A range scale that shows the first targets, which start at 45 nm or nearer.
             let nm = 48.0 * World::near(p, Hardware::new(p, &a.usual(), false).reach());
-            self.c.scale = if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 };
+            self.c.scale = self.u.scale(if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 });
         }
         let before = if self.c.platform == p { self.c.mass_size() } else { 0.0 };
         if self.c.platform != p {
@@ -575,8 +634,8 @@ impl App {
         if !self.select {
             ui.horizontal(|ui| {
                 tag(ui, "");
-                let nm = Hardware::new(p, &a, self.edit_track).reach() / NM;
-                ui.label(RichText::new(format!("5 m² target to {nm:.0} nm")).color(MUTED).small());
+                let far = self.u.far(Hardware::new(p, &a, self.edit_track).reach());
+                ui.label(RichText::new(format!("5 m² target to {far:.0} {}", self.u.dist)).color(MUTED).small());
                 if a.power != 1.0 && ui.small_button("usual").clicked() {
                     a.power = 1.0;
                 }
@@ -647,7 +706,7 @@ impl App {
         let deg = f64::to_degrees;
         for (name, range, hw) in [("SRC beam", "SRC range", &hw), ("TRK beam", "TRK range", &hw2)] {
             line(ui2, name, format!("{:.2}° × {:.2}°", deg(hw.bw_az), deg(hw.bw_el)), &format!("{:.2} cm wave · {:.1} dB gain", hw.lambda * 100.0, hw.gain_db));
-            line(ui2, range, format!("{:.0} nm", hw.reach() / NM), &format!("5 m² target · {} peak", watts(hw.peak_w)));
+            line(ui2, range, format!("{:.0} {}", self.u.far(hw.reach()), self.u.dist), &format!("5 m² target · {} peak", watts(hw.peak_w)));
         }
         if self.c.platform == Platform::Ground {
             line(ui2, "Motors", format!("{:.0}°/s", self.c.drive.speed), &format!("· {:.0}°/s²", self.c.drive.accel));
@@ -779,7 +838,7 @@ impl App {
         } else {
             heading(ui, "SCAN");
             self.mode_state(ui);
-            choice(ui, "Scale nm", &mut self.c.scale, &[(20.0, "20"), (40.0, "40"), (80.0, "80"), (160.0, "160")]);
+            choice(ui, &format!("Scale {}", self.u.dist), &mut self.c.scale, &self.u.scales());
             choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), (180.0, "360°")]);
             let mut manual = self.c.steer.is_some();
             choice(ui, "Steering", &mut manual, &[(false, "Scan"), (true, "Manual")]);
@@ -809,8 +868,10 @@ impl App {
         }
         if self.c.platform == Platform::Airborne {
             heading(ui, "AIRCRAFT");
-            slide(ui, "Altitude", &mut self.c.alt, 1000.0..=45_000.0, 500.0, " ft");
-            slide(ui, "Speed", &mut self.c.speed, 100.0..=900.0, 10.0, " kt");
+            let u = self.u;
+            let metric = u == METRIC;
+            slide_as(ui, "Altitude", &mut self.c.alt, u.high, if metric { 300.0..=13_700.0 } else { 1000.0..=45_000.0 }, if metric { 100.0 } else { 500.0 }, u.alt);
+            slide_as(ui, "Speed", &mut self.c.speed, u.far, if metric { 190.0..=1660.0 } else { 100.0..=900.0 }, 10.0, u.speed);
         }
         heading(ui, "ANTENNA");
         let mut p = self.c.platform;
@@ -892,9 +953,11 @@ impl App {
             let list: Vec<(usize, &str)> = row.map(|i| (i, TYPES[i].name)).collect();
             choice(ui, "", &mut self.kind, &list);
         }
-        slide(ui, "Altitude", &mut self.fighter.0, 500.0..=60_000.0, 500.0, " ft");
-        slide(ui, "Distance", &mut self.fighter.1, 2.0..=100.0, 1.0, " nm");
-        choice(ui, "Flies", &mut self.way, &[(0, "To radar"), (1, "Away"), (2, "Course"), (3, "Collide")]);
+        let u = self.u;
+        let metric = u == METRIC;
+        slide_as(ui, "Altitude", &mut self.fighter.0, u.high, if metric { 200.0..=18_200.0 } else { 500.0..=60_000.0 }, if metric { 100.0 } else { 500.0 }, u.alt);
+        slide_as(ui, "Distance", &mut self.fighter.1, u.far, if metric { 4.0..=185.0 } else { 2.0..=100.0 }, 1.0, u.dist);
+        choice(ui, "Flies", &mut self.way, &[(0, "To me"), (1, "Away"), (2, "Course"), (3, "Collide")]);
         if self.way == 2 {
             slide(ui, "Course", &mut self.course, 0.0..=359.0, 1.0, "°");
         }
@@ -932,6 +995,11 @@ impl App {
 
     fn view_tab(&mut self, ui: &mut Ui) {
         heading(ui, "DISPLAY");
+        let before = self.u;
+        choice(ui, "Units", &mut self.u, &[(AVIATION, "nm ft kt"), (METRIC, "km m km/h")]);
+        if self.u != before {
+            self.c.scale = self.u.scale(self.c.scale);
+        }
         ui.checkbox(&mut self.hint, "Hint: mark where the targets are");
         ui.checkbox(&mut self.truth, "Truth: red crosses");
         ui.checkbox(&mut self.c.clutter, "Clutter: echoes of the ground");
@@ -1115,7 +1183,7 @@ impl App {
         let prf = w.prf();
         row(ui, OK, "Pulse", format!("{:.2} kHz · {:.1} µs · {:.1} %", prf / 1e3, w.tx as f64 * w.tg * 1e6, 100.0 * w.tx as f64 / w.gates as f64));
         let ghost = |x: f64, unit: &str| format!("{x:.1} {unit}");
-        row(ui, OK, "Clear", format!("{} · ±{}", ghost(w.ru() / NM, "nm"), ghost(prf * v.hw.lambda / 4.0 / KT, "kt")));
+        row(ui, OK, "Clear", format!("{} · ±{}", ghost(self.u.far(w.ru()), self.u.dist), ghost(prf * v.hw.lambda / 4.0 / KT * self.u.far, self.u.speed)));
         if self.c.mode == Mode::Pulse {
             row(ui, OK, "Sum", format!("{} pulses · no Doppler", w.pulses));
         } else {
@@ -1187,9 +1255,10 @@ impl App {
         };
         // Scan angle and height come first, in large digits, at the same place in a scan and a lock.
         const BIG: f32 = 28.0;
-        let feet = |r: f64, el: f64| {
+        let u = self.u;
+        let height = |r: f64, el: f64| {
             let h = v.own[2] + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE);
-            format!("{:5.0}", (h / FT / 100.0).round().max(0.0) * 100.0)
+            format!("{:5.0}", u.height(h.max(0.0)))
         };
         let (az, el) = v.stt.map_or((v.az, v.el), |s| (s.az, s.el));
         let (az, el) = v.sar.map_or((az, el), |m| (m.0, -(v.own[2] / self.map_range(v)).min(1.0).asin()));
@@ -1198,21 +1267,21 @@ impl App {
         match &v.stt {
             _ if sar => {
                 item(format!("{:3.0} %", v.sar.map_or(0.0, |m| m.1) * 100.0), if kind.sector() { "sector" } else { "aperture" }, BIG);
-                item(format!("{:.1}", self.map_range(v) / NM), "nm range", 20.0);
-                item(format!("{:.0}", v.own[2] / FT), "ft", 20.0);
-                item(format!("{:.0}", v.own_vel[1] / KT), "kt", 20.0);
+                item(format!("{:.1}", u.far(self.map_range(v))), &format!("{} range", u.dist), 20.0);
+                item(format!("{:.0}", v.own[2] / FT * u.high), u.alt, 20.0);
+                item(format!("{:.0}", v.own_vel[1] / KT * u.far), u.speed, 20.0);
             }
             Some(s) => {
-                item(feet(s.range, s.el), "ft", BIG);
-                item(format!("{:5.1}", s.range / NM), "nm", 20.0);
-                item(format!("{:+5.0}", s.closure / KT), "kt closure", 20.0);
+                item(height(s.range, s.el), u.alt, BIG);
+                item(format!("{:5.1}", u.far(s.range)), u.dist, 20.0);
+                item(format!("{:+5.0}", s.closure / KT * u.far), &format!("{} closure", u.speed), 20.0);
                 item(format!("{:4.1}", s.snr_db), "dB SNR", 20.0);
                 if let Some(n) = v.id.as_ref().and_then(|i| i.name()) {
                     item(n.into(), "type", 20.0);
                 }
             }
             None => {
-                item(feet(v.cursor.1, v.el), &format!("ft beam at {:.0} nm", v.cursor.1 / NM), BIG);
+                item(height(v.cursor.1, v.el), &format!("{} beam at {:.0} {}", u.alt, u.far(v.cursor.1), u.dist), BIG);
                 if self.c.steer.is_none() {
                     item(format!("{}/{}", v.bar + 1, self.c.bars), "bar", 20.0);
                     item(format!("{:4.1}", v.frame_s), "s frame", 20.0);
@@ -1271,7 +1340,14 @@ impl App {
             self.pics[0].draw(&s.painter(), s.plot);
         }
         s.x_ticks(ax, &even(mid - span, mid + span, 4, |v| format!("{:+.0}°", if v.abs() > 180.0 { crate::dsp::circ(v, 360.0) } else { v })), true);
-        let marks = if vs { even(-500.0, 1500.0, 4, |v| format!("{v:.0}")) } else { even(0.0, self.c.scale, 4, |v| format!("{v:.0}")) };
+        let u = self.u;
+        let marks = if vs {
+            // Round numbers in the shown unit.
+            let (a, b, n) = if u == METRIC { (-1000.0, 2000.0, 3) } else { (-500.0, 1500.0, 4) };
+            even(a, b, n, |v| format!("{v:.0}")).into_iter().map(|(v, t)| (v / u.far, t)).collect()
+        } else {
+            even(0.0, self.c.scale, 4, |v| format!("{:.0}", v * u.far))
+        };
         s.y_ticks(ay, &marks, true);
         let p = s.painter();
         let deg = f64::to_degrees;
@@ -1303,7 +1379,7 @@ impl App {
                 }
                 if v.tracks.len() < 30 {
                     let alt = (pos[2] + v.own[2]) / FT / 1000.0;
-                    p.text(a + vec2(9.0, -9.0), Align2::LEFT_CENTER, format!("{alt:.0}"), font(10.5), TEXT);
+                    p.text(a + vec2(9.0, -9.0), Align2::LEFT_CENTER, u.tall(alt), font(10.5), TEXT);
                 }
             }
         }
@@ -1319,7 +1395,7 @@ impl App {
                 let l = t.look;
                 let y = if vs { l.closure / KT } else { l.range / NM };
                 let place = if l.visible { format!("el {:+.1}°", deg(l.el)) } else { "below horizon".into() };
-                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("{} {:.0} nm {place}", t.name(), l.range / NM), &mut used);
+                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("{} {:.0} {} {place}", t.name(), u.far(l.range), u.dist), &mut used);
             }
         }
         p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, TRACE));
@@ -1391,9 +1467,9 @@ impl App {
         let shown = self.boxing.as_ref().map_or_else(|| v.rd.clone(), |b| b.0.clone());
         let Some(rd) = shown else {
             // Pulse mode has no Doppler: an A-scope (echo level against range).
-            let s = Scope::new(ui, rect, "A-SCOPE", if rect.width() > 560.0 { "drag a box to lock an echo · echo level dB / range nm" } else { "echo level dB / range nm" });
+            let s = Scope::new(ui, rect, "A-SCOPE", &format!("{}echo level dB / range {}", if rect.width() > 560.0 { "drag a box to lock an echo · " } else { "" }, self.u.dist));
             let (ax, ay) = (s.x(0.0, self.c.scale), s.y(-5.0, 60.0));
-            s.x_ticks(ax, &even(0.0, self.c.scale, 4, |v| format!("{v:.0}")), true);
+            s.x_ticks(ax, &even(0.0, self.c.scale, 4, |v| format!("{:.0}", v * self.u.far)), true);
             s.y_ticks(ay, &even(0.0, 60.0, 4, |v| format!("{v:.0}")), true);
             let line = resample(&v.profile, s.w);
             let step = s.plot.width() / s.w as f32;
@@ -1419,7 +1495,7 @@ impl App {
             return;
         };
         let w = rd.wave;
-        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}{} · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, if rd.gates > 200 { "nm / folded kHz" } else { "folded nm / kHz" }, rd.gates, rd.bins));
+        let s = Scope::new(ui, rect, "RANGE-DOPPLER", &format!("{}{} · {} gates × {}", if rect.width() > 560.0 { "drag a box to lock a signal · " } else { "" }, if rd.gates > 200 { format!("{} / folded kHz", self.u.dist) } else { format!("folded {} / kHz", self.u.dist) }, rd.gates, rd.bins));
         // Low PRF: only the gates of the range scale.
         let gates = if rd.gates > 200 { ((self.c.scale * NM / w.gate_m()) as usize).min(rd.gates) } else { rd.gates };
         // LPRF lock: 10 nm around the target. The window moves when the target is 2 nm from its
@@ -1467,7 +1543,7 @@ impl App {
         let (bottom, top) = (first as f64 * w.gate_m() / NM, gates as f64 * w.gate_m() / NM);
         let (ax, ay) = (s.x(-half, half), s.y(bottom, top));
         s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
-        s.y_ticks(ay, &even(bottom, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.1}") }), false);
+        s.y_ticks(ay, &even(bottom, top, 4, |v| if top < 1.0 { format!("{:.2}", v * self.u.far) } else { format!("{:.1}", v * self.u.far) }), false);
         let p = s.painter();
         if few {
             for g in 1..gates {
@@ -1521,7 +1597,7 @@ impl App {
         // Where the radar believes that the beam is.
         let (az, el) = if ground { (v.dish.0.count, v.dish.1.count) } else { (v.az, v.el) };
         let deg = f64::to_degrees;
-        let s = Scope::new(ui, rect, "", &format!("thousand ft / distance nm · beam at {:+.0}°", deg(crate::dsp::wrap(az))));
+        let s = Scope::new(ui, rect, "", &format!("{} / distance {} · beam at {:+.0}°", if self.u == METRIC { "height km" } else { "thousand ft" }, self.u.dist, deg(crate::dsp::wrap(az))));
         self.side_titles(ui, rect);
         let scale = self.c.scale;
         let top = if scale <= 20.0 { 20.0 } else if scale <= 40.0 { 30.0 } else if scale <= 80.0 { 40.0 } else { 50.0 };
@@ -1530,8 +1606,15 @@ impl App {
         let steep = el > 30f64.to_radians() || v.tracks.iter().any(|t| tall(t.pos[2])) || v.stt.is_some_and(|t| tall(v.own[2] + t.range * t.el.sin()));
         let top = if steep { 70.0 } else { top };
         let (ax, ay) = (s.x(0.0, scale), s.y(-0.03 * top, top));
-        s.x_ticks(ax, &even(0.0, scale, 4, |v| format!("{v:.0}")), true);
-        s.y_ticks(ay, &even(0.0, top, (top / 10.0) as usize, |v| format!("{v:.0}")), true);
+        let u = self.u;
+        s.x_ticks(ax, &even(0.0, scale, 4, |v| format!("{:.0}", v * u.far)), true);
+        let heights = if u == METRIC {
+            let step = if top > 50.0 { 5.0 } else if top > 20.0 { 3.0 } else { 2.0 };
+            (0..12).map(|i| f64::from(i) * step).map(|km| (km / u.high, format!("{km:.0}"))).filter(|t| t.0 <= top).collect()
+        } else {
+            even(0.0, top, (top / 10.0) as usize, |v| format!("{v:.0}"))
+        };
+        s.y_ticks(ay, &heights, true);
         let p = s.painter();
         // Height over the curved ground at a slant range and an elevation, thousand feet.
         let high = |r: f64, el: f64| (v.own[2] + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE)) / FT / 1000.0;
@@ -1581,7 +1664,7 @@ impl App {
             let at = pos2(ax.at(x.hypot(y) / NM), ay.at(kft));
             p.rect_stroke(Rect::from_center_size(at, vec2(12.0, 12.0)), 0.0, Stroke::new(1.0, c), StrokeKind::Middle);
             if v.tracks.len() < 30 && v.stt.is_none() {
-                p.text(at + vec2(10.0, -9.0), Align2::LEFT_CENTER, format!("{kft:.1}"), font(10.5), c);
+                p.text(at + vec2(10.0, -9.0), Align2::LEFT_CENTER, format!("{:.1}", kft * u.high), font(10.5), c);
             }
         }
         if let Some(t) = &v.stt {
@@ -1590,7 +1673,7 @@ impl App {
             let c = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
             p.vline(at.x, s.plot.y_range(), Stroke::new(1.0, c.gamma_multiply(0.35)));
             p.circle_stroke(at, 9.0, Stroke::new(1.5, c));
-            p.text(at + vec2(13.0, -10.0), Align2::LEFT_CENTER, format!("{:.0} ft", (kft * 10.0).round() * 100.0 + 0.0), font(11.0), Color32::WHITE);
+            p.text(at + vec2(13.0, -10.0), Align2::LEFT_CENTER, format!("{:.0} {}", u.height(kft * 1000.0 * FT), u.alt), font(11.0), Color32::WHITE);
         }
         let mut used = vec![];
         for t in v.truth.iter().filter(|t| t.look.visible) {
@@ -1612,7 +1695,7 @@ impl App {
         let low = matches!(self.shown(), Mode::Pulse | Mode::Lprf);
         let title = if range { "RANGE WATERFALL" } else { "DOPPLER WATERFALL" };
         let what = if sar { "after presum" } else if v.stt.is_some() && !range { "tracked gate" } else { "all gates" };
-        let s = Scope::new(ui, rect, title, &format!("{} · {what}", if range { "nm" } else { "kHz" }));
+        let s = Scope::new(ui, rect, title, &format!("{} · {what}", if range { self.u.dist } else { "kHz" }));
         // Rows come in groups (one CPI): give them out at a steady rate.
         if !self.c.paused {
             let trim = 1.0 + (self.pending.len() as f32 - 9.0) * 0.02;
@@ -1648,7 +1731,7 @@ impl App {
             s.x_ticks(s.x(0.0, 1.0), &[(0.0, "near".into()), (0.96, "far".into())], false);
         } else if range {
             let top = if low { self.c.scale } else { v.wave.ru() / NM };
-            s.x_ticks(s.x(0.0, top), &even(0.0, top, 4, |v| if top < 1.0 { format!("{v:.2}") } else { format!("{v:.0}") }), false);
+            s.x_ticks(s.x(0.0, top), &even(0.0, top, 4, |v| if top < 1.0 { format!("{:.2}", v * self.u.far) } else { format!("{:.0}", v * self.u.far) }), false);
         } else {
             let half = v.wf_span / 2e3;
             s.x_ticks(s.x(-half, half), &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
@@ -1977,4 +2060,21 @@ pub fn run(opt: Options) -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("DecRADAR", native, Box::new(|cc| Ok(Box::new(App::new(cc, opt)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_convert() {
+        assert_eq!(METRIC.far(NM).to_string(), "1.852");
+        assert_eq!((METRIC.height(20_000.0 * FT), AVIATION.height(20_000.0 * FT)), (6100.0, 20_000.0));
+        // A change to metric and back gives the same scale, and no scale is above the aviation one.
+        for (nm, _) in AVIATION.scales() {
+            let m = METRIC.scale(nm);
+            assert!(m <= nm && m > 0.9 * nm);
+            assert_eq!(AVIATION.scale(m), nm);
+        }
+    }
 }
