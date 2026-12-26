@@ -499,6 +499,8 @@ pub struct Sar {
     pub span: f64,
     /// The first spotlight image for this place is complete.
     again: bool,
+    /// The place of the spotlight when the user selected none: the next images stay on it.
+    kept: Option<(f64, f64)>,
     /// The part in fine detail that is complete.
     fine: Option<((f64, f64), f64)>,
     pub gmti: Gmti,
@@ -533,6 +535,7 @@ impl Sar {
             spectrum: None,
             span: 1000.0,
             again: false,
+            kept: None,
             fine: None,
             gmti: Gmti::new(seed),
             look: 0.0,
@@ -544,6 +547,7 @@ impl Sar {
         self.job = Job::None;
         self.key = None;
         self.again = false;
+        self.kept = None;
         self.fine = None;
         self.fill = 0.0;
         self.gmti.clear();
@@ -1137,9 +1141,13 @@ impl Sar {
         }
         // The aperture starts when the antenna has turned and the ground is ready.
         own[1] += v * SPOT_DT * (SPOT_N / SPOT_CAST) as f64;
-        let mut centre = set.spot.unwrap_or_else(|| {
-            set.landmark(own, 0.0)
-        });
+        // With no selected place, the radar stays on the place of its first image.
+        let free = set.spot.is_none();
+        let old = free && self.kept.is_some();
+        let mut centre = set.spot.or(self.kept).unwrap_or_else(|| set.landmark(own, 0.0));
+        if free && self.kept.is_none() {
+            self.kept = Some(centre);
+        }
         let (dx, dy) = (centre.0 - own[0], centre.1 - own[1]);
         let right = dx >= 0.0;
         // Directly ahead no angle changes, and directly below there is no range on the ground. Then the
@@ -1150,8 +1158,17 @@ impl Sar {
         let d = d.max(least);
         let (dx, dy) = (d * az.sin(), d * az.cos());
         centre = (own[0] + dx, own[1] + dy);
-        self.az = az;
         let a = az.abs();
+        let (turn0, limit0) = {
+            let cos = d / d.hypot(own[2] + d * d / (2.0 * RE));
+            (WIDE / set.res * n.hw.lambda / 2.0 / cos, (set.gimbal.to_radians().cos() / cos).clamp(-1.0, 1.0).acos())
+        };
+        if old && (a > PI - 0.45 || a + (turn0 / 2.0).min(0.05) > limit0) {
+            // The antenna cannot see the place now: the radar goes to the next one, with a new image.
+            (self.kept, self.again, self.fine) = (None, false, None);
+            return;
+        }
+        self.az = az;
         if a > PI - 0.45 {
             self.message = Some("THE PLACE IS BEHIND: SELECT ANOTHER ONE");
             self.fill = 0.0;

@@ -539,3 +539,34 @@ fn an_old_antenna_makes_a_spotlight_image() {
     }
     assert!(s.message.is_some_and(|m| m.starts_with("GIMBAL LIMIT")));
 }
+
+/// A spotlight with no selected place stays on the place of its first image. The beam goes to the
+/// place that the window shows, also when the radar makes the image again.
+#[test]
+fn spotlight_stays_on_its_place() {
+    let hw = Hardware::new(Platform::Airborne, &Antenna::new(Platform::Airborne, Band::X, 0.65), false);
+    let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
+    let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
+    let set = Setup { on: true, kind: Type::Spot, res: 3.0, ..Setup::default() };
+    let (mut shown, mut places, mut worst) = (None::<(f64, f64)>, vec![], 0f64);
+    while w.time < 170.0 {
+        let dt = s.step(&w, &hw, set);
+        w.step(dt, &mut rng);
+        for o in s.out.drain(..) {
+            if let Out::Start(p) = o {
+                shown = Some(p.origin);
+                if places.last() != Some(&p.origin) {
+                    places.push(p.origin);
+                }
+            }
+        }
+        if let Some(p) = shown.filter(|_| s.fill > 0.0) {
+            let az = (p.0 - w.own[0]).atan2(p.1 - w.own[1]);
+            worst = worst.max(decradar::dsp::wrap(s.az - az).abs().to_degrees());
+        }
+    }
+    places.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1.0);
+    println!("{} places, largest beam error {worst:.2} deg", places.len());
+    assert!(places.len() >= 2, "the radar goes to the next place when the first one is behind");
+    assert!(worst < 1.0, "the beam left the place by {worst:.1} degrees");
+}
