@@ -948,9 +948,15 @@ impl Engine {
                 let way = match turn {
                     Turn::Course(c) => format!("COURSE {:03.0}", c.to_degrees().rem_euclid(360.0)),
                     Turn::Cold => "OUTBOUND".into(),
+                    Turn::Collide => "COLLISION COURSE".into(),
                     _ => "INBOUND".into(),
                 };
-                self.say(&format!("{} IN THE BEAM DIRECTION, {way}", ident::TYPES[kind].name));
+                let name = ident::TYPES[kind].name;
+                if turn == Turn::Collide && self.world.own_speed * az.sin().abs() > ident::TYPES[kind].speed * KT {
+                    self.say(&format!("{name} IS TOO SLOW TO MEET YOU FROM THIS SIDE"));
+                } else {
+                    self.say(&format!("{name} IN THE BEAM DIRECTION, {way}"));
+                }
             }
             Cmd::Home => {
                 self.dish.0.home();

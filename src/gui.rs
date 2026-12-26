@@ -77,6 +77,8 @@ pub struct Options {
     pub kind: usize,
     /// Its compass course, degrees. None: it flies to the radar.
     pub course: Option<f64>,
+    /// It flies to the place where it meets the radar.
+    pub collide: bool,
     pub seed: u64,
     pub size: Option<[f32; 2]>,
     /// Open the dish selection screen first.
@@ -156,7 +158,7 @@ struct App {
     fighter: (f64, f64),
     /// Its type, a place in `ident::TYPES`.
     kind: usize,
-    /// Its direction: 0 to the radar, 1 away, 2 a compass course in degrees.
+    /// Its direction: 0 to the radar, 1 away, 2 a compass course in degrees, 3 a collision course.
     way: usize,
     course: f64,
     gain: f32,
@@ -418,7 +420,7 @@ impl App {
             hint: opt.hint,
             fighter: opt.fighter.unwrap_or((30_000.0, 20.0)),
             kind: opt.kind,
-            way: if opt.course.is_some() { 2 } else { 0 },
+            way: if opt.course.is_some() { 2 } else if opt.collide { 3 } else { 0 },
             course: opt.course.unwrap_or(90.0),
             gain: 0.0,
             wf_range: false,
@@ -892,11 +894,11 @@ impl App {
         }
         slide(ui, "Altitude", &mut self.fighter.0, 500.0..=60_000.0, 500.0, " ft");
         slide(ui, "Distance", &mut self.fighter.1, 2.0..=100.0, 1.0, " nm");
-        choice(ui, "Flies", &mut self.way, &[(0, "To radar"), (1, "Away"), (2, "Course")]);
+        choice(ui, "Flies", &mut self.way, &[(0, "To radar"), (1, "Away"), (2, "Course"), (3, "Collide")]);
         if self.way == 2 {
             slide(ui, "Course", &mut self.course, 0.0..=359.0, 1.0, "°");
         }
-        let b = ui.button(format!("Spawn {}", TYPES[self.kind].name)).on_hover_text("The aircraft appears in the direction of the beam. Course: 0° is north, which is the top of the map.");
+        let b = ui.button(format!("Spawn {}", TYPES[self.kind].name)).on_hover_text("The aircraft appears in the direction of the beam. Course: 0° is north, which is the top of the map. Collide: it aims ahead of you and stays at one azimuth.");
         if b.clicked() {
             self.send(Cmd::Spawn(self.fighter.0 * FT, self.fighter.1 * NM, self.kind, self.way()));
         }
@@ -907,7 +909,8 @@ impl App {
         match self.way {
             0 => Turn::Hot,
             1 => Turn::Cold,
-            _ => Turn::Course(self.course.to_radians()),
+            2 => Turn::Course(self.course.to_radians()),
+            _ => Turn::Collide,
         }
     }
 
