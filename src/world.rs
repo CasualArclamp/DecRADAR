@@ -192,8 +192,6 @@ pub struct Hardware {
     pub array: bool,
     /// Gain that the array loses because its beam points away from its axis, dB, one way.
     pub scan_db: f64,
-    /// The angle that a mount can turn the plate of the array to each side, radians.
-    pub turn: f64,
 }
 
 /// Largest angle between the beam of an array and its axis, degrees.
@@ -216,7 +214,7 @@ impl Hardware {
         let gain = 10.0 * (eff * (std::f64::consts::PI * a.size / lambda).powi(2)).log10();
         let wide = p == Platform::Ground && a.feed == Feed::Wide && !track;
         let bw_el = if wide { (5.0 * bw).min(30f64.to_radians()) } else { bw };
-        Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db, array: a.kind == Kind::Array, scan_db: 0.0, turn: a.turn.to_radians() }
+        Self { lambda, bw_az: bw, bw_el, gain_db: gain - 10.0 * (bw_el / bw).log10(), lobes_db, peak_w, loss_db, air_db, array: a.kind == Kind::Array, scan_db: 0.0 }
     }
     /// The beam of an array that points `az` and `el` away from the axis of the array. From there, the array
     /// looks smaller by the cosine of the angle: the beam becomes wider in that direction, and the gain
@@ -226,8 +224,6 @@ impl Hardware {
             return self;
         }
         let least = (ARRAY_SCAN + 10.0).to_radians().cos();
-        // A mount turns the plate to the beam as far as it can. Only the remainder of the angle has a loss.
-        let az = (az.abs() - self.turn).max(0.0);
         let (ca, ce) = (az.cos().max(least), el.cos().max(least));
         let scan_db = 15.0 * (ca * ce).log10();
         Self { bw_az: self.bw_az / ca, bw_el: self.bw_el / ce, gain_db: self.gain_db + scan_db, scan_db, ..self }

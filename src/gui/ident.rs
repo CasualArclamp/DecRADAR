@@ -49,7 +49,7 @@ impl App {
                 }
             }
             None => {
-                p.text(s.plot.center(), Align2::CENTER_CENTER, "wait for a steady lock on a target", font(12.0), MUTED);
+                p.text(s.plot.center(), Align2::CENTER_CENTER, if v.stt.is_some_and(|s| s.locked()) { "no ID: the lock is not on a clear aircraft echo" } else { "wait for a steady lock on a target" }, font(12.0), MUTED);
             }
         }
         s.border();
@@ -84,7 +84,7 @@ impl App {
         if let Some(id) = id {
             self.isar(ui, &p, s.plot, id);
         } else {
-            p.text(s.plot.center(), Align2::CENTER_CENTER, "wait for a steady lock on a target", font(12.0), MUTED);
+            p.text(s.plot.center(), Align2::CENTER_CENTER, if v.stt.is_some_and(|s| s.locked()) { "no ID: the lock is not on a clear aircraft echo" } else { "wait for a steady lock on a target" }, font(12.0), MUTED);
         }
         s.border();
         let back = ui.interact(s.plot, ui.id().with("isar"), Sense::click()).clicked();

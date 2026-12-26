@@ -251,6 +251,8 @@ pub struct Plot {
     pub az: f64,
     pub el: f64,
     pub snr_db: f32,
+    /// Width of the beam that made this plot, radians.
+    pub bw: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +277,10 @@ pub struct Track {
 }
 
 /// NCTR in the scan stops after this time on one track, and tries the track again later, seconds.
+/// MPRF: the radar looks for the true range of an echo up to this distance, m.
+const MPRF_FAR: f64 = 160.0 * NM;
+/// Largest speed of the mount of an array, radians each second.
+const PLATE_RATE: f64 = 60.0 * std::f64::consts::PI / 180.0;
 const TYPE_TIME: f64 = 10.0;
 const TYPE_AGAIN: f64 = 20.0;
 
@@ -495,6 +501,8 @@ pub struct View {
     pub az: f64,
     pub el: f64,
     pub bar: usize,
+    /// Array: the azimuth of its plate, radians.
+    pub plate: f64,
     /// Array: this beam goes to a track.
     pub visit: bool,
     /// Array: the track that NCTR examines now, and a scan that continues during the lock.
@@ -508,8 +516,6 @@ pub struct View {
     /// Range gates in which the notch is in use, first and end.
     pub notch_gates: Vec<(usize, usize)>,
     pub hw: Hardware,
-    /// The search beam on the axis of the antenna. An array has a wider beam away from it.
-    pub axis: Hardware,
     pub rd: Option<Arc<RdMap>>,
     pub profile: Arc<Vec<f32>>,
     pub plots: Vec<Plot>,
@@ -699,6 +705,8 @@ pub struct Engine {
     visit: Option<(f64, f64)>,
     /// The last dwell was a beam to a track.
     visited: bool,
+    /// Azimuth of the plate of an array on its mount, radians.
+    plate: f64,
     /// The track of this beam.
     visit_for: Option<u32>,
     /// NCTR in the scan: the track that the radar examines now, and the start time.
@@ -781,6 +789,7 @@ impl Engine {
             dwell: None,
             visit: None,
             visited: false,
+            plate: 0.0,
             visit_for: None,
             job: None,
             quiet: false,
@@ -834,7 +843,7 @@ impl Engine {
     fn track_snr(&self, s: &Stt) -> f64 {
         let high = self.world.own[2] + s.range * s.el.sin();
         let level = |h: &Hardware| 10.0 * (h.snr1(1e-6) * h.air(self.world.own[2], high, s.range)).log10();
-        f64::from(s.snr_db) + level(&self.beams[1].steered(s.az, s.el)) - level(&self.hw)
+        f64::from(s.snr_db) + level(&self.beams[1].steered(self.off_plate(s.az), s.el)) - level(&self.hw)
     }
 
     pub fn control(&mut self, c: Controls) {
@@ -1623,7 +1632,7 @@ impl Engine {
 
     /// Fly and map the ground for a short time.
     fn map_ground(&mut self) {
-        self.hw = self.beams[0].steered(self.sar.az, 0.0);
+        self.hw = self.beams[0].steered(self.off_plate(self.sar.az), 0.0);
         self.clicks.clear();
         let dt = self.sar.step(&self.world, &self.hw, self.ctl.sar);
         self.world.step(dt, &mut self.rng);
@@ -1642,7 +1651,6 @@ impl Engine {
         }
     }
 
-    /// Run one CPI.
     /// An array does not stop its scan for a lock. When the lock is good, each second CPI goes to the scan.
     pub fn shares(&self) -> bool {
         self.beams[0].array
@@ -1652,7 +1660,37 @@ impl Engine {
             && self.stt.is_some_and(|s| !s.hold && s.pick.is_none() && s.find.is_none() && s.good > 40 && s.coast < 0.3)
     }
 
+    /// Run one CPI, and turn the plate of the array during its time.
     pub fn step(&mut self) {
+        let t0 = self.world.time;
+        self.step_beams();
+        self.turn_plate((self.world.time - t0).clamp(0.0, 0.5));
+    }
+
+    /// The azimuth of a beam relative to the plate of the array, radians.
+    fn off_plate(&self, az: f64) -> f64 {
+        wrap(az - self.plate)
+    }
+
+    /// The mount of an array is heavy, so it turns slowly. In a scan it turns only as much as the edges of the
+    /// scan need, and it goes to a locked target. It does not follow the beams to the tracks: only the beam jumps.
+    fn turn_plate(&mut self, dt: f64) {
+        let most = if self.beams[0].array { self.ctl.antenna.turn.to_radians() } else { 0.0 };
+        let to = if self.ctl.mapping() {
+            self.sar.az
+        } else if let Some(s) = &self.stt {
+            s.az
+        } else if let Some((az, _)) = self.ctl.steer {
+            az.to_radians()
+        } else {
+            let more = (1.0 - crate::world::ARRAY_SCAN / self.ctl.scan).max(0.0);
+            self.ctl.middle().to_radians() + more * self.ctl.from_middle(self.az)
+        };
+        let step = PLATE_RATE * dt;
+        self.plate = (self.plate + (wrap(to).clamp(-most, most) - self.plate).clamp(-step, step)).clamp(-most, most);
+    }
+
+    fn step_beams(&mut self) {
         self.side = !self.side;
         if !(self.side && self.shares()) {
             return self.step_one();
@@ -1748,7 +1786,7 @@ impl Engine {
                 (d.waves[d.next], a, e, d.next)
             }
         };
-        self.hw = self.hw.steered(az, el);
+        self.hw = self.hw.steered(self.off_plate(az), el);
         // The angle that the radar believes (az, el), and where the beam is (true_az, true_el).
         let (mut az, mut el) = (az, el);
         let (mut true_az, mut true_el) = (az, el);
@@ -2194,7 +2232,7 @@ impl Engine {
                 e += w * el;
                 top = top.max(f.1.p);
             }
-            Plot { time: now, range, closure, az: wrap(first + a / sum), el: e / sum, snr_db: db(top) }
+            Plot { time: now, range, closure, az: wrap(first + a / sum), el: e / sum, snr_db: db(top), bw: hw.bw_az }
         };
         match self.mode() {
             Mode::Pulse | Mode::Lprf => {
@@ -2232,12 +2270,18 @@ impl Engine {
             Mode::Mprf => {
                 let mut dets = d.dets.clone();
                 let mut out = vec![];
-                while let Some((count, range, closure, used)) = self.best_fold(&dets, &d.waves, vm, max) {
-                    if count < MPRF_NEED || out.len() > 40 {
+                // An aircraft past the edge of the scope also gives echoes. The search must include its true range,
+                // or it gets a wrong range on the scope.
+                let mut turns = 0;
+                while let Some((count, range, closure, used)) = self.best_fold(&dets, &d.waves, vm, max.max(MPRF_FAR)) {
+                    turns += 1;
+                    if count < MPRF_NEED || turns > 60 {
                         break;
                     }
                     let from: Vec<(usize, Det)> = used.iter().map(|&(i, j)| (i, dets[i].remove(j))).collect();
-                    out.push(plot(Some(range), Some(closure), &from));
+                    if range < max {
+                        out.push(plot(Some(range), Some(closure), &from));
+                    }
                 }
                 out
             }
@@ -2595,7 +2639,8 @@ impl Engine {
     fn beam_to(&self, t: &Track) -> Option<(f64, f64)> {
         let dt = self.world.time - t.last;
         let l = self.world.look_at(std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt), [0.0; 3]);
-        (self.ctl.from_middle(l.az).abs() < self.ctl.scan.to_radians() && !self.ctl.past_gimbal(l.az, l.el)).then_some((l.az, l.el))
+        let near = self.off_plate(l.az).abs() < (crate::world::ARRAY_SCAN + 5.0).to_radians();
+        (near && self.ctl.from_middle(l.az).abs() < self.ctl.scan.to_radians() && !self.ctl.past_gimbal(l.az, l.el)).then_some((l.az, l.el))
     }
 
     /// NCTR in the scan: a beam to a track gave an echo, so the radar measures the engine lines and the
@@ -2779,7 +2824,7 @@ impl Engine {
             let strict = low && s.good > 40;
             let wide = if s.memory { (0.35 + 0.04 * s.coast).min(0.7) } else { (0.35 + 0.4 * s.coast).min(0.8) };
             // The wide feed has less gain than the pencil beam, on transmit and on receive.
-            let less = 2.0 * (self.beams[1].steered(s.az, s.el).gain_db - self.hw.gain_db).max(0.0);
+            let less = 2.0 * (self.beams[1].steered(self.off_plate(s.az), s.el).gain_db - self.hw.gain_db).max(0.0);
             let usual = if strict { 10f64.powf((s.level - less - 15.0) / 10.0) as f32 } else { 0.0 };
             let window = match mode {
                 Mode::Lprf => w.prf(),
@@ -3102,6 +3147,7 @@ impl Engine {
             az,
             el,
             bar: self.bar,
+            plate: self.plate,
             visit: self.visit.is_some() && self.stt.is_none(),
             typing: self.job.map(|j| j.0).filter(|_| self.stt.is_none()),
             shared: self.shares(),
@@ -3118,7 +3164,6 @@ impl Engine {
             },
             vm,
             hw: self.hw,
-            axis: self.beams[0],
             rd: self.rd.clone(),
             profile: self.profile.clone(),
             plots: self.plots.iter().copied().collect(),

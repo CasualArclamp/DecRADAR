@@ -1501,7 +1501,7 @@ fn real_radars_have_only_their_modes() {
     let f14d = c("f14d", Mode::Lprf, false);
     assert!(f14d.mode == Mode::Mprf && f14d.auto_prf && f14d.mapping() && f14d.digital() && f14d.allows(Mode::Pulse) && f14d.scan == 65.0);
     let ex = c("f15ex", Mode::Lprf, false);
-    assert!(ex.antenna.kind == Kind::Array && c("typhoon", Mode::Mprf, false).beams()[0].steered(1.0, 0.0).scan_db > -0.6);
+    assert!(ex.antenna.kind == Kind::Array && c("typhoon", Mode::Mprf, false).antenna.turn == 40.0);
     assert!(c("f15", Mode::Mprf, false).antenna.kind == Kind::Flat);
     assert!(ex.mode == Mode::Lprf && ex.mapping() && ex.scan == 60.0 && ex.sar.kind == decradar::sar::Type::Spot);
     let f15 = c("f15", Mode::Pulse, false);
@@ -1671,6 +1671,75 @@ fn array_scans_during_a_lock() {
                     assert!(shared == 0 && fresh <= 1, "{fresh}");
                 }
             });
+        }
+    });
+}
+
+/// The beam of an array jumps to the tracks, but its heavy plate does not.
+#[test]
+fn array_plate_turns_slowly() {
+    let i = decradar::radars::RADARS.iter().position(|r| r.id == "typhoon").unwrap();
+    std::thread::scope(|q| {
+        for (scan, lock) in [(60.0, false), (100.0, false), (60.0, true)] {
+            q.spawn(move || {
+                let c = Controls { mode: Mode::Mprf, radar: Some(i), antenna: decradar::radars::RADARS[i].antenna(), scenario: Scenario::Raid, bars: 2, scan, ..Default::default() };
+                let mut e = Engine::new(c, 1);
+                let (mut fast, mut visits, mut low, mut high, mut beam) = (0f64, 0, 0f64, 0f64, 0f64);
+                let mut old = (e.world.time, 0.0);
+                while e.world.time < 40.0 {
+                    if lock && e.stt.is_none() && e.world.time > 12.0 {
+                        e.command(Cmd::LockBest);
+                    }
+                    e.step();
+                    let v = e.view(0.0);
+                    let dt = v.time - old.0;
+                    if dt > 0.0 {
+                        fast = fast.max((v.plate - old.1).abs() / dt);
+                    }
+                    old = (v.time, v.plate);
+                    visits += usize::from(v.visit);
+                    (low, high) = (low.min(v.plate.to_degrees()), high.max(v.plate.to_degrees()));
+                    beam = beam.max((v.az - v.plate).abs().to_degrees());
+                }
+                println!("scan {scan} lock {lock}: plate {low:.1} to {high:.1} deg, {:.0} deg/s at most, beam {beam:.0} deg from the plate, {visits} track beams", fast.to_degrees());
+                assert!(fast.to_degrees() < 60.5 && visits > 50);
+                if lock {
+                    let s = e.stt.expect("lock");
+                    assert!((e.view(0.0).plate - s.az.clamp(-0.698, 0.698)).abs() < 0.02);
+                } else if scan < 61.0 {
+                    assert!(low == 0.0 && high == 0.0);
+                } else {
+                    assert!(low < -35.0 && high > 35.0 && beam < 70.0);
+                }
+            });
+        }
+    });
+}
+
+/// MPRF: an aircraft past the edge of the scope does not make a track at a wrong range.
+#[test]
+fn mprf_makes_no_track_of_an_aircraft_past_the_scope() {
+    std::thread::scope(|q| {
+        for (scale, far) in [(80.0, 86.0), (80.0, 95.0), (40.0, 62.0), (20.0, 50.0)] {
+            for seed in 0..2u64 {
+                q.spawn(move || {
+                    let i = decradar::radars::RADARS.iter().position(|r| r.id == "f15ex").unwrap();
+                    let c = Controls { mode: Mode::Mprf, radar: Some(i), antenna: decradar::radars::RADARS[i].antenna(), scenario: Scenario::Pair, bars: 2, scale, traffic: false, ..Default::default() };
+                    let mut e = Engine::new(c, seed);
+                    e.world.targets.clear();
+                    for k in 0..6 {
+                        // The fast ones come nearer by 5 nautical miles at most in this time.
+                        e.world.spawn((far + 0.7 * k as f64) * NM, (-40.0 + 15.0 * k as f64).to_radians(), 30_000.0 * FT, 450.0 * decradar::world::KT, [Turn::Hot, Turn::Cold][k % 2], 0.0, 9);
+                    }
+                    let mut most = 0;
+                    while e.world.time < 18.0 {
+                        e.step();
+                        most = most.max(e.tracks.iter().filter(|t| t.firm()).count());
+                    }
+                    println!("scale {scale} aircraft at {far} seed {seed}: {most} false tracks");
+                    assert!(most == 0, "{scale} {far} {seed}: {most}");
+                });
+            }
         }
     });
 }
