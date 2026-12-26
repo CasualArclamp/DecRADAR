@@ -158,6 +158,7 @@ ground dish to the airborne radar.
 - Near the flight path, the angle to the place changes slowly. The radar then makes a `DBS spotlight` image: it looks
   for up to 20 s, and the image is finer in range than along. Directly ahead, the left and the right side overlap.
 - `Next place` selects the next airfield, town, depot, lake or ship at anchor in front of the aircraft.
+- With no selected place, the radar stays on the place of its first image. It goes to the next place when the antenna cannot see the first one.
 - Some airfields are airports with airliners, and others are air bases with bombers, fighters and helicopters.
 - `Look` selects the land at the right or the sea at the left. The flight is always to the north.
 - `DBS1` and `DBS2` are in the line `Sharpness` when the type is `DBS`. `Centre` turns the sector, and `Range` moves
