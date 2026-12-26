@@ -63,6 +63,11 @@ amount that shows the range. The slope also moves the ground, and far ground mov
 of the aircraft radar sees the ground, the slope goes down. The ground then moves away from the targets that
 come nearer. A target with a low closing speed at a long range can still go into the notch.
 
+The clutter notch removes the ground in the main beam. In LPRF, each gate has the ground of a known range, so the
+aircraft radar calculates how strong the ground can be there: from the altitude, the beam and the power. Gates in
+which the ground is below the noise have no notch. Ground beyond the pulse interval folds in, so a level beam
+still needs the notch.
+
 On the 160 nm scale, Pulse has 14 pulses and LPRF has 32. In a lock the engine selects a PRF that
 keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
 
