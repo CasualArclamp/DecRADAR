@@ -83,9 +83,9 @@ amount that shows the range. The slope also moves the ground, and far ground mov
 of the aircraft radar sees the ground, the slope goes down. The ground then moves away from the targets that
 come nearer. A target with a low closing speed at a long range can still go into the notch.
 
-The scan goes from the top left as on a TV: each bar from left to right, and the lowest bar last. The aircraft
-beam then starts again immediately. The dish on the ground must travel back after each bar, and it makes no plots
-then. A scan with one bar goes to and fro, and a 360° scan turns in one direction.
+The scan starts at the top left. The beam goes from left to right, and then from right to left on the next bar
+below. The lowest bar ends at the left, and the beam goes up to the top left again. A scan with one bar goes to
+and fro, and a 360° scan turns in one direction.
 
 LPRF keeps its PRF for one scan of all bars (2 s or more), and uses the other PRF in the next scan. A target that is blind at one
 PRF then shows at the other. The line of an aircraft stays at one place while the beam passes it.
