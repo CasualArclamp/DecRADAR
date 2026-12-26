@@ -1888,3 +1888,33 @@ fn auto_prf_uses_pulse_in_the_notch() {
         }
     });
 }
+
+/// A locked military aircraft does what the switch says. A civil aircraft flies on.
+#[test]
+fn a_locked_target_reacts() {
+    use decradar::world::React;
+    let cases = [(React::On, None, 0.0..20.0), (React::Away, None, 150.0..181.0), (React::Beam, None, 70.0..110.0), (React::Away, Some(8), 0.0..20.0)];
+    std::thread::scope(|s| {
+        for (react, kind, good) in cases {
+            s.spawn(move || {
+                let mut e = Engine::new(Controls { mode: Mode::Mprf, react, ..Default::default() }, 3);
+                if let Some(k) = kind {
+                    e.world.targets.iter_mut().for_each(|t| t.kind = k);
+                }
+                run(&mut e, 14.0);
+                e.command(Cmd::LockBest);
+                let (mut most, mut locked) = (0f64, false);
+                let end = e.world.time + 40.0;
+                while e.world.time < end {
+                    e.step();
+                    if let Some(t) = e.stt.filter(|s| s.locked()).and_then(|s| e.nearest(&s)) {
+                        locked = true;
+                        most = most.max(e.world.look(t).aspect.to_degrees());
+                    }
+                }
+                println!("{react:?} {kind:?}: largest aspect {most:.0} deg");
+                assert!(locked && good.contains(&most), "{react:?} {kind:?}: {most:.0} degrees");
+            });
+        }
+    });
+}

@@ -13,7 +13,7 @@ use crate::radars::{RADARS, Radar};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
-use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Kind, Look, NM, Platform, RE, Scenario, Turn, World};
+use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Kind, Look, NM, Platform, RE, React, Scenario, Turn, World};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke,
     StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -1074,6 +1074,16 @@ impl App {
             }
             if ui.button("Restart").clicked() {
                 self.send(Cmd::Reset);
+            }
+        });
+        heading(ui, "A LOCKED TARGET");
+        ui.horizontal(|ui| {
+            for (r, n) in [(React::On, "Flies on"), (React::Away, "Turns away"), (React::Beam, "Beams")] {
+                let on = self.c.react == r;
+                let t = RichText::new(n).color(if on { Color32::WHITE } else { TEXT });
+                if ui.add(egui::Button::new(t).fill(if on { SELECT } else { BAR })).on_hover_text("A military aircraft hears the lock and does this after 2 seconds. Civil aircraft fly on").clicked() {
+                    self.c.react = r;
+                }
             }
         });
         heading(ui, "NEW AIRCRAFT");
