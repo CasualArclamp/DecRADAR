@@ -31,12 +31,35 @@ pub enum Type {
     Dbs,
     /// A wide map of the objects that move, on a dim beam-sharpened map.
     Gmti,
+    /// Beam sharpening of a smaller sector, with more pulses: twice as sharp.
+    Dbs1,
+    /// Four times as sharp, in a sector that is smaller again.
+    Dbs2,
 }
 
 impl Type {
     /// A sector in front of the aircraft, not a flat image.
     pub fn sector(self) -> bool {
-        matches!(self, Self::Dbs | Self::Gmti)
+        matches!(self, Self::Dbs | Self::Gmti) || self.patch()
+    }
+    /// A part of the sector that stays at one place on the ground during a sweep.
+    pub fn patch(self) -> bool {
+        matches!(self, Self::Dbs1 | Self::Dbs2)
+    }
+    pub fn dbs(self) -> bool {
+        self == Self::Dbs || self.patch()
+    }
+    /// Pulses in one look, half of the sector, and half of its depth as a part of the range.
+    fn sharp(self) -> (usize, f64, f64) {
+        match self {
+            Self::Dbs1 => (128, PI / 6.0, 0.4),
+            Self::Dbs2 => (256, PI / 12.0, 0.2),
+            _ => (64, DBS_HALF, 0.0),
+        }
+    }
+    /// Largest angle from the nose to the middle of a patch, degrees.
+    pub fn aim_limit(self) -> f64 {
+        70.0 - self.sharp().1.to_degrees()
     }
 }
 
@@ -49,6 +72,8 @@ pub struct Setup {
     pub res: f64,
     /// Slant range to the middle of the image, nautical miles.
     pub range: f64,
+    /// Azimuth of the middle of a DBS1 or DBS2 sector, degrees.
+    pub aim: f64,
     /// Look to the right (land) or to the left (sea).
     pub right: bool,
     pub looks: usize,
@@ -62,7 +87,7 @@ pub struct Setup {
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, right: true, looks: 3, gmti: false, spot: None, rows: 720 }
+        Self { on: false, kind: Type::Strip, res: 3.0, range: 12.5, aim: 35.0, right: true, looks: 3, gmti: false, spot: None, rows: 720 }
     }
 }
 
@@ -84,7 +109,11 @@ pub struct Plan {
     pub rows: usize,
     pub looks: usize,
     pub right: bool,
-    /// Strip: the aircraft at column 0. Spotlight: the middle of the image.
+    /// Middle and half of the azimuth of a sector, radians.
+    pub mid: f64,
+    pub half: f64,
+    /// Strip: the aircraft at column 0. Spotlight: the middle of the image. DBS1 and DBS2: the
+    /// aircraft at the start of the sweep.
     pub origin: (f64, f64),
     /// Unit vector on the ground from the radar to the image.
     pub look: (f64, f64),
@@ -108,7 +137,8 @@ impl Plan {
     /// World position of a pixel. `own`: the aircraft, for the beam-sharpened map only.
     pub fn world(&self, col: f64, row: f64, own: [f64; 3]) -> (f64, f64) {
         if self.kind.sector() {
-            let az = (col / DBS_COLS as f64 * 2.0 - 1.0) * DBS_HALF;
+            let az = self.mid + (col / DBS_COLS as f64 * 2.0 - 1.0) * self.half;
+            let own = self.from(own);
             let r = self.near + row * self.px;
             let d = (r * r - own[2] * own[2]).max(0.0).sqrt();
             return (own[0] + d * az.sin(), own[1] + d * az.cos());
@@ -117,6 +147,17 @@ impl Plan {
         let (d, c) = if self.kind == Type::Strip { (self.near + far, col) } else { (far - self.rows as f64 * self.px / 2.0, col - self.rows as f64 / 2.0) };
         let a = self.along();
         (self.origin.0 + self.look.0 * d + a.0 * c * self.px, self.origin.1 + self.look.1 * d + a.1 * c * self.px)
+    }
+    /// The place from which the angles and the ranges of a sector are.
+    pub fn from(&self, own: [f64; 3]) -> [f64; 3] {
+        if self.kind.patch() { [self.origin.0, self.origin.1, own[2]] } else { own }
+    }
+    /// The opposite of `world`, for a sector.
+    fn polar(&self, x: f64, y: f64, own: [f64; 3]) -> (f64, f64) {
+        let own = self.from(own);
+        let (x, y) = (x - own[0], y - own[1]);
+        let r = (x * x + y * y + own[2] * own[2]).sqrt();
+        ((wrap(x.atan2(y) - self.mid) / self.half + 1.0) / 2.0 * DBS_COLS as f64, (r - self.near) / self.px)
     }
     /// The opposite of `world`, for a strip or a spotlight image.
     pub fn pixel(&self, x: f64, y: f64) -> (f64, f64) {
@@ -387,6 +428,11 @@ struct Dbs {
     beam: i32,
     dir: i32,
     alt: f64,
+    /// The image of a patch, column after column.
+    pic: Vec<f32>,
+    /// Samples of a long dwell that the radar did not give yet.
+    rest: std::collections::VecDeque<C32>,
+    prf: f64,
 }
 
 #[derive(Default)]
@@ -524,18 +570,29 @@ impl Sar {
         match n.set.kind {
             Type::Strip => self.begin_strip(n),
             Type::Spot => self.begin_spot(n),
-            Type::Dbs | Type::Gmti => {
+            Type::Dbs | Type::Gmti | Type::Dbs1 | Type::Dbs2 => {
                 let alt = n.w.own[2];
                 // GMTI cannot use the steep near ground: its Doppler changes from gate to gate.
-                let near = if n.set.kind == Type::Gmti { 1.45 } else { 1.08 } * alt;
+                let kind = n.set.kind;
+                let mut near = if kind == Type::Gmti { 1.45 } else { 1.08 } * alt;
+                let (_, half, deep) = kind.sharp();
+                let range = n.set.range * NM;
+                let far = if kind.patch() { (1.0 + deep) * range } else { 1.3 * range };
+                if kind.patch() {
+                    near = near.max((1.0 - deep) * range);
+                }
+                let limit = kind.aim_limit();
+                let mid = if kind.patch() { n.set.aim.clamp(-limit, limit).to_radians() } else { 0.0 };
                 let plan = Plan {
                     kind: n.set.kind,
                     res: 0.0,
                     rows: DBS_ROWS,
-                    px: ((1.3 * n.set.range * NM - near) / DBS_ROWS as f64).max(8.0),
+                    px: ((far - near) / DBS_ROWS as f64).max(8.0),
                     looks: 2,
                     right: true,
-                    origin: (0.0, 0.0),
+                    mid,
+                    half,
+                    origin: (n.w.own[0], n.w.own[1]),
                     look: (0.0, 1.0),
                     near,
                     aperture: 0.0,
@@ -549,7 +606,15 @@ impl Sar {
                     self.job = Job::Wide(Box::new(Wide { plan, beam: -((DBS_HALF / (0.8 * n.hw.bw_az)).ceil() as i32), dir: 1 }));
                     return;
                 }
-                self.job = Job::Dbs(Box::new(Dbs { plan, beam: -((DBS_HALF / (0.8 * n.hw.bw_az)).ceil() as i32), dir: 1, alt }));
+                self.job = Job::Dbs(Box::new(Dbs {
+                    beam: -((half / (0.8 * n.hw.bw_az)).ceil() as i32),
+                    dir: 1,
+                    alt,
+                    pic: if kind.patch() { vec![f32::NEG_INFINITY; DBS_COLS * DBS_ROWS] } else { vec![] },
+                    rest: Default::default(),
+                    prf: 1.0,
+                    plan,
+                }));
             }
         }
     }
@@ -592,6 +657,8 @@ impl Sar {
         let len = n.hw.lambda * r * band / 2.0;
         let res = WIDE * looks as f64 / band;
         let plan = Arc::new(Plan {
+            mid: 0.0,
+            half: 0.0,
             kind: Type::Strip,
             res,
             px,
@@ -1059,6 +1126,8 @@ impl Sar {
         let m = (turn(res) / dphi) as usize;
         let noise = (noise_m2(n.hw, own[2], rc, t) * m as f64).sqrt() * g.scale;
         let plan = Arc::new(Plan {
+            mid: 0.0,
+            half: 0.0,
             kind: Type::Spot,
             res,
             px,
@@ -1463,13 +1532,26 @@ impl Sar {
     // ---- Doppler beam sharpening ----
 
     fn dbs(&mut self, n: &Now, s: &mut Dbs) -> f64 {
-        const PULSES: usize = 64;
-        const CELLS: usize = 72;
         const LOOKS: usize = 2;
+        if !s.rest.is_empty() {
+            return self.more(s);
+        }
         let (hw, v, own) = (n.hw, n.w.own_speed, n.w.own);
         let step = 0.8 * hw.bw_az;
-        let most = (DBS_HALF / step).ceil() as i32;
-        let az = (f64::from(s.beam) * step).clamp(-DBS_HALF, DBS_HALF);
+        let (kind, half) = (s.plan.kind, s.plan.half);
+        let (pulses, ..) = kind.sharp();
+        let cells = pulses * 9 / 8;
+        let most = (half / step).ceil() as i32;
+        let mut az = s.plan.mid + (f64::from(s.beam) * step).clamp(-half, half);
+        let (px, mut near) = (s.plan.px, s.plan.near);
+        if kind.patch() {
+            // The patch stays on the ground: point at it from where the aircraft is now.
+            let r = near + DBS_ROWS as f64 / 2.0 * px;
+            let d = (r * r - own[2] * own[2]).max(0.0).sqrt();
+            let (x, y) = (s.plan.origin.0 + d * az.sin() - own[0], s.plan.origin.1 + d * az.cos() - own[1]);
+            az = x.atan2(y);
+            near += (x * x + y * y + own[2] * own[2]).sqrt() - r;
+        }
         self.az = az;
         self.fill = (f64::from(s.beam * s.dir + most) / f64::from(2 * most)) as f32;
         // The Doppler of the ground in the beam must fit in the PRF.
@@ -1477,18 +1559,24 @@ impl Sar {
         let doppler = |a: f64| 2.0 * v * a.cos() / hw.lambda;
         let fc = doppler(az);
         let prf = (1.25 * 2.0 * v / hw.lambda * az.abs().sin().max(0.12) * wide).max(700.0);
-        let cell = |k: usize| az + ((k as f64 + 0.5) / CELLS as f64 - 0.5) * wide;
-        let beam: Vec<f64> = (0..CELLS).map(|k| 10f64.powf(2.0 * hw.pattern_db(cell(k) - az, 0.0) / 10.0)).collect();
-        let w: Vec<f64> = (0..PULSES).map(|i| hamming((i as f64 + 0.5) / PULSES as f64 - 0.5)).collect();
+        let cell = |k: usize| az + ((k as f64 + 0.5) / cells as f64 - 0.5) * wide;
+        let beam: Vec<f64> = (0..cells).map(|k| 10f64.powf(2.0 * hw.pattern_db(cell(k) - az, 0.0) / 10.0)).collect();
+        let w: Vec<f64> = (0..pulses).map(|i| hamming((i as f64 + 0.5) / pulses as f64 - 0.5)).collect();
         // The columns that this beam gives, and the response of each cell in them.
-        let col = |a: f64| (a / DBS_HALF + 1.0) / 2.0 * DBS_COLS as f64;
-        let (c0, c1) = (col(az - 0.55 * step).max(0.0) as usize, (col(az + 0.55 * step).ceil().max(0.0) as usize).min(DBS_COLS));
-        let angle = |c: usize| ((c as f64 + 0.5) / DBS_COLS as f64 * 2.0 - 1.0) * DBS_HALF;
-        let steer = |c: usize, down: f64| (0..PULSES).map(|i| C32::from_polar(w[i] as f32, (-TAU * (doppler(angle(c)) - fc) * down * i as f64 / prf % TAU) as f32)).collect::<Vec<_>>();
-        let norm: Vec<f64> = (c0..c1)
-            .map(|c| {
-                let filter = steer(c, 1.0);
-                (0..CELLS)
+        let col = |a: f64| (a / half + 1.0) / 2.0 * DBS_COLS as f64;
+        // The columns of a patch are around the beam, and those of the wide map are fixed.
+        let (first, c0, c1) = if kind.patch() {
+            (az - 0.75 * step + half, 0, col(1.5 * step - half).ceil() as usize)
+        } else {
+            (0.0, col(az - 0.55 * step).max(0.0) as usize, (col(az + 0.55 * step).ceil().max(0.0) as usize).min(DBS_COLS))
+        };
+        let angle = |c: usize| first + ((c as f64 + 0.5) / DBS_COLS as f64 * 2.0 - 1.0) * half;
+        let steer = |c: usize, down: f64| (0..pulses).map(|i| C32::from_polar(w[i] as f32, (-TAU * (doppler(angle(c)) - fc) * down * i as f64 / prf % TAU) as f32)).collect::<Vec<_>>();
+        let mut norm = vec![0f64; c1 - c0];
+        share(&mut norm, 1, |first, part| {
+            for (i, o) in part.iter_mut().enumerate() {
+                let filter = steer(c0 + first + i, 1.0);
+                *o = (0..cells)
                     .map(|k| {
                         let turn = C32::from_polar(1.0, (TAU * (doppler(cell(k)) - fc) / prf % TAU) as f32);
                         let mut z = C32::new(1.0, 0.0);
@@ -1499,11 +1587,10 @@ impl Sar {
                         }).sum();
                         f64::from(sum.norm_sqr()) * beam[k]
                     })
-                    .sum::<f64>()
-            })
-            .collect();
-        let dwell = (LOOKS * PULSES) as f64 / prf;
-        let (alt, near, px) = (s.alt, s.plan.near, s.plan.px);
+                    .sum::<f64>();
+            }
+        });
+        let alt = s.alt;
         // Points that are strong or that move.
         let far = near + px * DBS_ROWS as f64;
         let corner = [az - wide / 2.0, az + wide / 2.0].map(|a| [(near * 0.5 * a.sin(), near * 0.5 * a.cos()), (far * a.sin(), far * a.cos())]);
@@ -1523,27 +1610,27 @@ impl Sar {
             .collect();
         let cols = c1 - c0;
         let mut power = vec![0f32; DBS_ROWS * cols];
-        let mut echo = vec![C32::default(); LOOKS * PULSES];
+        let mut echo = vec![C32::default(); LOOKS * pulses];
         let seed = self.rng.u64();
         let table = &self.table;
         let make = |gate: usize, rng: &mut Rng| -> Vec<C32> {
             let r = near + (gate as f64 + 0.5) * px;
             let sin = ((alt + r * r / (2.0 * RE)) / r).min(1.0);
             let down = (1.0 - sin * sin).sqrt();
-            let mut x = vec![C32::default(); LOOKS * PULSES];
-            let size = r * down * wide / CELLS as f64 * px / down.max(0.2);
+            let mut x = vec![C32::default(); LOOKS * pulses];
+            let size = r * down * wide / cells as f64 * px / down.max(0.2);
             for (k, gain) in beam.iter().enumerate() {
                 // A cell is large: take some places in it.
                 let mut sum = 0.0;
                 for _ in 0..3 {
-                    let a = cell(k) + (f64::from(rng.f32()) - 0.5) * wide / CELLS as f64;
+                    let a = cell(k) + (f64::from(rng.f32()) - 0.5) * wide / cells as f64;
                     let d = (r + (f64::from(rng.f32()) - 0.5) * px) * down;
                     let q = scene::at(own[0] + d * a.sin(), own[1] + d * a.cos());
                     // Walls add to the roofs.
                     sum += f64::from(q.gamma) * sin + 0.08 * f64::from(q.shine);
                 }
                 let turn = C32::from_polar(1.0, (TAU * (doppler(cell(k)) - fc) * down / prf % TAU) as f32);
-                for look in x.chunks_mut(PULSES) {
+                for look in x.chunks_mut(pulses) {
                     // The radar changes its frequency between the looks: new speckle.
                     let mut z = table[(rng.u64() >> 50) as usize] * (sum / 3.0 * size * gain).sqrt() as f32;
                     for o in look {
@@ -1553,7 +1640,7 @@ impl Sar {
                 }
             }
             for (_, f, rcs, r) in pts.iter().filter(|p| p.0 == gate) {
-                for (l, look) in x.chunks_mut(PULSES).enumerate() {
+                for (l, look) in x.chunks_mut(pulses).enumerate() {
                     let z = C32::from_polar(rcs.sqrt() as f32, (r * 77.0 + l as f64) as f32);
                     for (i, o) in look.iter_mut().enumerate() {
                         *o += z * C32::from_polar(1.0, (TAU * (f - fc * down) * i as f64 / prf % TAU) as f32);
@@ -1561,7 +1648,7 @@ impl Sar {
                 }
             }
             // The beam for a map is wide in elevation, so it has less gain (15 dB, two ways).
-            let level = (noise_m2(hw, alt, r, PULSES as f64 / prf) * 31.6 * PULSES as f64).sqrt() as f32;
+            let level = (noise_m2(hw, alt, r, pulses as f64 / prf) * 31.6 * pulses as f64).sqrt() as f32;
             x.iter_mut().for_each(|o| *o += table[(rng.u64() >> 50) as usize] * level);
             x
         };
@@ -1574,42 +1661,114 @@ impl Sar {
                 let r = near + (gate as f64 + 0.5) * px;
                 let sin = ((alt + r * r / (2.0 * RE)) / r).min(1.0);
                 let down = (1.0 - sin * sin).sqrt();
-                let size = r * down * wide / CELLS as f64 * px / down.max(0.2);
+                let size = r * down * wide / cells as f64 * px / down.max(0.2);
                 for (c, o) in out.iter_mut().enumerate() {
-                    let f = steer(c0 + c, down);
-                    let p: f32 = x.chunks(PULSES).map(|l| l.iter().zip(&f).map(|(a, b)| a * b).sum::<C32>().norm_sqr()).sum();
+                    // Turn the phase from pulse to pulse: a sine for each pulse takes too long.
+                    let turn = C32::from_polar(1.0, (-TAU * (doppler(angle(c0 + c)) - fc) * down / prf % TAU) as f32);
+                    let mut z = C32::new(1.0, 0.0);
+                    let mut sum = [C32::default(); LOOKS];
+                    let (a, b) = x.split_at(pulses);
+                    for ((a, b), w) in a.iter().zip(b).zip(&w) {
+                        let k = z * *w as f32;
+                        sum[0] += a * k;
+                        sum[1] += b * k;
+                        z *= turn;
+                    }
+                    let p: f32 = sum.iter().map(|s| s.norm_sqr()).sum();
                     *o = p / (LOOKS as f64 * size * norm[c]) as f32;
                 }
             }
         });
-        for c in 0..cols {
-            self.out.push(Out::Column(c0 + c, (0..DBS_ROWS).map(|g| db(power[g * cols + c])).collect()));
+        if kind.patch() {
+            // Put the new part of the image at its place on the ground.
+            let reach = 0.62 * step;
+            let mut used = vec![false; DBS_COLS];
+            for (c, line) in s.pic.chunks_mut(DBS_ROWS).enumerate() {
+                for (row, o) in line.iter_mut().enumerate() {
+                    let q = s.plan.world(c as f64 + 0.5, row as f64 + 0.5, own);
+                    let (x, y) = (q.0 - own[0], q.1 - own[1]);
+                    let a = wrap(x.atan2(y) - az);
+                    if a.abs() > reach + 0.02 {
+                        // The complete column is at another place.
+                        if a.abs() > reach + 0.2 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let g = ((x * x + y * y + own[2] * own[2]).sqrt() - near) / px;
+                    let k = col(a + 0.75 * step - half);
+                    if a.abs() < reach && g >= 0.0 && g < DBS_ROWS as f64 && k >= 0.0 && k < cols as f64 {
+                        *o = db(power[g as usize * cols + k as usize]);
+                        used[c] = true;
+                    }
+                }
+            }
+            self.out.extend(s.pic.chunks(DBS_ROWS).enumerate().filter(|(c, _)| used[*c]).map(|(c, l)| Out::Column(c, l.to_vec())));
+        } else {
+            for c in 0..cols {
+                self.out.push(Out::Column(c0 + c, (0..DBS_ROWS).map(|g| db(power[g * cols + c])).collect()));
+            }
         }
         let mid = make(DBS_ROWS / 2, &mut Rng::new(seed));
         echo.copy_from_slice(&mid);
-        let mut b = echo[..PULSES].to_vec();
-        self.planner.plan_fft_forward(PULSES).process(&mut b);
-        let line: Vec<f32> = (0..PULSES).map(|i| b[(i + PULSES / 2) % PULSES].norm_sqr()).collect();
+        let mut b = echo[..pulses].to_vec();
+        self.planner.plan_fft_forward(pulses).process(&mut b);
+        let line: Vec<f32> = (0..pulses).map(|i| b[(i + pulses / 2) % pulses].norm_sqr()).collect();
         // The PRF changes with the angle, but the axis of the waterfall does not.
         let span = 1.25 * 2.0 * v / hw.lambda * wide;
         let bins = ((prf / span * 256.0) as usize).clamp(16, 256);
         let mut doppler = vec![0f32; 256];
         let o = (256 - bins) / 2;
         for i in 0..bins {
-            doppler[o + i] = line[i * PULSES / bins];
+            doppler[o + i] = line[i * pulses / bins];
         }
         let range: Vec<f32> = power.chunks(cols).map(|r| r.iter().sum()).collect();
         self.spectrum = Some((level(&doppler), level(&range)));
         self.span = span;
         let k = 0.5 / (echo.iter().map(|c| c.norm_sqr()).sum::<f32>() / echo.len() as f32).max(1e-20).sqrt();
-        self.echo = Some(Echo { iq: echo.iter().map(|c| c * k).collect(), prf, shift: Some(0.0), pitch: 420.0 });
+        s.rest = echo.iter().map(|c| c * k).collect();
+        s.prf = prf;
         if s.beam * s.dir >= most {
             s.dir = -s.dir;
+            if kind.patch() {
+                self.next_patch(s, own);
+            }
         } else {
             s.beam += s.dir;
         }
         self.message = (wrap(az).abs() < 0.12).then_some("NO SHARPENING AT THE NOSE");
-        dwell
+        self.more(s)
+    }
+
+    /// The next samples of a dwell. A long dwell goes out in parts, so that time stays smooth.
+    fn more(&mut self, s: &mut Dbs) -> f64 {
+        let all = s.rest.len();
+        let long = (0.15 * s.prf) as usize;
+        let n = if all <= long { all } else { all / all.div_ceil(long) };
+        self.echo = Some(Echo { iq: s.rest.drain(..n).collect(), prf: s.prf, shift: Some(0.0), pitch: 420.0 });
+        n as f64 / s.prf
+    }
+
+    /// The next sweep of a patch starts from the new place of the aircraft. The image moves with it.
+    fn next_patch(&mut self, s: &mut Dbs, own: [f64; 3]) {
+        let new = Arc::new(Plan { origin: (own[0], own[1]), ..(*s.plan).clone() });
+        let mut pic = vec![f32::NEG_INFINITY; DBS_COLS * DBS_ROWS];
+        let (old, plan, last) = (&s.plan, &new, &s.pic);
+        share(&mut pic, DBS_ROWS, |first, part| {
+            for (i, line) in part.chunks_mut(DBS_ROWS).enumerate() {
+                for (row, o) in line.iter_mut().enumerate() {
+                    let q = plan.world((first + i) as f64 + 0.5, row as f64 + 0.5, own);
+                    let (c, r) = old.polar(q.0, q.1, own);
+                    if c >= 0.0 && c < DBS_COLS as f64 && r >= 0.0 && r < DBS_ROWS as f64 {
+                        *o = last[c as usize * DBS_ROWS + r as usize];
+                    }
+                }
+            }
+        });
+        s.pic = pic;
+        s.plan = new;
+        self.out.push(Out::Start(s.plan.clone()));
+        self.out.extend(s.pic.chunks(DBS_ROWS).enumerate().map(|(c, l)| Out::Column(c, l.to_vec())));
     }
 }
 

@@ -189,7 +189,9 @@ gives the brightness, the shadows and the random phase.
   processor corrects the change of range and compresses the azimuth with a matched filter.
 - Spotlight: an FFT in two directions makes the image. The resolution improves as the aperture grows.
 - Beam sharpening: an FFT of 64 pulses divides the beam into narrow parts. Near the nose, all parts have
-  the same Doppler, so the radar shows the beam with no division.
+  the same Doppler, so the radar shows the beam with no division. The parts are 1/23 of the beam. `DBS1` uses 128 pulses (1/46)
+  and `DBS2` 256 pulses (1/92). Their image stays on the ground during a sweep. The model leaves out the bend of the
+  phase in these longer dwells, which a real processor removes.
 
 The planes, the buildings and the ships at anchor are height maps of 3D models, with cells of 0.15 to 0.4 m
 (`tools/models.py`). Smooth skin is dark, and edges and small parts are bright. A height map has no space
