@@ -93,7 +93,7 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 | Left click | Lock the track or plot at this place. Pulse mode: the strongest echo there |
 | Drag on RANGE-DOPPLER | Lock the strongest signal in the box |
 | Shift + click | Hold this place. The dish stays there and tracks nothing |
-| Right click | Move the cursor. The echo sound uses its range in search |
+| Right click | Move the cursor |
 | Arrow keys | Move the cursor, slowly with `Shift`. A held dish follows it |
 | `Enter` | Lock at the cursor. `Shift` + `Enter` holds the place |
 | `Ctrl` + arrow keys | Move the scan centre and the tilt. SAR: up and down change the range |
@@ -271,8 +271,10 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 ## Sounds
 
 - `Volume` in the top bar, beside `Mute`: the level of all sounds together.
-- `Echo`: the I/Q signal of the tracked range gate. The pitch goes up with the closure.
-- `PRF tone`: the pulse rate that a warning receiver in the target hears. The program divides the
+- `Echo`: the I/Q signal of the tracked range gate. The pitch goes up with the closure. In a scan you hear only the echoes
+  that become plots, from the samples of their range gate. You hear them one dwell after the beam (less than 0.2 s).
+  A strong echo is louder: 10 dB more echo gives 7 dB more sound, up to 45 dB.
+- `PRF tone`: the pulse rate that a warning receiver in the locked target hears. It is quiet in a scan. The program divides the
   PRF by 8 in MPRF and by 64 in HPRF, because those rates are too high for a tone.
 - `Motors`: one knock for each motor step.
 

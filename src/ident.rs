@@ -613,7 +613,7 @@ impl Ident {
         self.loud = if self.loud == 0.0 { p } else { self.loud + (p - self.loud) * (dt / 0.3).min(1.0) as f32 };
         let k = 1.5 / self.loud.max(1e-12).sqrt();
         x.iter_mut().for_each(|v| *v *= k);
-        Some(crate::sound::Echo { iq: x, prf: BURST_PRF, shift: Some(0.0), pitch: 250.0 + half })
+        Some(crate::sound::Echo { iq: x, prf: BURST_PRF, shift: Some(0.0), pitch: 250.0 + half, level: false })
     }
 
     /// The expected power in each cell for a type.

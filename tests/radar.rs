@@ -1409,3 +1409,41 @@ fn collision_course_keeps_the_azimuth() {
         assert!(a.0 < 1.0 && a.1 <= 2.0 && b.0 > 5.0 * a.0);
     }
 }
+
+/// The time and the power of the echo sound for each CPI.
+fn loud(e: &mut Engine, s: &mut decradar::sound::Synth, secs: f64) -> Vec<(f64, f64)> {
+    let mut out = vec![];
+    let end = e.world.time + secs;
+    while e.world.time < end {
+        e.step();
+        let mut buf = vec![];
+        s.render(e.echo.as_ref().unwrap(), e.tone.as_ref().unwrap(), &[], &mut buf);
+        assert!(e.stt.is_some() || e.tone.unwrap().level == 0.0, "the warning receiver sounds in a scan");
+        out.push((e.world.time, buf.iter().map(|v| f64::from(v[0]).powi(2)).sum::<f64>() / buf.len().max(1) as f64));
+    }
+    out
+}
+
+/// In a scan, an aircraft makes a sound only when the radar detects it, and a strong echo is louder.
+#[test]
+fn a_scan_sounds_only_what_it_detects() {
+    use decradar::sound::Synth;
+    for mode in [Mode::Mprf, Mode::Hprf, Mode::Lprf, Mode::Pulse] {
+        // Near, far, and too far. The scan is narrow, so that the beam passes the aircraft many times.
+        let got: Vec<(f64, f64, usize)> = [15.0, 35.0, 300.0]
+            .map(|nm| {
+                let c = Controls { mode, scan: 20.0, bars: 1, tilt: 0.0, scale: 80.0, traffic: false, clutter: false, ..Default::default() };
+                let mut e = Engine::new(c, 3);
+                e.world.targets.clear();
+                if nm < 100.0 {
+                    e.world.spawn(nm * NM, 0.05, e.world.own[2], if mode == Mode::Lprf { 228.0 } else { 240.0 }, Turn::Collide, 0.0, 0);
+                }
+                let mut p: Vec<f64> = loud(&mut e, &mut Synth::new(48_000.0), 8.0).into_iter().filter(|x| x.0 > 1.0).map(|x| x.1).collect();
+                p.sort_by(f64::total_cmp);
+                (10.0 * p[p.len() / 2].log10(), 10.0 * p[p.len() - 1 - p.len() / 100].log10(), e.plots.len())
+            })
+            .to_vec();
+        println!("{mode:?}: near, far, nothing: median {:.0} {:.0} {:.0} dB, loudest {:.0} {:.0} {:.0} dB, plots {} {} {}", got[0].0, got[1].0, got[2].0, got[0].1, got[1].1, got[2].1, got[0].2, got[1].2, got[2].2);
+        assert!(got[0].1 > got[1].1 + 4.0 && got[1].1 > got[2].1 + 3.0);
+    }
+}

@@ -543,6 +543,8 @@ struct Dwell {
     dets: Vec<Vec<Det>>,
     /// Where the beam was in each CPI: a dish turns during the dwell.
     beams: Vec<(f64, f64)>,
+    /// The samples of the sum channel and the speed of the ground in the beam, for the sound.
+    heard: Vec<(Wave, Vec<C32>, f64)>,
 }
 
 /// Remove the steady echoes: the part of each gate that changes slowly from pulse to pulse.
@@ -600,6 +602,9 @@ pub struct Engine {
     bar: usize,
     bar_dir: i32,
     turn: usize,
+    /// Sweeps from side to side, and the time of the last one that counts. Short sweeps count together.
+    sweeps: usize,
+    swept: f64,
     frame_start: f64,
     frame_s: f64,
     dwell: Option<Dwell>,
@@ -629,6 +634,10 @@ pub struct Engine {
     dets: usize,
     last_wave: Wave,
     pub echo: Option<Echo>,
+    /// The sound of the last dwell of a scan.
+    playing: VecDeque<Echo>,
+    /// Phase, amplitude and pitch of the echo in that sound.
+    hum: (f64, C32, f64),
     pub tone: Option<Tone>,
     pub dish: (Axis, Axis),
     pub clicks: Vec<Click>,
@@ -663,6 +672,8 @@ impl Engine {
             bar: 0,
             bar_dir: 1,
             turn: 0,
+            sweeps: 0,
+            swept: 0.0,
             frame_start: 0.0,
             frame_s: 5.0,
             dwell: None,
@@ -687,6 +698,8 @@ impl Engine {
             dets: 0,
             last_wave: wave::dwell(ctl.mode, ctl.scale, 0)[0],
             echo: None,
+            playing: VecDeque::new(),
+            hum: (0.0, C32::default(), 600.0),
             tone: None,
             dish: Default::default(),
             clicks: vec![],
@@ -1472,7 +1485,14 @@ impl Engine {
             }
             None => {
                 if self.dwell.is_none() {
-                    let mut waves = wave::dwell(self.mode(), self.ctl.scale, self.turn);
+                    // LPRF keeps its PRF for one sweep, or for 2 s. A change at each beam position would move the line of
+                    // an aircraft many times each second. Each bar gets the other PRF the next time.
+                    let turn = match (self.mode(), self.ctl.steer) {
+                        (Mode::Lprf, None) => self.sweeps,
+                        (Mode::Lprf, Some(_)) => (self.world.time / 2.0) as usize,
+                        _ => self.turn,
+                    };
+                    let mut waves = wave::dwell(self.mode(), self.ctl.scale, turn);
                     if self.ctl.velocity && self.mode() == Mode::Hprf {
                         waves.truncate(1);
                     }
@@ -1482,7 +1502,7 @@ impl Engine {
                         waves.iter_mut().zip([0.0, -0.5, -1.0]).for_each(|(w, k)| w.ramp = k * wave::RAMP);
                     }
                     self.turn += 1;
-                    self.dwell = Some(Dwell { waves, next: 0, dets: vec![], beams: vec![] });
+                    self.dwell = Some(Dwell { waves, next: 0, dets: vec![], beams: vec![], heard: vec![] });
                 }
                 let d = self.dwell.as_ref().unwrap();
                 (d.waves[d.next], self.az, self.scan_el(), d.next)
@@ -1513,6 +1533,9 @@ impl Engine {
         }
         let mut cpi = self.receive(wave, true_az, true_el);
         self.sounds(&cpi, true_az, true_el);
+        if self.stt.is_none() && let Some(d) = &mut self.dwell {
+            d.heard.push((wave, cpi.ch[0].clone(), cpi.vm));
+        }
         if self.lock_mti() {
             // The ground has more speeds when the radar moves and looks to the side.
             let curves = (2.0 * self.notch(true_az, &wave) * wave.duration()).ceil() as usize + 1;
@@ -1582,6 +1605,7 @@ impl Engine {
                 if d.next == d.waves.len() {
                     let d = self.dwell.take().unwrap();
                     let plots = self.resolve(&d, cpi.vm);
+                    self.hear(&d, &plots);
                     self.associate(plots);
                     self.advance();
                 }
@@ -1621,28 +1645,82 @@ impl Engine {
         }
     }
 
+    /// Make the sound of a dwell in a scan from its samples. The strongest plot makes a tone: the output of
+    /// its Doppler filter in its range gate. An echo that the radar does not detect makes no tone.
+    fn hear(&mut self, d: &Dwell, plots: &[Plot]) {
+        let best = plots.iter().max_by(|a, b| a.snr_db.total_cmp(&b.snr_db));
+        self.playing.clear();
+        for (i, (w, iq, vm)) in d.heard.iter().enumerate() {
+            let n = w.pulses;
+            let row = |g: usize| &iq[g * n..(g + 1) * n];
+            let mut now = C32::default();
+            let mut video = vec![];
+            if let Some(p) = best {
+                // LPRF has no speed and a velocity search has no range: use the detection of the plot.
+                let det = d.dets.get(i).and_then(|v| {
+                    let off = |x: &Det| p.range.map_or(0.0, |r| (x.g - w.fold(r)).abs()) + p.closure.map_or(0.0, |c| (x.f * self.hw.lambda / 2.0 + vm - c).abs());
+                    v.iter().min_by(|a, b| off(a).total_cmp(&off(b)))
+                });
+                let g = p.range.map_or(det.map_or(0.0, |x| x.g), |r| w.fold(r));
+                let g = (g.round() as usize % w.gates).clamp(w.tx, w.gates - 1);
+                if self.mode() == Mode::Pulse {
+                    // No Doppler: the strength of each pulse above the mean noise.
+                    video = row(g).iter().map(|v| (v.norm() - 0.89).max(0.0)).collect();
+                    self.hum.2 = 700.0;
+                } else {
+                    let f = p.closure.map_or(det.map_or(0.0, |x| x.f), |c| 2.0 * (c - vm) / self.hw.lambda + w.ramp * 2.0 * p.range.unwrap_or(0.0) / C);
+                    let win = self.plans.window(n);
+                    let step = TAU * f / w.prf();
+                    now = row(g).iter().zip(win.iter()).enumerate().map(|(k, (v, a))| v * C32::from_polar(*a, -(self.hum.0 + step * k as f64).rem_euclid(TAU) as f32)).sum();
+                    self.hum.0 = (self.hum.0 + step * n as f64).rem_euclid(TAU);
+                    self.hum.2 = p.closure.map_or(600.0, |c| 250.0 + 1.3 * c.abs());
+                }
+            }
+            // The noise is from the gate with the least ground.
+            let power = |g: usize| row(g).iter().map(|v| v.norm_sqr()).sum::<f32>() / n as f32;
+            let calm = (w.tx..w.gates).map(|g| (g, power(g))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((w.tx, 1.0));
+            let k = (2.0 / calm.1.max(2.0)).sqrt() * (w.prf() / 7000.0).max(1.0).sqrt() as f32;
+            let from = self.hum.1;
+            let out = row(calm.0).iter().enumerate().map(|(j, v)| {
+                let tone = from + (now - from) * (j as f32 / n as f32);
+                v * k + tone + video.get(j).copied().unwrap_or(0.0)
+            });
+            self.playing.push_back(Echo { iq: out.collect(), prf: w.prf(), shift: Some(0.0), pitch: self.hum.2, level: true });
+            self.hum.1 = now;
+        }
+    }
+
     fn sounds(&mut self, cpi: &Cpi, az: f64, el: f64) {
         let w = cpi.wave;
         let n = w.pulses;
+        if self.stt.is_none() {
+            // The warning receiver of an aircraft knows more than this radar, so it is quiet in a scan.
+            self.echo = self.playing.pop_front().or_else(|| Some(Echo { iq: vec![C32::default(); n], prf: w.prf(), shift: Some(0.0), pitch: self.hum.2, level: true }));
+            self.tone = Some(Tone { hz: w.prf() / self.mode().tone_div(), level: 0.0 });
+            return;
+        }
+        self.playing.clear();
         let (range, f, pitch) = match &self.stt {
             Some(s) => (s.range, 2.0 * (s.closure - cpi.vm) / self.hw.lambda + w.ramp * 2.0 * s.range / C, 250.0 + 1.3 * s.closure.abs()),
             None => (self.cursor.1, 0.0, 500.0),
         };
         let g = (w.fold(range).round() as usize % w.gates).max(w.tx).min(w.gates - 1);
+        // The power of one Doppler filter. Pulse mode has no filters.
+        let k = if self.mode() == Mode::Pulse { 1.0 } else { (n as f32).sqrt() };
         self.echo = Some(Echo {
-            iq: cpi.ch[0][g * n..(g + 1) * n].to_vec(),
+            iq: cpi.ch[0][g * n..(g + 1) * n].iter().map(|v| v * k).collect(),
             prf: w.prf(),
             shift: if self.mode() == Mode::Pulse { None } else { Some(f) },
             pitch,
+            level: true,
         });
-        // The warning receiver is in the locked target, or in the one that hears most.
+        // The warning receiver is in the locked target.
         let gain = |t: &Target| {
             let l = self.world.look(t);
             let (daz, del) = off_beam((az, el), l.az, l.el);
             self.hw.pattern_db(daz, del)
         };
-        let locked = self.stt.and_then(|s| self.nearest(&s)).map(gain);
-        let db = locked.unwrap_or_else(|| self.world.targets.iter().map(gain).fold(-60.0, f64::max));
+        let db = self.stt.and_then(|s| self.nearest(&s)).map_or(-60.0, gain);
         self.tone = Some(Tone { hz: w.prf() / self.mode().tone_div(), level: ((db + 38.0) / 38.0).clamp(0.0, 1.0) as f32 });
     }
 
@@ -2169,6 +2247,10 @@ impl Engine {
     }
 
     fn end_bar(&mut self) {
+        if self.world.time > self.swept + 2.0 {
+            self.swept = self.world.time;
+            self.sweeps += 1;
+        }
         let bars = self.ctl.bars as i32;
         let next = self.bar as i32 + self.bar_dir;
         if (0..bars).contains(&next) {

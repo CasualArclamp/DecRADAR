@@ -1,6 +1,7 @@
 //! The sounds: the echo of the tracked gate, the PRF tone of a warning receiver, and the
 //! steps of the dish motors.
-//! The echo sound is the real I/Q signal of one range gate, moved into the audio band.
+//! The echo sound is the real I/Q signal of one range gate, moved into the audio band. In a scan, it
+//! has only the echoes that the radar detects.
 
 use crate::dsp::C32;
 use crate::servo::Click;
@@ -13,6 +14,9 @@ pub struct Echo {
     /// Doppler frequency to move to the pitch. None: amplitude only (pulse mode).
     pub shift: Option<f64>,
     pub pitch: f64,
+    /// The loudness follows the power of the samples: the noise in one Doppler filter has a power of 1.
+    /// If not, a level control makes all echoes almost the same.
+    pub level: bool,
 }
 
 /// What the warning receiver hears in one CPI.
@@ -160,7 +164,11 @@ impl Synth {
             let p = v.norm_sqr();
             let c = if p > self.level { 0.004 } else { 0.0002 };
             self.level += c * (p - self.level);
-            v *= 0.16 * self.level.max(1e-3).powf(-0.40);
+            // 10 dB more echo is 7 dB more sound, up to an echo of 45 dB.
+            v *= if e.level { 0.016 * self.level.max(0.3).powf(-0.15) * (3e4 / self.level.max(3e4)).powf(0.35) } else { 0.16 * self.level.max(1e-3).powf(-0.40) };
+            if e.level && (e.pitch - self.pitch).abs() > 150.0 {
+                self.pitch = e.pitch;
+            }
             self.pitch += 0.0005 * (e.pitch - self.pitch);
             self.pitch_phase = (self.pitch_phase + TAU * self.pitch / self.rate).rem_euclid(TAU);
             // Pulse mode: the boxcar video at the pulse rate. The other modes: a shifted line.
@@ -171,7 +179,7 @@ impl Synth {
                     v.re * (s - 0.25) * 1.5
                 }
             };
-            let mut y = C32::new(y, 0.0);
+            let mut y = C32::new(if e.level { y.tanh() } else { y }, 0.0);
             y = self.out_lp[0].run(y, ko);
             // Band-limited pulse train.
             self.buzz = (self.buzz + t.hz / self.rate).fract();
