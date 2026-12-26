@@ -896,9 +896,6 @@ impl App {
 
     fn sound_tab(&mut self, ui: &mut Ui) {
         heading(ui, "SOUND");
-        let mut v = (f64::from(self.mix.volume) * 100.0).round();
-        slide(ui, "Volume", &mut v, 0.0..=100.0, 1.0, " %");
-        self.mix.volume = v as f32 / 100.0;
         level(ui, "Echo", &mut self.mix.echo);
         level(ui, "PRF tone", &mut self.mix.tone);
         if self.c.platform == Platform::Ground {
@@ -967,6 +964,17 @@ impl App {
                 if button(ui, "Mute", self.mix.mute, 46.0, "No sound (M)") {
                     self.mix.mute = !self.mix.mute;
                 }
+                ui.allocate_ui_with_layout(vec2(184.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Volume").color(MUTED));
+                    let mut v = (f64::from(self.mix.volume) * 100.0).round();
+                    ui.spacing_mut().slider_width = 74.0;
+                    // The bar has the usual colour of the track.
+                    ui.visuals_mut().widgets.inactive.bg_fill = LINE;
+                    ui.visuals_mut().selection.bg_fill = SELECT;
+                    ui.add(egui::Slider::new(&mut v, 0.0..=100.0).step_by(1.0).fixed_decimals(0).trailing_fill(true).suffix(" %")).on_hover_text("The level of all sounds together");
+                    self.mix.volume = v as f32 / 100.0;
+                });
                 if button(ui, "Pause", self.c.paused, 50.0, "Stop the time (Space)") {
                     self.c.paused = !self.c.paused;
                 }

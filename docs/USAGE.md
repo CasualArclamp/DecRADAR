@@ -33,7 +33,7 @@ column at the left has these tabs:
 | `Radar` | Scan or ground map settings, the aircraft and the antenna |
 | `Dish` | The stepper motors, ground dish only |
 | `Target` | The scenario, orders for the target, and a new aircraft |
-| `Sound` | The volume and the level of each sound |
+| `Sound` | The level of each sound |
 | `View` | Marks, clutter, guard channel, waterfall type, gain and the signal chain |
 
 ## Displays
@@ -243,7 +243,7 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 
 ## Sounds
 
-- `Volume`: the level of all sounds together.
+- `Volume` in the top bar, beside `Mute`: the level of all sounds together.
 - `Echo`: the I/Q signal of the tracked range gate. The pitch goes up with the closure.
 - `PRF tone`: the pulse rate that a warning receiver in the target hears. The program divides the
   PRF by 8 in MPRF and by 64 in HPRF, because those rates are too high for a tone.
