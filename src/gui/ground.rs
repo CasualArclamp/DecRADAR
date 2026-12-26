@@ -189,7 +189,7 @@ impl App {
                 let near = plan.near / NM;
                 let far = near + plan.rows as f64 * plan.px / NM;
                 let a = Axis(if plan.right { near } else { far }, if plan.right { far } else { near }, place.min.y, place.min.y + plan.rows as f32 / ppp);
-                s.y_ticks(a, &even(near, far, 4, |v| format!("{v:.1}")), false);
+                s.y_ticks(a, &even(near, far, 4, |v| format!("{:.1}", v * self.u.far)), false);
                 let a = s.x(first * plan.px / 1000.0, (first + s.w as f64) * plan.px / 1000.0);
                 let step = nice(s.w as f64 * plan.px / 4000.0);
                 let ticks: Vec<_> = (0..60).map(|i| ((a.0 / step).ceil() + f64::from(i)) * step).filter(|v| *v <= a.1).map(|v| (v, if step < 1.0 { format!("{v:.1} km") } else { format!("{v:.0} km") })).collect();
@@ -205,12 +205,14 @@ impl App {
                 let own = place.max;
                 let far = (plan.near + DBS_ROWS as f64 * plan.px) / NM;
                 let near = if kind.patch() { plan.near / NM } else { 0.0 };
-                let step = nice((far - near) / 3.0);
+                let u = self.u;
+                let shown = nice((far - near) / 3.0 * u.far);
+                let step = shown / u.far;
                 for r in (1..=8).map(|i| ((near / step).floor() + f64::from(i)) * step).filter(|r| *r < far) {
                     let q = (r * NM / per_px) as f32 / ppp;
                     let arc = (0..=48).map(|k| plan.mid + (f64::from(k) / 24.0 - 1.0) * plan.half).map(|a| own + vec2(a.sin() as f32, -a.cos() as f32) * q).collect();
                     p.add(egui::Shape::line(arc, Stroke::new(1.0, TRACE.gamma_multiply(0.35))));
-                    note(&p, own + vec2((plan.mid + plan.half).sin() as f32, -(plan.mid + plan.half).cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &if step < 1.0 { format!("{r:.1} nm") } else { format!("{r:.0} nm") }, TEXT);
+                    note(&p, own + vec2((plan.mid + plan.half).sin() as f32, -(plan.mid + plan.half).cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &if shown < 1.0 { format!("{:.1} {}", r * u.far, u.dist) } else { format!("{:.0} {}", r * u.far, u.dist) }, TEXT);
                 }
                 if kind == Type::Gmti {
                     let at = |q: (f64, f64)| own + vec2((q.0 - v.own[0]) as f32, -(q.1 - v.own[1]) as f32) / (per_px as f32 * ppp);
@@ -328,13 +330,13 @@ impl App {
         };
         let none = ("", TEXT);
         line([(&format!("{} found", f.movers.len()), Color32::WHITE), none, (&format!("{out} away"), way(1.0)), (&format!("{} nearer", f.movers.len() - out), way(-1.0)), none], 13.0);
-        line([("No.", MUTED), ("nm", MUTED), ("azimuth", MUTED), ("km/h", MUTED), ("error m", MUTED)], 11.0);
+        line([("No.", MUTED), (self.u.dist, MUTED), ("azimuth", MUTED), ("km/h", MUTED), ("error m", MUTED)], 11.0);
         let mut list: Vec<_> = f.movers.iter().collect();
         list.sort_by(|a, b| b.last.total_cmp(&a.last).then(b.snr_db.total_cmp(&a.snr_db)));
         for m in list.iter().take((s.plot.height() / 16.0) as usize) {
             line([
                 (&m.id.to_string(), MUTED),
-                (&format!("{:.2}", m.range / NM), TEXT),
+                (&format!("{:.2}", self.u.far(m.range)), TEXT),
                 (&format!("{:+.1}°", m.az.to_degrees()), TEXT),
                 (&format!("{:.0} {}", m.away.abs() * 3.6, if m.away > 0.0 { "away" } else { "near" }), way(m.away)),
                 (&format!("{:.0}", m.sigma), MUTED),
@@ -538,7 +540,7 @@ impl App {
         let Some(v) = self.view.clone() else { return };
         let ground = self.c.platform == Platform::Ground;
         let sar = self.c.mapping();
-        let s = Scope::new(ui, rect, "", if sar { "north up · nm · click: spotlight" } else { "north up · nm" });
+        let s = Scope::new(ui, rect, "", &format!("north up · {}{}", self.u.dist, if sar { " · click: spotlight" } else { "" }));
         self.side_titles(ui, rect);
         let full = !sar && self.c.scan >= 180.0;
         let scale = if sar { 1.2 * self.c.sar.range } else { self.c.scale };
@@ -551,12 +553,12 @@ impl App {
         self.map_ground(&s, NM / f64::from(k * ppp), f64::from((s.plot.max.y - own.y) * ppp), v.own, ground);
         let p = s.painter();
         let at = |x: f64, y: f64| own + vec2(((x - v.own[0]) / NM) as f32 * k, -((y - v.own[1]) / NM) as f32 * k);
-        let step = nice(scale / 2.5);
+        let step = nice(scale * self.u.far / 2.5) / self.u.far;
         for i in 1..=8 {
             let r = step * f64::from(i);
             if r <= scale * 1.6 {
                 p.circle_stroke(own, r as f32 * k, Stroke::new(1.0, GRID.gamma_multiply(1.4)));
-                p.text(own + vec2(4.0, -(r as f32) * k), Align2::LEFT_TOP, format!("{r:.0}"), font(10.5), MUTED);
+                p.text(own + vec2(4.0, -(r as f32) * k), Align2::LEFT_TOP, format!("{:.0}", r * self.u.far), font(10.5), MUTED);
             }
         }
         let ray = |az: f64, r: f64| own + vec2(az.sin() as f32, -az.cos() as f32) * (r as f32 * k);
@@ -767,7 +769,8 @@ impl App {
             }
             choice(ui, "Movers", &mut s.gmti, &[(false, "Off"), (true, "GMTI")]);
         }
-        slide(ui, "Range", &mut s.range, 5.0..=40.0, 0.5, " nm");
+        let metric = self.u == METRIC;
+        slide_as(ui, "Range", &mut s.range, self.u.far, if metric { 10.0..=74.0 } else { 5.0..=40.0 }, if metric { 1.0 } else { 0.5 }, self.u.dist);
         if s.kind == Type::Spot && ui.button("Next place").on_hover_text("Make an image of the next airfield, town, depot or lake").clicked() {
             s.spot = None;
             let v = self.view.as_ref().map(|v| v.own);

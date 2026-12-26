@@ -57,6 +57,7 @@ Options:
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
   --hold-at AZ,NM    with --lock: hold this place
+  --metric           show km, m and km/h in place of nm, ft and kt
   --mute             no sound
   --seed N           start value of the noise
   --secs N           length of the file for --render (default 30)
@@ -86,7 +87,7 @@ fn parse() -> Result<Args, String> {
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
             s.parse().map_err(|_| format!("'{s}' is not a correct number"))
         }
-        any |= !matches!(arg.as_str(), "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
+        any |= !matches!(arg.as_str(), "--metric" | "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
         match arg.as_str() {
             "--render" => a.render = Some(val()?),
             "--mode" => {
@@ -200,6 +201,7 @@ fn parse() -> Result<Args, String> {
                 let (ft, nm) = s.split_once(',').ok_or("--fighter needs FT,NM")?;
                 a.opt.fighter = Some((num::<f64>(ft.into())?.clamp(500.0, 60_000.0), num::<f64>(nm.into())?.clamp(2.0, 100.0)));
             }
+            "--metric" => a.opt.metric = true,
             "--mute" => a.opt.mix.mute = true,
             "--seed" => a.opt.seed = num(val()?)?,
             "--secs" => a.secs = num(val()?)?,

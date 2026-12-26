@@ -34,7 +34,7 @@ column at the left has these tabs:
 | `Dish` | The stepper motors, ground dish only |
 | `Target` | The scenario, orders for the target, and a new aircraft |
 | `Sound` | The level of each sound |
-| `View` | Marks, clutter, guard channel, waterfall type, gain and the signal chain |
+| `View` | Units, marks, clutter, guard channel, waterfall type, gain and the signal chain |
 
 ## Displays
 
@@ -71,7 +71,7 @@ scan needs fewer beam positions.
 Select a type below `NEW AIRCRAFT`. `Spawn` puts it in the direction of the beam, at the `Altitude` and `Distance` of the two
 sliders. The distance is over the ground. `Flies` selects its direction: to the radar, away from it, or a compass `Course` (0° is north, the top of
 the map). `Collide` aims ahead of you, so the aircraft stays at one azimuth and comes straight down the B-scope.
-An aircraft that flies `To radar` points at you, and passes to one side while you fly on. The aircraft flies to the radar by default and stays at its altitude. To
+An aircraft that flies `To me` points at you, and passes to one side while you fly on. The aircraft flies to the radar by default and stays at its altitude. To
 see it, set `Tilt` to the elevation that `Hint` shows.
 
 `Civil traffic` in the Target tab keeps 8 airliners and 4 Cessnas in the air. A new one comes from the edge
@@ -135,6 +135,8 @@ ground dish to the airborne radar.
   it. `Ctrl` and the arrow keys do the same.
 - `Looks` averages some images. More looks make less grain.
 - `Gain` in the `View` tab makes the image brighter.
+- `Units` in the `View` tab changes between nm, ft and kt, and km, m and km/h. In metric units, the range scales are 36, 72,
+  144 and 288 km. The option `--metric` does the same. The other command line options stay in nm, ft and kt.
 - `Hint` marks objects that move. The square is their place in the image, and the red cross is their true place.
 
 An object that moves to or from the radar shows at a wrong place, as in a real SAR image. Vehicles thus
