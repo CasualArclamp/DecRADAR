@@ -255,11 +255,13 @@ fn pulse_airborne_has_no_false_contacts() {
     assert!(all.iter().all(|x| x.2 < 40), "plots");
 }
 
-/// The nose antenna cannot follow a target to the side of the aircraft. A rotating antenna can.
+/// The airborne antenna turns to 100 degrees from the nose. A dish on the ground has no limit.
 #[test]
 fn lock_stops_at_the_gimbal_limit() {
-    for (scan, held) in [(60.0, false), (180.0, true)] {
+    // A 360 degree scan of an airborne antenna becomes a scan to its limit.
+    for scan in [60.0, 180.0] {
         let mut e = Engine::new(Controls { mode: Mode::Hprf, scan, bars: 1, ..Default::default() }, 3);
+        assert!(e.ctl.scan <= 100.0);
         let own = e.world.own;
         let t = &mut e.world.targets[0];
         t.pos = [own[0] + 9.0 * NM, own[1] + 6.0 * NM, own[2]];
@@ -269,12 +271,14 @@ fn lock_stops_at_the_gimbal_limit() {
         e.command(s);
         run(&mut e, 1.0);
         assert!(e.stt.is_some(), "the antenna turns to {:.0} degrees", l.az.to_degrees());
-        e.command(Cmd::Hold(100f64.to_radians(), 9.0 * NM));
-        run(&mut e, 0.5);
-        assert_eq!(e.stt.is_some_and(|s| s.az > 1.5), held, "scan {scan}");
+        for (az, held) in [(95f64, true), (110.0, false)] {
+            e.command(Cmd::Hold(az.to_radians(), 9.0 * NM));
+            run(&mut e, 0.5);
+            assert_eq!(e.stt.is_some_and(|s| s.az > az.to_radians() - 0.02), held, "scan {scan}, {az} degrees");
+        }
     }
     let c = Controls::default();
-    assert!(!c.past_gimbal(1.2, 0.0) && c.past_gimbal(1.0, 1.0) && c.past_gimbal(-3.0, 0.0));
+    assert!(!c.past_gimbal(1.7, 0.0) && c.past_gimbal(-1.8, 0.0) && c.past_gimbal(-3.0, 0.5));
 }
 
 /// The transmit power changes the echo and the range, but not the scene and not the lock.
@@ -837,7 +841,7 @@ fn b_scope_follows_the_lock() {
 #[test]
 fn scan_centre() {
     let (g, a) = (Platform::Ground, Platform::Airborne);
-    for (p, scan, centre, middle) in [(g, 20.0, 90.0, 90.0), (g, 20.0, 175.0, 175.0), (g, 60.0, -120.0, -120.0), (a, 20.0, 40.0, 40.0), (a, 20.0, -90.0, -50.0)] {
+    for (p, scan, centre, middle) in [(g, 20.0, 90.0, 90.0), (g, 20.0, 175.0, 175.0), (g, 60.0, -120.0, -120.0), (a, 20.0, 40.0, 40.0), (a, 20.0, -90.0, -80.0)] {
         let tilt = if p == g { 6.0 } else { 0.5 };
         let c = Controls { platform: p, antenna: Antenna::of(p), scan, bars: 1, tilt, ..Default::default() };
         let mut e = Engine::new(c, 4);
@@ -1446,4 +1450,33 @@ fn a_scan_sounds_only_what_it_detects() {
         println!("{mode:?}: near, far, nothing: median {:.0} {:.0} {:.0} dB, loudest {:.0} {:.0} {:.0} dB, plots {} {} {}", got[0].0, got[1].0, got[2].0, got[0].1, got[1].1, got[2].1, got[0].2, got[1].2, got[2].2);
         assert!(got[0].1 > got[1].1 + 4.0 && got[1].1 > got[2].1 + 3.0);
     }
+}
+
+/// A beam that looks up has no ground far away, so LPRF needs no notch there and the lock stays.
+#[test]
+fn lprf_has_no_notch_where_there_is_no_ground() {
+    let kind = decradar::ident::TYPES.iter().position(|t| t.name == "737").unwrap();
+    let c = |el| Controls { mode: Mode::Lprf, traffic: false, steer: Some((-12.9, el)), bars: 1, ..Default::default() };
+    let mut e = Engine::new(c(1.3), 5);
+    e.world.targets.clear();
+    e.world.spawn(67.0 * NM, (-12.9f64).to_radians(), 32500.0 * FT, 226.0, Turn::Course(225f64.to_radians()), 0.0, kind);
+    let (mut held, mut notched) = (0.0, 0.0);
+    while e.world.time < 40.0 {
+        let t = e.world.time;
+        e.step();
+        match e.stt {
+            Some(s) => {
+                held += e.world.time - t;
+                notched += if s.notched { e.world.time - t } else { 0.0 };
+            }
+            None => e.command(Cmd::LockBeam),
+        }
+    }
+    println!("lock {held:.0} s, in the notch {notched:.1} s");
+    assert!(held > 34.0 && notched < 0.5);
+    // A beam on the ground keeps the notch.
+    let mut e = Engine::new(c(-2.0), 5);
+    run(&mut e, 2.0);
+    let far = |v: &decradar::engine::View| v.notch_gates.iter().map(|g| g.1 - g.0).sum::<usize>() as f64 / v.wave.gates as f64;
+    assert!(far(&e.view(0.0)) > 0.6);
 }
