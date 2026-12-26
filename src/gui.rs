@@ -723,17 +723,22 @@ impl App {
             let (src, trk) = (is(self.c.antenna), self.c.track.is_some_and(is));
             let on = if self.edit_track { trk } else { src };
             ui.painter().rect_filled(r, 2.0, SCOPE);
+            // A real radar has one more line: its modes.
+            let foot = if i < ground { 30.0 } else { 45.0 };
             let pose = Pose { az: 2.2, el: if p == Platform::Ground { 0.62 } else { 0.1 }, mast: size > 1.5, plate: p == Platform::Airborne, kind: Kind::Dish };
             let pose = if pose.plate { Pose { az: -0.5, kind: a.kind, ..pose } } else { pose };
-            self.draw_dish(ui, i, Rect::from_min_max(r.min + vec2(3.0, 3.0), r.max - vec2(3.0, 44.0)), pose, if pose.plate { 1.0 } else { (6.0 / size as f32).powf(0.15) });
+            self.draw_dish(ui, i, Rect::from_min_max(r.min + vec2(3.0, 3.0), r.max - vec2(3.0, foot + 14.0)), pose, if pose.plate { 1.0 } else { (6.0 / size as f32).powf(0.15) });
             let edge = if on { TRACE } else if resp.hovered() { MUTED } else { BORDER };
             ui.painter().rect_stroke(r, 2.0, Stroke::new(if on { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
-            ui.painter().text(pos2(r.center().x, r.max.y - 30.0), Align2::CENTER_CENTER, name, font(13.0), Color32::WHITE);
+            ui.painter().text(pos2(r.center().x, r.max.y - foot), Align2::CENTER_CENTER, name, font(13.0), Color32::WHITE);
             let text = match radar {
-                Some(k) => format!("{} · {}", RADARS[k].name, modes(&RADARS[k])),
+                Some(k) => RADARS[k].name.into(),
                 None => format!("{} · {size} m", band.name()),
             };
-            ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, text, font(11.0), MUTED);
+            ui.painter().text(pos2(r.center().x, r.max.y - foot + 17.0), Align2::CENTER_CENTER, text, font(11.0), MUTED);
+            if let Some(k) = radar {
+                ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, modes(&RADARS[k]), font(11.0), MUTED);
+            }
             for (mark, show, y) in [("SRC", src, 6.0), ("TRK", trk, 21.0)] {
                 if show {
                     ui.painter().text(r.min + vec2(8.0, y), Align2::LEFT_TOP, mark, font(12.0), if mark == "SRC" { TRACE } else { OK });
@@ -964,7 +969,13 @@ impl App {
             let mut r = self.c.radar;
             let mut list = vec![(None, "Own")];
             list.extend(RADARS.iter().enumerate().map(|(i, r)| (Some(i), r.short)));
-            choice(ui, "Radar", &mut r, &list);
+            // Two rows, because one is too long for the column.
+            let (first, second) = list.split_at(4);
+            choice(ui, "Radar", &mut r, first);
+            ui.horizontal(|ui| {
+                tag(ui, "");
+                choice(ui, "", &mut r, second);
+            });
             if r != self.c.radar {
                 match r {
                     Some(i) => self.set_radar(i),
@@ -977,7 +988,7 @@ impl App {
             if let Some(i) = self.c.radar {
                 ui.horizontal(|ui| {
                     tag(ui, "");
-                    ui.label(RichText::new(format!("{} · {}", RADARS[i].name, modes(&RADARS[i]))).color(MUTED).small());
+                    ui.label(RichText::new(modes(&RADARS[i])).color(MUTED).small());
                 });
             }
             self.modern_switch(ui);

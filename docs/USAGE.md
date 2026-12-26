@@ -25,17 +25,19 @@ again, and the first targets are nearer for a radar with a short range.
 
 ### Real radars
 
-The second row has the radars of four fighters. Each one has only the modes that it really had:
+The second row has the radars of six fighters. Each one has only the modes that it really had:
 
 | Card | Radar | Modes | Scan limit |
 |---|---|---|---|
-| `F-4E Phantom II` | AN/APQ-120 | Pulse | ±60° |
+| `F-4S Phantom II` | AN/AWG-10A | Pulse, HPRF | ±60° |
 | `F-14A Tomcat` | AN/AWG-9 | Pulse, HPRF | ±65° |
+| `F-14D Tomcat` | AN/APG-71 | Pulse, HPRF, MPRF, Auto PRF, SAR | ±65° |
 | `F-15C Eagle` | AN/APG-63 | HPRF, MPRF, Auto PRF | ±60° |
+| `F-15EX Eagle II` | AN/APG-82(V)1 | HPRF, MPRF, LPRF, Auto PRF, SAR | ±60° |
 | `Typhoon` | Captor-E | HPRF, MPRF, LPRF, Auto PRF, SAR | ±100° |
 
-The buttons of the other modes are dark. The Phantom and the Tomcat also have no MTI and do not find the
-type of a target.
+The buttons of the other modes are dark. The F-4S and the F-14A also have no MTI and do not find the
+type of a target. The F-15EX has the antenna of the AN/APG-63(V)3, the radar of the last F-15C (Golden Eagle).
 
 `Modern DSP` in the bar at the top puts a modern digital processor behind the old antenna. Then the radar has
 all modes, and SAR. The antenna and its scan limit stay the same. These antennas cannot look to the side, so
@@ -43,6 +45,9 @@ they make spotlight, DBS and GMTI images, but no strip map.
 
 `Radar` in the `ANTENNA` section changes the radar in the window. `Own` gives the nose antenna again. The
 power of a real radar can change, but not its antenna.
+
+`--radar f4`, `f14`, `f14d`, `f15`, `f15ex` or `typhoon` selects a real radar, and `--modern` adds the modern
+processor.
 
 ## Window
 
@@ -291,7 +296,6 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 1. Set `Auto PRF` to on, and lock a target far away. The radar changes to HPRF. Then push `Cold`, and
    the radar changes to MPRF before the echo comes into the clutter.
 2. Select `Beam turns` and MPRF, and lock the target. The lock breaks when the target flies across.
-`--radar f4`, `f14`, `f15` or `typhoon` selects a real radar, and `--modern` adds the modern processor.
 3. Select `Low intruder` with a tilt of -6°. Compare Pulse with MPRF.
 4. Select `Tail chase` and HPRF. The target is in the sidelobe clutter.
 5. Select the `Tracking` dish, and set `Max speed` to 150°/s and `Accel` to 600°/s². The motors lose
