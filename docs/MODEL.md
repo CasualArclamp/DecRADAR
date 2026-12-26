@@ -61,9 +61,14 @@ the nose, and the beam moves to ±60° with no motors.
 - The scan steps become larger with the beam, so the edges of the scan have fewer beams.
 - The beam can jump. Between two beams of the scan, one beam can go to a track. A new track gets a second
   look immediately, and each track gets a look each second. Not more than each second beam goes to a track.
-- The B-scope shows a track beam in amber. Pulse mode has no track beams.
+- The B-scope shows a track beam in amber. Pulse mode has no track beams. In HPRF, the next scan must confirm
+  a new track, because a wrong range from the FM slope comes again in a second look.
+- `NCTR` set to `In the scan`: the spare track beams go to one track until the radar knows its type, for 10 s
+  at most. The radar measures the engine lines and the range profile during these beams, as in a lock.
+- A good lock does not stop the scan. Each second CPI goes to the scan and to the track beams, so the lock gets
+  half of the time. The pictures and the sound are those of the lock. NCTR in the scan waits during a lock.
 
-The model does not have these parts: search during a lock, nulls against interference, and failed elements.
+The model does not have these parts: nulls against interference, and failed elements.
 
 ## Real radars
 
