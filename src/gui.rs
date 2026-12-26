@@ -682,7 +682,7 @@ impl App {
         ui.painter().rect_filled(rect, 0.0, SCOPE);
         let Some((az, el, d0, d1)) = self.view.as_ref().map(|v| (v.az, v.el, v.dish.0, v.dish.1)) else { return };
         let ground = self.c.platform == Platform::Ground;
-        let map = self.view.as_ref().and_then(|v| v.sar.map(|m| (m.0, -(v.own[2] / (self.c.sar.range * NM)).min(1.0).asin())));
+        let map = self.view.as_ref().and_then(|v| v.sar.map(|m| (m.0, -(v.own[2] / self.map_range(v)).min(1.0).asin())));
         let (az, el) = if ground { (d0.dish, d1.dish) } else { map.unwrap_or((az, el)) };
         // The antenna in use: the track antenna only after the lock changes to it.
         let narrow = self.view.as_ref().and_then(|v| v.stt).is_some_and(|s| s.narrow);
@@ -1108,7 +1108,7 @@ impl App {
             if p.time > 0.0 {
                 row(ui, OK, "Aperture", format!("{:.0} m · {:.1} s", p.aperture, p.time));
             }
-            row(ui, if p.limited { AMBER } else { OK }, "Image", if p.res > 0.0 { format!("{:.2} m · {} looks", p.res, p.looks) } else { format!("{:.0} m rows · 2 looks", p.px) });
+            row(ui, if p.limited { AMBER } else { OK }, "Image", if p.across > 1.05 * p.res { format!("{:.1} m in range, {:.1} m along", p.res, p.across) } else if p.res > 0.0 { format!("{:.2} m · {} looks", p.res, p.looks) } else { format!("{:.0} m rows · 2 looks", p.px) });
             load(ui);
             return;
         }
@@ -1123,6 +1123,12 @@ impl App {
         }
         row(ui, OK, "CFAR", format!("{} plots · {} tracks", v.plots.len(), v.tracks.len()));
         load(ui);
+    }
+
+    /// Slant range of the ground map, metres. In a spotlight image it is the range to the middle.
+    fn map_range(&self, v: &View) -> f64 {
+        let plan = self.ground.plan().filter(|p| self.c.sar.kind == crate::sar::Type::Spot && p.kind == self.c.sar.kind);
+        plan.map_or(self.c.sar.range * NM, |p| (p.origin.0 - v.own[0]).hypot(p.origin.1 - v.own[1]).hypot(v.own[2]))
     }
 
     /// Release the lock, or the place of the spotlight.
@@ -1186,13 +1192,13 @@ impl App {
             format!("{:5.0}", (h / FT / 100.0).round().max(0.0) * 100.0)
         };
         let (az, el) = v.stt.map_or((v.az, v.el), |s| (s.az, s.el));
-        let (az, el) = v.sar.map_or((az, el), |m| (m.0, -(v.own[2] / (self.c.sar.range * NM)).min(1.0).asin()));
+        let (az, el) = v.sar.map_or((az, el), |m| (m.0, -(v.own[2] / self.map_range(v)).min(1.0).asin()));
         item(format!("{:+6.1}°", crate::dsp::wrap(az).to_degrees()), "az", BIG);
         item(format!("{:+5.1}°", el.to_degrees()), "el", BIG);
         match &v.stt {
             _ if sar => {
                 item(format!("{:3.0} %", v.sar.map_or(0.0, |m| m.1) * 100.0), if kind.sector() { "sector" } else { "aperture" }, BIG);
-                item(format!("{:.1}", self.c.sar.range), "nm range", 20.0);
+                item(format!("{:.1}", self.map_range(v) / NM), "nm range", 20.0);
                 item(format!("{:.0}", v.own[2] / FT), "ft", 20.0);
                 item(format!("{:.0}", v.own_vel[1] / KT), "kt", 20.0);
             }

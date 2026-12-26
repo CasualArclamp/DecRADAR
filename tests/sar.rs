@@ -22,17 +22,19 @@ struct Shot {
 }
 
 fn shoot(band: Band, set: Setup, secs: f64) -> Shot {
-    run(band, set, secs, false)
+    run(band, set, secs, false, 0.0)
 }
 
 /// The same, but it waits for the focus of the movers, which another thread makes.
 fn live(band: Band, set: Setup, secs: f64) -> Shot {
-    run(band, set, secs, true)
+    run(band, set, secs, true, 0.0)
 }
 
-fn run(band: Band, set: Setup, secs: f64, clock: bool) -> Shot {
+/// `from`: how far north the aircraft starts, metres.
+fn run(band: Band, set: Setup, secs: f64, clock: bool, from: f64) -> Shot {
     let hw = Hardware::new(Platform::Airborne, &Antenna::new(Platform::Airborne, band, 0.65), false);
     let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
+    w.own[1] = from;
     let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
     let (mut plan, mut cols, mut marks) = (None, BTreeMap::new(), vec![]);
     let mut found = Arc::default();
@@ -62,7 +64,7 @@ fn run(band: Band, set: Setup, secs: f64, clock: bool) -> Shot {
                 Out::Column(i, c) => {
                     cols.insert(i, c);
                 }
-                Out::Image(v, _) => cols = v.chunks(set.rows).map(<[f32]>::to_vec).enumerate().collect(),
+                Out::Image(v, _) => cols = v.chunks((v.len() as f64).sqrt() as usize).map(<[f32]>::to_vec).enumerate().collect(),
                 Out::Mark(m) => marks.push(m),
                 Out::Movers(f) => found = f,
                 Out::Focus(id, at) => focus.push((id, at)),
@@ -135,6 +137,44 @@ fn spotlight_puts_reflectors_at_their_place() {
     let p = test_points(0.0)[2].pos;
     assert!(reflectors(Band::X, Setup { kind: Type::Spot, res: 1.0, spot: Some((p[0], p[1])), ..Setup::default() }, 3.6) >= 2);
     assert!(reflectors(Band::Ku, Setup { kind: Type::Spot, res: 0.3, spot: Some((p[0], p[1])), ..Setup::default() }, 6.0) >= 1);
+}
+
+/// Near the flight path the image is coarse along, but each reflector is at its place. Directly ahead
+/// and directly below there is an image too.
+#[test]
+fn spotlight_near_the_flight_path() {
+    let p = test_points(0.0)[2].pos;
+    let set = Setup { kind: Type::Spot, res: 1.0, spot: Some((p[0], p[1])), ..Setup::default() };
+    std::thread::scope(|t| {
+        for deg in [15.0f64, 9.0, 6.0] {
+            t.spawn(move || {
+                let s = run(Band::X, set, 22.0, false, p[1] - p[0].abs() / deg.to_radians().tan());
+                let q = &s.plan;
+                println!("{deg} deg: {:.2} m in range, {:.2} m along, {:.1} s, {:.0} % load, {:.0} ms", q.res, q.across, q.time, s.load * 100.0, s.longest * 1e3);
+                let from = (q.origin.0 - q.look.0 * q.near, q.origin.1 - q.look.1 * q.near);
+                let (d, high) = (q.near, 6096.0 + q.near * q.near / (2.0 * RE));
+                let k = 1.0 - p[2] * high / d / d;
+                let (c, r) = q.pixel(from.0 + (p[0] - from.0) * k, from.1 + (p[1] - from.1) * k);
+                let wide = (q.across / q.px).ceil();
+                let (a, b, v) = s.peak(c - 0.5, r - 0.5, 12);
+                println!("  expected {c:.1},{r:.1}  found {a:.0},{b:.0}  {v:.1} dB");
+                assert!((a + 0.5 - c).abs() < 1.0 + wide && (b + 0.5 - r).abs() < 2.0);
+                let far = (3.0 * wide) as usize;
+                assert!(s.cols[&(a as usize + far)][b as usize] < v - 14.0 && s.cols[&(a as usize - far)][b as usize] < v - 14.0);
+            });
+        }
+        // Ahead, almost ahead, below, and near below: metres east and north of the aircraft.
+        for (x, y) in [(0.0, 30_000.0), (300.0, 20_000.0), (0.0, 0.0), (1500.0, 5000.0), (2500.0, 3500.0)] {
+            t.spawn(move || {
+                let s = run(Band::X, Setup { spot: Some((x, y)), ..set }, 24.0, false, 0.0);
+                let q = &s.plan;
+                let mean = s.cols.values().flatten().map(|v| 10f64.powf(f64::from(*v) / 10.0)).sum::<f64>() / (q.rows * q.rows) as f64;
+                println!("({x}, {y}): {:.2} m in range, {:.2} m along, {} rows, {:.1} s, level {:.1} dB, {:.0} % load, {:.0} ms", q.res, q.across, q.rows, q.time, 10.0 * mean.log10(), s.load * 100.0, s.longest * 1e3);
+                assert_eq!(s.cols.len(), q.rows);
+                assert!(mean.is_finite() && mean > 1e-5 && q.across < 60.0);
+            });
+        }
+    });
 }
 
 /// The level of flat grass is sigma zero: gamma times the sine of the grazing angle.

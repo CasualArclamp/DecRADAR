@@ -126,6 +126,8 @@ ground dish to the airborne radar.
 | `GMTI` | A wide map of what moves, ±60°, on a dim ground map. Each sweep takes about 3 s |
 
 - Click a place on the image or on the map to make a spotlight image of it. `Strip` or `Esc` goes back.
+- Near the flight path, the angle to the place changes slowly. The radar then makes a `DBS spotlight` image: it looks
+  for up to 20 s, and the image is finer in range than along. Directly ahead, the left and the right side overlap.
 - `Next place` selects the next airfield, town, depot, lake or ship at anchor in front of the aircraft.
 - Some airfields are airports with airliners, and others are air bases with bombers, fighters and helicopters.
 - `Look` selects the land at the right or the sea at the left. The flight is always to the north.
