@@ -951,6 +951,9 @@ impl App {
                 self.steer_to(az, el);
             } else {
                 choice(ui, "Bars", &mut self.c.bars, &[(1, "1"), (2, "2"), (4, "4")]);
+                if self.c.antenna.kind == Kind::Array && self.c.platform == Platform::Airborne && self.c.digital() {
+                    choice(ui, "NCTR", &mut self.c.nctr, &[(false, "In a lock"), (true, "In the scan")]);
+                }
                 // The dish on the ground can look almost straight up.
                 let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
                 slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
@@ -1337,7 +1340,7 @@ impl App {
         }
         row(ui, OK, "CFAR", format!("{} plots · {} tracks", v.plots.len(), v.tracks.len()));
         if v.hw.array {
-            let beam = if v.stt.is_some() { "lock" } else if v.visit { "track beam" } else { "search beam" };
+            let beam = if v.shared { "lock + scan" } else if v.stt.is_some() { "lock" } else if v.visit && v.typing.is_some() { "type beam" } else if v.visit { "track beam" } else { "search beam" };
             row(ui, if v.visit { AMBER } else { OK }, "Array", format!("{:+.1} dB · {:.1}° wide · {beam}", 2.0 * v.hw.scan_db, v.hw.bw_az.to_degrees()));
         }
         load(ui);
@@ -1532,6 +1535,12 @@ impl App {
                 if v.tracks.len() < 30 {
                     let alt = (pos[2] + v.own[2]) / FT / 1000.0;
                     p.text(a + vec2(9.0, -9.0), Align2::LEFT_CENTER, u.tall(alt), font(10.5), TEXT);
+                }
+                // NCTR in the scan: the type, or a mark on the track that the radar examines now.
+                if let Some((name, _)) = t.kind {
+                    p.text(a + vec2(9.0, 4.0), Align2::LEFT_CENTER, name, font(10.5), OK);
+                } else if v.typing == Some(t.id) {
+                    p.text(a + vec2(9.0, 4.0), Align2::LEFT_CENTER, "?", font(10.5), AMBER);
                 }
             }
         }

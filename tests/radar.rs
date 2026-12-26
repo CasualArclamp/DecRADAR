@@ -1604,6 +1604,75 @@ fn array_updates_tracks_between_search_beams() {
     assert!(array.1 < flat.1, "first {array:?} {flat:?}");
 }
 
+/// NCTR in the scan: an array finds the types of its tracks with no lock, and none is wrong.
+#[test]
+fn array_finds_types_in_the_scan() {
+    let p = Platform::Airborne;
+    std::thread::scope(|q| {
+        for (mode, seed) in [(Mode::Mprf, 0u64), (Mode::Mprf, 1), (Mode::Hprf, 0), (Mode::Lprf, 0)] {
+            q.spawn(move || {
+                let c = Controls { mode, antenna: Antenna { kind: Kind::Array, ..Antenna::of(p) }, scenario: Scenario::Raid, bars: 4, nctr: true, ..Default::default() };
+                let mut e = Engine::new(c, seed);
+                while e.world.time < 45.0 {
+                    e.step();
+                }
+                let (mut ok, mut wrong) = (0, 0);
+                for t in e.tracks.iter().filter(|t| t.firm()) {
+                    let far = |x: &&decradar::world::Target| (x.pos[0] - t.pos[0]).hypot(x.pos[1] - t.pos[1]);
+                    let x = e.world.targets.iter().min_by(|a, b| far(a).total_cmp(&far(b))).unwrap();
+                    match t.kind {
+                        Some((n, _)) if n == decradar::ident::TYPES[x.kind].name => ok += 1,
+                        Some(_) => wrong += 1,
+                        None => {}
+                    }
+                }
+                println!("{mode:?} seed {seed}: {ok} types, {wrong} wrong");
+                assert!(ok >= 5 && wrong == 0, "{mode:?} {seed}: {ok} {wrong}");
+            });
+        }
+    });
+    // Only an array has this switch.
+    assert!(!Controls { nctr: true, ..Default::default() }.fit().nctr);
+}
+
+/// A lock with an array does not stop the scan: the lock stays, and the other tracks stay new.
+#[test]
+fn array_scans_during_a_lock() {
+    let p = Platform::Airborne;
+    std::thread::scope(|q| {
+        for (kind, mode) in [(Kind::Array, Mode::Mprf), (Kind::Array, Mode::Hprf), (Kind::Array, Mode::Lprf), (Kind::Flat, Mode::Mprf)] {
+            q.spawn(move || {
+                let c = Controls { mode, antenna: Antenna { kind, ..Antenna::of(p) }, scenario: Scenario::Raid, bars: 2, ..Default::default() };
+                let mut e = Engine::new(c, 1);
+                while e.world.time < 12.0 {
+                    e.step();
+                }
+                e.command(Cmd::LockBest);
+                let (mut shared, mut all, mut worst) = (0, 0, 0f64);
+                while e.world.time < 45.0 && e.stt.is_some() {
+                    e.step();
+                    if e.world.time > 20.0 {
+                        shared += usize::from(e.shares());
+                        all += 1;
+                        if let Some(s) = e.stt && let Some(t) = e.nearest(&s) {
+                            worst = worst.max((s.range - e.world.look(t).range).abs());
+                        }
+                    }
+                }
+                let now = e.world.time;
+                let fresh = e.tracks.iter().filter(|t| t.firm() && now - t.last < 12.0).count();
+                println!("{kind:?} {mode:?}: lock {}, worst range {worst:.0} m, scan in {shared} of {all} CPIs, {fresh} new tracks", e.stt.is_some());
+                assert!(e.stt.is_some() && worst < 150.0, "{kind:?} {mode:?}");
+                if kind == Kind::Array {
+                    assert!(shared * 3 > all && fresh >= 4, "{mode:?}: {shared} of {all}, {fresh} tracks");
+                } else {
+                    assert!(shared == 0 && fresh <= 1, "{fresh}");
+                }
+            });
+        }
+    });
+}
+
 /// The beam goes to and fro from the top bar to the bottom bar. Then it goes up to the top left.
 #[test]
 fn scan_goes_from_the_top_left() {

@@ -187,6 +187,7 @@ fn parse() -> Result<Args, String> {
             "--height" => a.opt.height = true,
             "--keys" => a.opt.keys = true,
             "--hear" => c.hear = true,
+            "--nctr" => c.nctr = true,
             "--mti" => c.mti = true,
             "--auto-prf" => c.auto_prf = true,
             "--truth" => a.opt.truth = true,

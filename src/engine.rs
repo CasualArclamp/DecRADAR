@@ -54,6 +54,8 @@ pub struct Controls {
     pub auto_prf: bool,
     /// In a lock, the sound is the engine sideband of the target.
     pub hear: bool,
+    /// Array: the track beams find the type of each track during the scan.
+    pub nctr: bool,
     /// Pulse mode: subtract the last scan from the video of the B-scope.
     pub mti: bool,
     /// Platform altitude (ft) and speed (kt), airborne only.
@@ -139,6 +141,7 @@ impl Controls {
         self.auto_prf &= self.can_change_prf();
         self.mti &= self.digital();
         self.hear &= self.digital();
+        self.nctr &= self.digital() && self.platform == Platform::Airborne && self.antenna.kind == crate::world::Kind::Array;
         self.sar.on &= self.maps();
         self.sar.gimbal = self.gimbal();
         // A strip map needs an antenna that looks to the side.
@@ -191,6 +194,7 @@ impl Default for Controls {
             auto_prf: false,
             mti: false,
             hear: false,
+            nctr: false,
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
@@ -265,7 +269,14 @@ pub struct Track {
     need: u32,
     /// Time of the last beam that an array sent to this track.
     asked: f64,
+    /// NCTR in the scan: the type and its probability, and the time of the last try.
+    pub kind: Option<(&'static str, f32)>,
+    tried: f64,
 }
+
+/// NCTR in the scan stops after this time on one track, and tries the track again later, seconds.
+const TYPE_TIME: f64 = 10.0;
+const TYPE_AGAIN: f64 = 20.0;
 
 /// An array sends a beam to each track after this time, seconds.
 const UPDATE: f64 = 1.0;
@@ -486,6 +497,9 @@ pub struct View {
     pub bar: usize,
     /// Array: this beam goes to a track.
     pub visit: bool,
+    /// Array: the track that NCTR examines now, and a scan that continues during the lock.
+    pub typing: Option<u32>,
+    pub shared: bool,
     /// The mode in use: Auto PRF can change it in a lock.
     pub mode: Mode,
     pub wave: Wave,
@@ -683,6 +697,15 @@ pub struct Engine {
     visit: Option<(f64, f64)>,
     /// The last dwell was a beam to a track.
     visited: bool,
+    /// The track of this beam.
+    visit_for: Option<u32>,
+    /// NCTR in the scan: the track that the radar examines now, and the start time.
+    job: Option<(u32, f64)>,
+    /// A lock with an array: this CPI belongs to the scan, and its pictures and sounds are not used.
+    quiet: bool,
+    side: bool,
+    /// The ground levels of the scan during a lock.
+    ground2: Vec<f32>,
     /// The first of the two CPIs of a Pulse scan.
     first: Option<Cpi>,
     pub stt: Option<Stt>,
@@ -756,6 +779,11 @@ impl Engine {
             dwell: None,
             visit: None,
             visited: false,
+            visit_for: None,
+            job: None,
+            quiet: false,
+            side: false,
+            ground2: vec![],
             first: None,
             stt: None,
             tracks: vec![],
@@ -1613,12 +1641,51 @@ impl Engine {
     }
 
     /// Run one CPI.
+    /// An array does not stop its scan for a lock. When the lock is good, each second CPI goes to the scan.
+    pub fn shares(&self) -> bool {
+        self.beams[0].array
+            && self.ctl.steer.is_none()
+            && !self.ctl.mapping()
+            && self.mode() != Mode::Pulse
+            && self.stt.is_some_and(|s| !s.hold && s.pick.is_none() && s.find.is_none() && s.good > 40 && s.coast < 0.3)
+    }
+
     pub fn step(&mut self) {
+        self.side = !self.side;
+        if !(self.side && self.shares()) {
+            return self.step_one();
+        }
+        let Some(mut s) = self.stt.take() else { return };
+        let t0 = self.world.time;
+        let keep = (self.last_wave, self.dets, self.hw, self.echo.take(), self.tone.take());
+        std::mem::swap(&mut self.ground, &mut self.ground2);
+        self.quiet = true;
+        self.step_one();
+        self.quiet = false;
+        std::mem::swap(&mut self.ground, &mut self.ground2);
+        let dt = self.world.time - t0;
+        (self.last_wave, self.dets, self.hw, self.tone) = (keep.0, keep.1, keep.2, keep.4);
+        // The sound of the lock continues during the CPI of the scan.
+        self.echo = keep.3.map(|e| {
+            let n = ((dt * e.prf).round() as usize).max(1);
+            Echo { iq: e.iq.iter().cycle().take(n).copied().collect(), ..e }
+        });
+        // The lock did not see its target in this time: move its prediction.
+        s.range -= s.closure * dt;
+        s.fit.range -= if s.doppler { s.closure * dt } else { 0.0 };
+        s.fit.time += dt;
+        s.glide(dt);
+        self.stt = Some(s);
+    }
+
+    fn step_one(&mut self) {
         self.world.traffic = self.ctl.traffic;
         if self.ctl.mapping() {
             return self.map_ground();
         }
-        self.pick();
+        if !self.quiet {
+            self.pick();
+        }
         self.hw = self.beams[usize::from(self.stt.is_some_and(|s| s.narrow))];
         let (wave, az, el, index) = match self.stt {
             Some(s) => {
@@ -1801,6 +1868,7 @@ impl Engine {
                     let plots = self.resolve(&d, cpi.vm);
                     self.hear(&d, &plots);
                     self.associate(plots);
+                    self.type_track(d.waves.iter().map(Wave::duration).sum());
                     if self.visit.take().is_none() {
                         self.advance();
                     }
@@ -1983,6 +2051,10 @@ impl Engine {
     }
 
     fn pictures(&mut self, w: &Wave, power: &[f32], notch: f64, (az, el): (f64, f64), index: usize) {
+        // The pictures show the scan and the lock. A beam to a track would make stripes in the waterfall.
+        if self.quiet || self.visit.is_some() && self.stt.is_none() {
+            return;
+        }
         let (ng, n) = (w.gates, w.pulses);
         let pulse = self.mode() == Mode::Pulse;
         let bin = w.prf() / n as f64;
@@ -2371,6 +2443,8 @@ impl Engine {
                         last: now,
                         seen: now,
                         asked: 0.0,
+                        kind: None,
+                        tried: -100.0,
                         snr_db: p.snr_db,
                         // The Doppler gives the speed along the beam, but not across it.
                         var: [noise, 0.0, if radial.is_some() { 200f64.powi(2) } else { 400f64.powi(2) }],
@@ -2465,21 +2539,82 @@ impl Engine {
         if !self.beams[0].array || self.ctl.steer.is_some() || self.mode() == Mode::Pulse || std::mem::take(&mut self.visited) {
             return None;
         }
-        let span = self.ctl.scan.to_radians();
         let mut best: Option<(f64, usize, (f64, f64))> = None;
         for (i, t) in self.tracks.iter().enumerate() {
+            // HPRF measures the range with the FM slope. A wrong range comes again in a second look, so there
+            // the next scan must confirm a new track.
+            if !t.firm() && self.mode() == Mode::Hprf {
+                continue;
+            }
             let wait = if t.firm() || t.asked > t.last { UPDATE } else { -1.0 };
             let late = now - t.last.max(t.asked) - wait;
-            let dt = now - t.last;
-            let l = self.world.look_at(std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt), [0.0; 3]);
-            if late > 0.0 && self.ctl.from_middle(l.az).abs() < span && !self.ctl.past_gimbal(l.az, l.el) && best.is_none_or(|b| late > b.0) {
-                best = Some((late, i, (l.az, l.el)));
+            if late > 0.0 && best.is_none_or(|b| late > b.0) && let Some(b) = self.beam_to(t) {
+                best = Some((late, i, b));
             }
+        }
+        // NCTR: the other beams go to one track until the radar knows its type. A track that is late by
+        // one second gets its beam first.
+        if self.ctl.nctr && !self.quiet {
+            if let Some((id, t0)) = self.job {
+                let i = self.tracks.iter().position(|t| t.id == id);
+                let gone = i.is_none_or(|i| self.tracks[i].kind.is_some() || self.beam_to(&self.tracks[i]).is_none());
+                if gone || now - t0 > TYPE_TIME {
+                    if let Some(i) = i {
+                        self.tracks[i].tried = now;
+                    }
+                    self.job = None;
+                }
+            }
+            if self.job.is_none() {
+                let open = |t: &&Track| t.firm() && t.kind.is_none() && now - t.tried > TYPE_AGAIN && self.beam_to(t).is_some();
+                self.job = self.tracks.iter().filter(open).min_by(|a, b| a.tried.total_cmp(&b.tried)).map(|t| (t.id, now));
+                if self.job.is_some() {
+                    self.ident.stop();
+                }
+            }
+            if let Some((id, _)) = self.job
+                && best.is_none_or(|b| b.0 < 1.0)
+                && let Some(i) = self.tracks.iter().position(|t| t.id == id)
+                && let Some(b) = self.beam_to(&self.tracks[i])
+            {
+                best = Some((f64::MAX, i, b));
+            }
+        } else if !self.ctl.nctr {
+            self.job = None;
         }
         let (_, i, beam) = best?;
         self.tracks[i].asked = now;
+        self.visit_for = Some(self.tracks[i].id);
         self.visited = true;
         Some(beam)
+    }
+
+    /// The direction of a track now, if it is in the scan.
+    fn beam_to(&self, t: &Track) -> Option<(f64, f64)> {
+        let dt = self.world.time - t.last;
+        let l = self.world.look_at(std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt), [0.0; 3]);
+        (self.ctl.from_middle(l.az).abs() < self.ctl.scan.to_radians() && !self.ctl.past_gimbal(l.az, l.el)).then_some((l.az, l.el))
+    }
+
+    /// NCTR in the scan: a beam to a track gave an echo, so the radar measures the engine lines and the
+    /// range profile for the time of that beam.
+    fn type_track(&mut self, dt: f64) {
+        let now = self.world.time;
+        let Some((id, _)) = self.job.filter(|j| self.visit.is_some() && self.visit_for == Some(j.0) && !self.quiet) else { return };
+        let Some(i) = self.tracks.iter().position(|t| t.id == id) else { return };
+        let t = &self.tracks[i];
+        if t.last < now {
+            return;
+        }
+        let far = |x: &Target| (x.pos[0] - t.pos[0]).hypot(x.pos[1] - t.pos[1]);
+        let Some(x) = self.world.targets.iter().min_by(|a, b| far(a).total_cmp(&far(b))).filter(|x| far(x) < 2000.0).cloned() else { return };
+        let l = self.world.look(&x);
+        let air = self.hw.air(self.world.own[2], x.pos[2], l.range);
+        self.ident.step(now, dt, &x, &l, &self.hw, air, true);
+        if let Some(k) = self.ident.id.as_ref().and_then(|d| d.name().map(|n| (n, d.guesses[0].1))) {
+            self.tracks[i].kind = Some(k);
+            self.job = None;
+        }
     }
 
     fn end_bar(&mut self) {
@@ -2966,6 +3101,8 @@ impl Engine {
             el,
             bar: self.bar,
             visit: self.visit.is_some() && self.stt.is_none(),
+            typing: self.job.map(|j| j.0).filter(|_| self.stt.is_none()),
+            shared: self.shares(),
             mode: self.mode(),
             wave: self.last_wave,
             notch: self.notch(az, &self.last_wave),
