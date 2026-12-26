@@ -61,6 +61,7 @@ pub const CONTAINERS: usize = 28;
 pub const TANK: usize = 29;
 pub const SHIP: usize = 30;
 pub const B737: usize = 34;
+pub const CESSNA: usize = 35;
 
 impl Model {
     /// Length and width, metres.
@@ -103,10 +104,10 @@ mod tests {
 
     #[test]
     fn names_and_sizes() {
-        for (i, name) in [(B757, "757"), (B747, "747"), (ATR72, "ATR-72"), (C130, "C-130"), (KC135, "KC-135"), (B52, "B-52"), (F15, "F-15"), (F16, "F-16"), (A10, "A-10"), (UH60, "UH-60"), (TOWER, "tower a"), (HANGAR, "hangar a"), (TERMINAL, "terminal"), (HOUSE, "house a"), (TERRACE, "terrace"), (FLATS, "flats a"), (SHOPS, "shops"), (HOTEL, "hotel"), (OFFICE, "office"), (CONTAINERS, "containers"), (TANK, "tank"), (SHIP, "container ship"), (B737, "737")] {
+        for (i, name) in [(B757, "757"), (B747, "747"), (ATR72, "ATR-72"), (C130, "C-130"), (KC135, "KC-135"), (B52, "B-52"), (F15, "F-15"), (F16, "F-16"), (A10, "A-10"), (UH60, "UH-60"), (TOWER, "tower a"), (HANGAR, "hangar a"), (TERMINAL, "terminal"), (HOUSE, "house a"), (TERRACE, "terrace"), (FLATS, "flats a"), (SHOPS, "shops"), (HOTEL, "hotel"), (OFFICE, "office"), (CONTAINERS, "containers"), (TANK, "tank"), (SHIP, "container ship"), (B737, "737"), (CESSNA, "Cessna")] {
             assert_eq!(ALL[i].name, name);
         }
-        assert_eq!(ALL.len(), B737 + 1);
+        assert_eq!(ALL.len(), CESSNA + 1);
         // The real 747-400 is 70.7 m long and 64.4 m wide, with a tail of 19.4 m.
         let m = &ALL[B747];
         assert!((m.size().0 - 70.7).abs() < 1.5 && (m.size().1 - 64.4).abs() < 1.5 && (m.top - 19.4).abs() < 1.0);

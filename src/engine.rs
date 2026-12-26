@@ -30,6 +30,8 @@ pub struct Controls {
     /// The antenna for a lock, on the same mount. None: the search antenna, with its pencil beam.
     pub track: Option<Antenna>,
     pub scenario: Scenario,
+    /// Civil traffic: airliners on airways, and light aircraft at low altitude.
+    pub traffic: bool,
     /// Range scale, nautical miles.
     pub scale: f64,
     /// Half of the scan width, degrees. 180 is a full rotation.
@@ -120,6 +122,7 @@ impl Default for Controls {
             antenna: Antenna::of(Platform::Airborne),
             track: None,
             scenario: Scenario::Pair,
+            traffic: false,
             scale: 80.0,
             scan: 60.0,
             centre: 0.0,
@@ -393,6 +396,15 @@ pub struct Truth {
     pub id: u32,
     pub look: Look,
     pub clutter_rel: f64,
+    /// The type of a civil aircraft.
+    pub civil: Option<&'static str>,
+}
+
+impl Truth {
+    /// Name for the hints: `T4`, or `747 9` for a civil aircraft.
+    pub fn name(&self) -> String {
+        self.civil.map_or_else(|| format!("T{}", self.id), |c| format!("{c} {}", self.id))
+    }
 }
 
 /// All that the window needs.
@@ -426,6 +438,8 @@ pub struct View {
     pub wf_span: f64,
     pub own: [f64; 3],
     pub own_vel: [f64; 3],
+    /// Both ends of each airway near the radar, metres east and north.
+    pub airways: Vec<[(f64, f64); 2]>,
     /// Dish axes: azimuth and elevation.
     pub dish: (Axis, Axis),
     /// True pointing error on the locked target, degrees, for the last seconds.
@@ -873,7 +887,8 @@ impl Engine {
             Cmd::Turn(turn) => {
                 let id = self.stt.and_then(|s| self.nearest(&s)).map(|t| t.id);
                 for t in &mut self.world.targets {
-                    if id.is_none_or(|i| i == t.id) {
+                    // Civil aircraft stay on their routes.
+                    if t.leg.is_none() && id.is_none_or(|i| i == t.id) {
                         t.turn = turn;
                         t.cycle = 0.0;
                     }
@@ -883,7 +898,7 @@ impl Engine {
                 let az = (f64::from(self.rng.f32()) - 0.5) * 1.4;
                 let r = (15.0 + 40.0 * f64::from(self.rng.f32())) * NM;
                 let alt = (3.0 + 30.0 * f64::from(self.rng.f32())) * 304.8;
-                let kind = (self.rng.u64() % ident::TYPES.len() as u64) as usize;
+                let kind = (self.rng.u64() % ident::HIGH as u64) as usize;
                 self.world.spawn(r, az, alt, ident::TYPES[kind].speed * KT, Turn::Hot, 0.0, kind);
             }
             Cmd::Spawn(alt, distance, kind, turn) => {
@@ -1335,6 +1350,7 @@ impl Engine {
 
     /// Run one CPI.
     pub fn step(&mut self) {
+        self.world.traffic = self.ctl.traffic;
         if self.ctl.mapping() {
             return self.map_ground();
         }
@@ -2524,7 +2540,7 @@ impl Engine {
                 .iter()
                 .map(|t| {
                     let look = self.world.look(t);
-                    Truth { id: t.id, look, clutter_rel: look.closure - vm }
+                    Truth { id: t.id, look, clutter_rel: look.closure - vm, civil: t.leg.map(|_| ident::TYPES[t.kind].name) }
                 })
                 .collect(),
             stt: self.stt,
@@ -2538,6 +2554,7 @@ impl Engine {
             wf_span: if self.ctl.mapping() { self.sar.span } else { span(self.mode(), self.ctl.scale, self.hw.lambda) },
             own: self.world.own,
             own_vel: [0.0, self.world.own_speed, 0.0],
+            airways: self.world.airways(),
             dish: self.dish,
             errors: self.errors.iter().copied().collect(),
         }

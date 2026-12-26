@@ -1,4 +1,5 @@
 //! DecRADAR: a radar search and track simulator that computes I/Q samples.
+pub mod airways;
 pub mod audio;
 pub mod clutter;
 pub mod dish3d;

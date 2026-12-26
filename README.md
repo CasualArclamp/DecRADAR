@@ -21,6 +21,7 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 - It shows a B-scope, a range-Doppler map, a map or height display, and a waterfall.
 - It detects targets with an FFT and CFAR, and it resolves range and velocity ambiguities.
 - It tracks while it scans, and it can lock one target.
+- Civil aircraft always fly: airliners on airways, and Cessnas at low altitude.
 - In a lock, it finds the type of the aircraft (NCTR) and makes an ISAR image of it in a turn.
 - You select the antennas at the start: frequency, diameter and type. They set the beam, the gain and
   the inertia. Search and track can use different antennas.
