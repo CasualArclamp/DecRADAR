@@ -8,7 +8,8 @@ mod ident;
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
 use crate::ident::TYPES;
-use crate::engine::{Box2, Cmd, Controls, GIMBAL, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
+use crate::engine::{Box2, Cmd, Controls, RdMap, VIDEO_AZ, VIDEO_R, View, WfRow, accuracy, hprf_span};
+use crate::radars::{RADARS, Radar};
 use crate::sim::{Mix, Shared};
 use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
@@ -141,6 +142,9 @@ pub const DISHES: [(&str, Platform, Band, f64); 7] = [
     ("Long range", Platform::Ground, Band::S, 6.0),
     ("Nose antenna", Platform::Airborne, Band::X, 0.65),
 ];
+
+/// All cards of the start screen: the dishes, and the real radars.
+const CARDS: usize = DISHES.len() + RADARS.len();
 
 /// A picture that is drawn 1:1 with the physical pixels.
 #[derive(Default)]
@@ -291,6 +295,15 @@ fn tag(ui: &mut Ui, text: &str) {
 }
 
 /// A row of choices with a muted label.
+/// The modes of a real radar, for its card.
+fn modes(r: &Radar) -> String {
+    let mut s: Vec<_> = r.modes.iter().map(|m| m.name().trim_start_matches("PD ")).collect();
+    if r.maps {
+        s.push("SAR");
+    }
+    s.join(", ")
+}
+
 fn choice<T: PartialEq + Copy>(ui: &mut Ui, label: &str, v: &mut T, list: &[(T, &str)]) {
     ui.horizontal(|ui| {
         if !label.is_empty() {
@@ -499,7 +512,7 @@ impl App {
             edit_track: false,
             cursor: None,
             owed_move: (0.0, 0.0),
-            dish_pics: (0..DISHES.len() + 2).map(|_| Default::default()).collect(),
+            dish_pics: (0..CARDS + 2).map(|_| Default::default()).collect(),
             tab: opt.tab,
             map_side: !opt.height,
             id_side: !opt.height,
@@ -581,6 +594,10 @@ impl App {
             let nm = 48.0 * World::near(p, Hardware::new(p, &a.usual(), false).reach());
             self.c.scale = self.u.scale(if nm < 20.0 { 20.0 } else if nm < 40.0 { 40.0 } else { 80.0 });
         }
+        // Another antenna is not the real radar, but its power can change.
+        if a.usual() != self.c.antenna.usual() || p != self.c.platform {
+            self.c.radar = None;
+        }
         let before = if self.c.platform == p { self.c.mass_size() } else { 0.0 };
         if self.c.platform != p {
             self.c.track = None;
@@ -588,6 +605,28 @@ impl App {
         self.c.platform = p;
         self.c.antenna = a;
         self.set_drive(before);
+        self.c = self.c.fit();
+    }
+
+    /// Use the real radar of a fighter: its antenna, its limits and only its modes.
+    fn set_radar(&mut self, i: usize) {
+        self.set_antenna(Platform::Airborne, RADARS[i].antenna());
+        self.c.track = None;
+        self.edit_track = false;
+        self.c.radar = Some(i);
+        self.c = self.c.fit();
+    }
+
+    /// The switch for a modern processor. It shows only with a real radar that does not have all modes.
+    fn modern_switch(&mut self, ui: &mut Ui) {
+        let Some(r) = self.c.radar.map(|i| &RADARS[i]) else { return };
+        if !r.maps {
+            ui.horizontal(|ui| {
+                tag(ui, "DSP");
+                choice(ui, "", &mut self.c.modern, &[(false, "Original"), (true, "Modern")]);
+            });
+            self.c = self.c.fit();
+        }
     }
 
     /// Band, diameter and feed.
@@ -608,6 +647,9 @@ impl App {
         }
         let old = self.edited();
         let mut a = old;
+        // A real radar keeps its own antenna. Only the power can change.
+        let own = self.c.radar.is_none() || self.edit_track;
+        if own {
         choice(ui, "Band", &mut a.band, &Band::ALL);
         let [lo, usual, hi] = a.band.ghz();
         if a.band != old.band {
@@ -618,6 +660,12 @@ impl App {
         a = a.fit(p);
         let (lo, hi) = a.limits(p);
         slide(ui, "Diameter", &mut a.size, lo..=hi, 0.05, " m");
+        } else {
+            ui.horizontal(|ui| {
+                tag(ui, "");
+                ui.label(RichText::new(format!("{} · {:.1} GHz · {:.2} m", a.kind.name(), a.ghz, a.size)).color(MUTED).small());
+            });
+        }
         let usual = a.usual_w(p);
         ui.horizontal(|ui| {
             tag(ui, "TX power");
@@ -627,7 +675,7 @@ impl App {
             if ui.add(s).on_hover_text("Peak power of the transmitter. 16 times the power doubles the range.").changed() {
                 a.power = w / usual;
             }
-            if self.select && a.power != 1.0 && ui.small_button("usual").clicked() {
+            if self.select && own && a.power != 1.0 && ui.small_button("usual").clicked() {
                 a.power = 1.0;
             }
         });
@@ -636,7 +684,7 @@ impl App {
                 tag(ui, "");
                 let far = self.u.far(Hardware::new(p, &a, self.edit_track).reach());
                 ui.label(RichText::new(format!("5 m² target to {far:.0} {}", self.u.dist)).color(MUTED).small());
-                if a.power != 1.0 && ui.small_button("usual").clicked() {
+                if own && a.power != 1.0 && ui.small_button("usual").clicked() {
                     a.power = 1.0;
                 }
             });
@@ -656,30 +704,46 @@ impl App {
         ui.add_space(4.0);
         ui.label(RichText::new(if self.edit_track { "SELECT THE TRACK ANTENNA" } else { "SELECT THE SEARCH ANTENNA" }).color(AMBER).strong().size(14.0));
         ui.add_space(4.0);
-        let (gap, n) = (6.0, DISHES.len() as f32);
-        let (row, _) = ui.allocate_exact_size(vec2(full.width(), (full.height() * 0.36).clamp(190.0, 330.0)), Sense::hover());
-        let w = (row.width() - gap * (n - 1.0)) / n;
+        let gap = 6.0;
+        let (row, _) = ui.allocate_exact_size(vec2(full.width(), (full.height() * 0.42).clamp(250.0, 420.0)), Sense::hover());
+        // The first row has the ground dishes, and the second row has the airborne antennas.
+        let ground = DISHES.len() - 1;
+        let tall = (row.height() - gap) / 2.0;
+        let real = RADARS.iter().map(|r| (r.plane, Platform::Airborne, r.antenna()));
         let mut go = false;
-        for (i, (name, p, band, size)) in DISHES.into_iter().enumerate() {
-            let r = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+        for (i, (name, p, a)) in DISHES.into_iter().map(|(n, p, b, s)| (n, p, Antenna::new(p, b, s))).chain(real).enumerate() {
+            let radar = i.checked_sub(DISHES.len());
+            let (band, size) = (a.band, a.size);
+            let (line, k, n) = if i < ground { (0.0, i, ground) } else { (1.0, i - ground, CARDS - ground) };
+            let w = (row.width() - gap * (n as f32 - 1.0)) / n as f32;
+            let r = Rect::from_min_size(row.min + vec2(k as f32 * (w + gap), line * (tall + gap)), vec2(w, tall));
             let resp = ui.interact(r, ui.id().with(("dish", i)), Sense::click());
             let is = |a: Antenna| p == self.c.platform && band == a.band && (size - a.size).abs() < 1e-6;
+            let is = |a: Antenna| is(a) && self.c.radar == radar;
             let (src, trk) = (is(self.c.antenna), self.c.track.is_some_and(is));
             let on = if self.edit_track { trk } else { src };
             ui.painter().rect_filled(r, 2.0, SCOPE);
             let pose = Pose { az: 2.2, el: if p == Platform::Ground { 0.62 } else { 0.1 }, mast: size > 1.5, plate: p == Platform::Airborne, kind: Kind::Dish };
-            let pose = if pose.plate { Pose { az: -0.5, ..pose } } else { pose };
+            let pose = if pose.plate { Pose { az: -0.5, kind: a.kind, ..pose } } else { pose };
             self.draw_dish(ui, i, Rect::from_min_max(r.min + vec2(3.0, 3.0), r.max - vec2(3.0, 44.0)), pose, if pose.plate { 1.0 } else { (6.0 / size as f32).powf(0.15) });
             let edge = if on { TRACE } else if resp.hovered() { MUTED } else { BORDER };
             ui.painter().rect_stroke(r, 2.0, Stroke::new(if on { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
             ui.painter().text(pos2(r.center().x, r.max.y - 30.0), Align2::CENTER_CENTER, name, font(13.0), Color32::WHITE);
-            ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, format!("{} · {size} m", band.name()), font(11.0), MUTED);
+            let text = match radar {
+                Some(k) => format!("{} · {}", RADARS[k].name, modes(&RADARS[k])),
+                None => format!("{} · {size} m", band.name()),
+            };
+            ui.painter().text(pos2(r.center().x, r.max.y - 13.0), Align2::CENTER_CENTER, text, font(11.0), MUTED);
             for (mark, show, y) in [("SRC", src, 6.0), ("TRK", trk, 21.0)] {
                 if show {
                     ui.painter().text(r.min + vec2(8.0, y), Align2::LEFT_TOP, mark, font(12.0), if mark == "SRC" { TRACE } else { OK });
                 }
             }
-            if resp.clicked() || resp.double_clicked() {
+            if let Some(k) = radar {
+                if resp.clicked() || resp.double_clicked() {
+                    self.set_radar(k);
+                }
+            } else if resp.clicked() || resp.double_clicked() {
                 let a = Antenna { feed: self.c.antenna.feed, power: self.c.antenna.power, ..Antenna::new(p, band, size) };
                 // The two antennas are on one mount: the track antenna goes on the same platform.
                 if self.edit_track && p == self.c.platform { self.set_track(Some(a)) } else { self.set_antenna(p, a) }
@@ -692,8 +756,12 @@ impl App {
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(rest.min, pos2(mid - 8.0, rest.max.y))));
         let ui2 = &mut left;
         ui2.spacing_mut().slider_width = 220.0;
-        heading(ui2, "BUILD YOUR OWN");
+        heading(ui2, if self.c.radar.is_some() { "REAL RADAR" } else { "BUILD YOUR OWN" });
+        if self.c.radar.is_some() && ui2.button("Build your own").clicked() {
+            self.set_antenna(Platform::Airborne, Antenna::of(Platform::Airborne));
+        }
         self.builder(ui2);
+        self.modern_switch(ui2);
         heading(ui2, "RESULT");
         let [hw, hw2] = self.c.beams();
         let line = |ui: &mut Ui, name: &str, v: String, unit: &str| {
@@ -725,7 +793,7 @@ impl App {
         } else {
             Pose { az: (2.2 + t * 0.35).rem_euclid(std::f32::consts::TAU), el: 0.55 + 0.35 * (t * 0.5).sin(), mast: a.size > 1.5, plate, kind: a.kind }
         };
-        self.draw_dish(ui, DISHES.len(), r.shrink(4.0), pose, 1.0);
+        self.draw_dish(ui, CARDS, r.shrink(4.0), pose, 1.0);
         ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, LINE), StrokeKind::Inside);
         ui.painter().text(r.min + vec2(8.0, 6.0), Align2::LEFT_TOP, format!("{} · {} · {:.2} GHz · {:.2} m · {:.2}°", if self.edit_track { "TRK" } else { "SRC" }, a.kind.name(), a.ghz, a.size, a.beam()), font(12.0), TEXT);
         if go {
@@ -748,7 +816,7 @@ impl App {
         let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
         let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: a.size > 1.5, plate: !ground, kind: a.kind };
         let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
-        self.draw_dish(ui, DISHES.len() + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
+        self.draw_dish(ui, CARDS + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
         let p = ui.painter();
         p.text(rect.min + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{} · {:.1} GHz · {:.2} m", if narrow { "TRK" } else { "SRC" }, a.ghz, a.size), font(11.0), MUTED);
         p.text(pos2(rect.min.x + 6.0, rect.max.y - 4.0), Align2::LEFT_BOTTOM, format!("az {:+.2}°", crate::dsp::wrap(az).to_degrees()), font(11.0), Color32::WHITE);
@@ -786,6 +854,9 @@ impl App {
 
     /// Select a mode by hand. In a lock, this stops Auto PRF.
     fn set_mode(&mut self, m: Mode) {
+        if !self.c.allows(m) {
+            return;
+        }
         self.c.sar.on = false;
         self.c.mode = m;
         if self.view.as_ref().is_some_and(|v| v.stt.is_some()) {
@@ -839,8 +910,9 @@ impl App {
             heading(ui, "SCAN");
             self.mode_state(ui);
             choice(ui, &format!("Scale {}", self.u.dist), &mut self.c.scale, &self.u.scales());
-            let widest = if self.c.platform == Platform::Airborne { (GIMBAL, "±100°") } else { (180.0, "360°") };
-            choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (60.0, "±60°"), widest]);
+            let widest = format!("±{}°", self.c.gimbal());
+            let widest = if self.c.platform == Platform::Airborne { (self.c.gimbal(), widest.as_str()) } else { (180.0, "360°") };
+            choice(ui, "Scan", &mut self.c.scan, &[(20.0, "±20°"), (if widest.0 > 60.0 { 60.0 } else { 40.0 }, if widest.0 > 60.0 { "±60°" } else { "±40°" }), widest]);
             let mut manual = self.c.steer.is_some();
             choice(ui, "Steering", &mut manual, &[(false, "Scan"), (true, "Manual")]);
             if manual != self.c.steer.is_some() {
@@ -887,6 +959,28 @@ impl App {
         if p != self.c.platform {
             self.c.sar.on = false;
             self.set_antenna(p, Antenna::of(p));
+        }
+        if p == Platform::Airborne {
+            let mut r = self.c.radar;
+            let mut list = vec![(None, "Own")];
+            list.extend(RADARS.iter().enumerate().map(|(i, r)| (Some(i), r.short)));
+            choice(ui, "Radar", &mut r, &list);
+            if r != self.c.radar {
+                match r {
+                    Some(i) => self.set_radar(i),
+                    None => {
+                        self.set_antenna(p, Antenna::of(p));
+                        self.c.modern = false;
+                    }
+                }
+            }
+            if let Some(i) = self.c.radar {
+                ui.horizontal(|ui| {
+                    tag(ui, "");
+                    ui.label(RichText::new(format!("{} · {}", RADARS[i].name, modes(&RADARS[i]))).color(MUTED).small());
+                });
+            }
+            self.modern_switch(ui);
         }
         self.builder(ui);
     }
@@ -1026,25 +1120,46 @@ impl App {
                 let t = RichText::new(name).color(if on { Color32::WHITE } else { TEXT });
                 ui.add_sized([w, 24.0], egui::Button::new(t).fill(if on { SELECT } else { BG })).on_hover_text(tip).clicked()
             };
+            // The button of a mode that the real radar does not have.
+            let none = self.c.radar.map(|i| format!("The {} does not have this mode. Modern DSP adds it", RADARS[i].name)).unwrap_or_default();
+            let missing = |ui: &mut Ui, name: &str, w: f32| {
+                let t = RichText::new(name).color(LINE);
+                ui.add_sized([w, 24.0], egui::Button::new(t).fill(BAR).sense(Sense::hover())).on_hover_text(&none);
+            };
             ui.add_space(10.0);
             let sar = self.c.mapping();
             for (i, (m, name)) in [(Mode::Pulse, "Pulse"), (Mode::Hprf, "HPRF"), (Mode::Mprf, "MPRF"), (Mode::Lprf, "LPRF")].into_iter().enumerate() {
-                if button(ui, name, !sar && self.shown() == m, 58.0, &format!("{} (key {})", m.name(), i + 1)) {
+                if !self.c.allows(m) {
+                    missing(ui, name, 58.0);
+                } else if button(ui, name, !sar && self.shown() == m, 58.0, &format!("{} (key {})", m.name(), i + 1)) {
                     self.set_mode(m);
                 }
             }
-            if button(ui, "SAR", sar, 58.0, "Map the ground with a synthetic aperture, airborne radar (key 5)") {
+            if !self.c.maps() {
+                missing(ui, "SAR", 58.0);
+            } else if button(ui, "SAR", sar, 58.0, "Map the ground with a synthetic aperture, airborne radar (key 5)") {
                 self.set_sar();
             }
             ui.add_space(10.0);
             if !sar {
                 if self.c.mode == Mode::Pulse {
-                    if button(ui, "MTI", self.c.mti, 74.0, "Moving target indicator: subtract the last scan from the B-scope (I)") {
+                    if !self.c.digital() {
+                        missing(ui, "MTI", 74.0);
+                    } else if button(ui, "MTI", self.c.mti, 74.0, "Moving target indicator: subtract the last scan from the B-scope (I)") {
                         self.c.mti = !self.c.mti;
                     }
+                } else if !self.c.can_change_prf() {
+                    missing(ui, "Auto PRF", 74.0);
                 } else if button(ui, "Auto PRF", self.c.auto_prf, 74.0, "After the lock, the radar selects HPRF, MPRF or LPRF for the target (P)") {
                     self.c.auto_prf = !self.c.auto_prf;
                 }
+            }
+            if let Some(r) = self.c.radar.map(|i| &RADARS[i]) {
+                if !r.maps && button(ui, "Modern DSP", self.c.modern, 84.0, "Put a modern digital processor behind the old antenna: all modes, and SAR") {
+                    self.c.modern = !self.c.modern;
+                    self.c = self.c.fit();
+                }
+                ui.label(RichText::new(format!("{} · {}", r.plane, r.name)).color(MUTED));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if button(ui, "Keys", self.help, 46.0, "Show the keys and the mouse actions (F1)") {
@@ -1079,10 +1194,14 @@ impl App {
 
     /// Change to the ground map. Only the airborne radar has it.
     fn set_sar(&mut self) {
+        if !self.c.maps() {
+            return;
+        }
         if self.c.platform == Platform::Ground {
             self.set_antenna(Platform::Airborne, Antenna::of(Platform::Airborne));
         }
         self.c.sar.on = true;
+        self.c = self.c.fit();
     }
 
     fn keys_window(&mut self, ctx: &egui::Context) {
@@ -1212,6 +1331,7 @@ impl App {
         if self.c.mapping() {
             if self.c.sar.kind == crate::sar::Type::Spot {
                 (self.c.sar.kind, self.c.sar.spot, self.c.sar.res) = (crate::sar::Type::Strip, None, 3.0);
+                self.c = self.c.fit();
             }
         } else {
             self.send(Cmd::Unlock);
@@ -1280,7 +1400,7 @@ impl App {
                 item(format!("{:5.1}", u.far(s.range)), u.dist, 20.0);
                 item(format!("{:+5.0}", s.closure / KT * u.far), &format!("{} closure", u.speed), 20.0);
                 item(format!("{:4.1}", s.snr_db), "dB SNR", 20.0);
-                if let Some(n) = v.id.as_ref().and_then(|i| i.name()) {
+                if let Some(n) = v.id.as_ref().filter(|_| self.c.digital()).and_then(|i| i.name()) {
                     item(n.into(), "type", 20.0);
                 }
             }
@@ -1301,10 +1421,10 @@ impl App {
         if v.stt.is_some() || spot {
             let place = Rect::from_min_max(pos2(right - 70.0, rect.min.y + 14.0), pos2(right, rect.max.y - 14.0));
             right = place.min.x - 14.0;
-            let b = egui::Button::new(RichText::new(if spot { "Strip" } else { "Unlock" }).color(Color32::WHITE)).fill(SELECT);
+            let b = egui::Button::new(RichText::new(if !spot { "Unlock" } else if self.c.sar.gimbal < 90.0 { "Release" } else { "Strip" }).color(Color32::WHITE)).fill(SELECT);
             // A child, so that the button does not move the displays below.
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
-            if child.put(place, b).on_hover_text(if spot { "Back to the strip map (Esc)" } else { "Release the lock and scan again (Esc)" }).clicked() {
+            if child.put(place, b).on_hover_text(if spot { "End the image of this place (Esc)" } else { "Release the lock and scan again (Esc)" }).clicked() {
                 release = true;
             }
         }
@@ -1763,7 +1883,7 @@ impl App {
             (d, b) = take(b, 6.0 * y, 0.5);
             c.sar.range = (c.sar.range + d).clamp(5.0, 40.0);
             if c.sar.kind.patch() {
-                let (d, limit) = (take(a, 20.0 * x, 1.0), c.sar.kind.aim_limit());
+                let (d, limit) = (take(a, 20.0 * x, 1.0), c.sar.kind.aim_limit(c.sar.gimbal));
                 a = d.1;
                 c.sar.aim = (c.sar.aim + d.0).clamp(-limit, limit);
             }
@@ -1920,10 +2040,10 @@ impl App {
             self.truth = !self.truth;
         }
         if hit(Key::I) {
-            self.c.mti = !self.c.mti;
+            self.c.mti = !self.c.mti && self.c.digital();
         }
         if hit(Key::P) {
-            self.c.auto_prf = !self.c.auto_prf;
+            self.c.auto_prf = !self.c.auto_prf && self.c.can_change_prf();
         }
         if hit(Key::S) && !self.c.mapping() {
             self.set_steer(self.c.steer.is_none());

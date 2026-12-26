@@ -218,6 +218,41 @@ impl Canvas {
     }
 }
 
+/// The feed in front of a reflector, or the second reflector.
+fn feed(c: &mut Canvas, dish: &M, kind: Kind) {
+    match kind {
+        Kind::Dish => {
+            c.block(dish, [0.22, -0.84, 0.14], [0.46, -0.72, 0.26], BLACK);
+            // The feed: a flange, a thin white tube, a ribbed collar and a round cup.
+            c.rod(dish, 0.11, 0.0, 0.03, STEEL);
+            for i in 0..4 {
+                let t = TAU * (i as f32 + 0.5) / 4.0;
+                c.bar(at(dish, [0.05 * t.cos(), 0.05 * t.sin(), 0.05]), at(dish, [0.15 * t.cos(), 0.15 * t.sin(), 0.025]), 0.018, STEEL);
+            }
+            c.rod(dish, 0.048, 0.0, 0.62, WHITE);
+            let mut collar = vec![[0.048, 0.52]];
+            for i in 0..5 {
+                let z = 0.52 + i as f32 * 0.032;
+                collar.extend([[0.092, z], [0.092, z + 0.018], [0.066, z + 0.020], [0.066, z + 0.030]]);
+            }
+            c.spin(dish, &collar, 28, |_| STEEL);
+            c.spin(dish, &[[0.066, 0.67], [0.11, 0.71], [0.17, 0.75], [0.17, 0.82], [0.135, 0.825]], 36, |_| WHITE);
+            c.spin(dish, &[[0.135, 0.825], [0.12, 0.80], [0.06, 0.785], [0.0, 0.78]], 36, |_| LENS);
+        }
+        Kind::Cassegrain => {
+            // A short feed, and a second reflector on three legs.
+            c.rod(dish, 0.11, 0.0, 0.03, STEEL);
+            c.spin(dish, &[[0.05, 0.0], [0.07, 0.26], [0.10, 0.30], [0.0, 0.29]], 28, |_| WHITE);
+            for i in 0..3 {
+                let t = TAU * (i as f32 + 0.25) / 3.0;
+                c.bar(at(dish, [0.72 * t.cos(), 0.72 * t.sin(), 0.14]), at(dish, [0.17 * t.cos(), 0.17 * t.sin(), 0.70]), 0.018, STEEL);
+            }
+            c.spin(dish, &[[0.0, 0.64], [0.10, 0.66], [0.21, 0.71], [0.21, 0.74], [0.0, 0.75]], 40, |_| WHITE);
+        }
+        Kind::Flat => {}
+    }
+}
+
 /// The picture, in RGB. See `part`. Large pictures use some threads, one for each part.
 pub fn render(w: usize, h: usize, back: [u8; 3], pose: Pose, size: f32) -> Vec<[u8; 3]> {
     let n = (w * h / 60_000 + 1).min(6);
@@ -278,8 +313,13 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
     };
 
     if pose.plate {
-        // A slotted plate on two gimbals.
-        c.slots(&dish);
+        // A slotted plate or a small reflector on two gimbals.
+        if pose.kind == Kind::Flat {
+            c.slots(&dish);
+        } else {
+            c.reflector(&dish, 0.27);
+            feed(&mut c, &dish, pose.kind);
+        }
         c.rod(&dish, 0.35, -0.25, 0.0, CASE);
         c.bar(at(&yoke, [-0.45, -0.05, 0.0]), at(&yoke, [0.45, -0.05, 0.0]), 0.09, STEEL);
         c.block(&world, [-0.30, 0.45, -0.30], [0.30, 1.0, 0.30], BLACK);
@@ -299,37 +339,7 @@ fn part(w: usize, h: usize, rows: std::ops::Range<usize>, back: [u8; 3], pose: P
             let m: M = [side, dish[2], out, at(&dish, [1.02 * t.cos(), 1.02 * t.sin(), DEPTH - 0.05])];
             c.rod(&m, 0.016, 0.0, 0.02, BLACK);
         }
-        match pose.kind {
-            Kind::Dish => {
-                c.block(&dish, [0.22, -0.84, 0.14], [0.46, -0.72, 0.26], BLACK);
-                // The feed: a flange, a thin white tube, a ribbed collar and a round cup.
-                c.rod(&dish, 0.11, 0.0, 0.03, STEEL);
-                for i in 0..4 {
-                    let t = TAU * (i as f32 + 0.5) / 4.0;
-                    c.bar(at(&dish, [0.05 * t.cos(), 0.05 * t.sin(), 0.05]), at(&dish, [0.15 * t.cos(), 0.15 * t.sin(), 0.025]), 0.018, STEEL);
-                }
-                c.rod(&dish, 0.048, 0.0, 0.62, WHITE);
-                let mut collar = vec![[0.048, 0.52]];
-                for i in 0..5 {
-                    let z = 0.52 + i as f32 * 0.032;
-                    collar.extend([[0.092, z], [0.092, z + 0.018], [0.066, z + 0.020], [0.066, z + 0.030]]);
-                }
-                c.spin(&dish, &collar, 28, |_| STEEL);
-                c.spin(&dish, &[[0.066, 0.67], [0.11, 0.71], [0.17, 0.75], [0.17, 0.82], [0.135, 0.825]], 36, |_| WHITE);
-                c.spin(&dish, &[[0.135, 0.825], [0.12, 0.80], [0.06, 0.785], [0.0, 0.78]], 36, |_| LENS);
-            }
-            Kind::Cassegrain => {
-                // A short feed, and a second reflector on three legs.
-                c.rod(&dish, 0.11, 0.0, 0.03, STEEL);
-                c.spin(&dish, &[[0.05, 0.0], [0.07, 0.26], [0.10, 0.30], [0.0, 0.29]], 28, |_| WHITE);
-                for i in 0..3 {
-                    let t = TAU * (i as f32 + 0.25) / 3.0;
-                    c.bar(at(&dish, [0.72 * t.cos(), 0.72 * t.sin(), 0.14]), at(&dish, [0.17 * t.cos(), 0.17 * t.sin(), 0.70]), 0.018, STEEL);
-                }
-                c.spin(&dish, &[[0.0, 0.64], [0.10, 0.66], [0.21, 0.71], [0.21, 0.74], [0.0, 0.75]], 40, |_| WHITE);
-            }
-            Kind::Flat => {}
-        }
+        feed(&mut c, &dish, pose.kind);
 
         // The drive unit behind the reflector tilts with it; the two arms only turn.
         c.rod(&dish, 0.24, -0.10, 0.02, STEEL);

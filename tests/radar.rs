@@ -1480,3 +1480,56 @@ fn lprf_has_no_notch_where_there_is_no_ground() {
     let far = |v: &decradar::engine::View| v.notch_gates.iter().map(|g| g.1 - g.0).sum::<usize>() as f64 / v.wave.gates as f64;
     assert!(far(&e.view(0.0)) > 0.6);
 }
+
+/// A real radar has only its own modes and its own scan limit. A modern processor adds the other modes.
+#[test]
+fn real_radars_have_only_their_modes() {
+    use decradar::radars::RADARS;
+    let c = |id: &str, mode, modern| {
+        let i = RADARS.iter().position(|r| r.id == id).unwrap();
+        let mut c = Controls { mode, radar: Some(i), modern, antenna: RADARS[i].antenna(), auto_prf: true, mti: true, scan: 180.0, ..Controls::default() };
+        c.sar.on = true;
+        c.fit()
+    };
+    let f4 = c("f4", Mode::Mprf, false);
+    assert!(f4.mode == Mode::Pulse && !f4.auto_prf && !f4.mti && !f4.mapping() && f4.scan == 60.0 && !f4.digital());
+    let f14 = c("f14", Mode::Lprf, false);
+    assert!(f14.mode == Mode::Hprf && !f14.auto_prf && !f14.mapping() && f14.allows(Mode::Pulse) && !f14.allows(Mode::Mprf));
+    let f15 = c("f15", Mode::Pulse, false);
+    assert!(f15.mode == Mode::Mprf && f15.auto_prf && !f15.mapping());
+    let eu = c("typhoon", Mode::Lprf, false);
+    assert!(eu.mode == Mode::Lprf && eu.mapping() && eu.scan == 100.0);
+    let new = c("f4", Mode::Mprf, true);
+    assert!(new.mode == Mode::Mprf && new.auto_prf && new.mti && new.mapping() && new.scan == 60.0);
+    // The antenna of the Phantom cannot look to the side, so it makes no strip map.
+    assert!(new.sar.kind == decradar::sar::Type::Spot && new.past_gimbal(1.1, 0.0));
+}
+
+/// Each real radar finds and locks a target in each of its modes.
+#[test]
+fn real_radars_lock_a_target() {
+    use decradar::radars::RADARS;
+    std::thread::scope(|t| {
+        for (i, r) in RADARS.iter().enumerate() {
+            for &mode in r.modes {
+                t.spawn(move || {
+                    let c = Controls { mode, radar: Some(i), antenna: r.antenna(), clutter: true, ..Controls::default() };
+                    let hw = c.beams()[0];
+                    let mut e = Engine::new(c, 3);
+                    e.command(Cmd::Spawn(26_000.0 * 0.3048, 22.0 * 1852.0, 2, Turn::Hot));
+                    let (mut held, mut n) = (0, 0);
+                    while e.world.time < 45.0 {
+                        e.step();
+                        if e.stt.is_none() && e.world.time > 14.0 && n < 3 && e.world.time > 14.0 + 6.0 * f64::from(n) {
+                            e.command(Cmd::LockBest);
+                            n += 1;
+                        }
+                        held += i32::from(e.world.time > 35.0 && e.stt.is_some_and(|s| s.coast < 0.5));
+                    }
+                    println!("{} {}: beam {:.2} deg, reach {:.0} nm, {:.0} kW, lock {}", r.name, mode.name(), hw.bw_az.to_degrees(), hw.reach() / 1852.0, hw.peak_w / 1e3, held > 0);
+                    assert!(held > 0, "{} {}", r.name, mode.name());
+                });
+            }
+        }
+    });
+}

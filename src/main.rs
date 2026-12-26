@@ -4,6 +4,7 @@
 
 use decradar::engine::{Cmd, Engine};
 use decradar::gui::{self, Options, Tab};
+use decradar::radars::RADARS;
 use decradar::sar::Type;
 use decradar::sound::Synth;
 use decradar::wave::Mode;
@@ -22,6 +23,8 @@ Options:
   --band B           L, S, C, X, Ku or Ka
   --freq GHZ         carrier frequency in the band
   --dish N           antenna diameter in metres
+  --radar T          f4 | f14 | f15 | typhoon: a real radar with only its own modes
+  --modern           a modern processor for that radar: all modes, and SAR
   --type T           dish | cassegrain | flat
   --track B,N        own antenna for the lock: band and diameter in metres
   --power N          peak transmit power in kW
@@ -122,6 +125,11 @@ fn parse() -> Result<Args, String> {
                 let b = Band::ALL.iter().find(|x| x.1.eq_ignore_ascii_case(b)).ok_or(format!("unknown band '{b}'"))?.0;
                 track = Some((b, num::<f64>(n.into())?));
             }
+            "--radar" => {
+                let v = val()?;
+                c.radar = Some(RADARS.iter().position(|r| r.id == v).ok_or(format!("unknown radar '{v}'"))?);
+            }
+            "--modern" => c.modern = true,
             "--power" => power = Some(num::<f64>(val()?)? * 1e3),
             "--dish" => size = Some(num::<f64>(val()?)?),
             "--feed" => {
@@ -232,9 +240,13 @@ fn parse() -> Result<Args, String> {
     let new = Antenna::new(c.platform, band.unwrap_or(base.band), size.unwrap_or(base.size));
     let part = power.map_or(1.0, |w| w / new.usual_w(c.platform));
     c.antenna = Antenna { power: part, ghz: ghz.unwrap_or(new.ghz), kind: kind.unwrap_or(new.kind), feed: feed.unwrap_or(new.feed), ..new }.fit(c.platform);
+    if let Some(r) = c.radar.filter(|_| c.platform == Platform::Airborne) {
+        c.antenna = RADARS[r].antenna();
+    }
     c.track = track.map(|(b, n)| Antenna::new(c.platform, b, n).fit(c.platform));
     c.drive = Drive::of(c.mass_size());
     c.scan = scan.unwrap_or(c.antenna.scan(c.platform));
+    *c = c.fit();
     a.opt.select = select || !any;
     Ok(a)
 }

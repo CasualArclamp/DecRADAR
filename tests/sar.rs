@@ -511,3 +511,31 @@ fn gmti_focuses_the_strip_on_land() {
     let (good, all) = strip_movers(Setup::default(), 39.0);
     assert!(all >= 8 && good * 4 >= all * 3);
 }
+
+/// The antenna of the Phantom turns to 60 degrees only. With a modern processor it makes a spotlight
+/// image in front of the aircraft, and no image of a place outside this limit.
+#[test]
+fn an_old_antenna_makes_a_spotlight_image() {
+    use decradar::radars::RADARS;
+    let set = Setup { on: true, kind: Type::Spot, res: 1.0, gimbal: RADARS[0].gimbal, ..Setup::default() };
+    let hw = Hardware::new(Platform::Airborne, &RADARS[0].antenna(), false);
+    let mut w = World::new(Platform::Airborne, Scenario::Pair, hw.reach(), 0.0);
+    let (mut rng, mut s) = (Rng::new(1), Sar::new(1));
+    let mut n = 0;
+    let mut most = 0f64;
+    while w.time < 30.0 {
+        let dt = s.step(&w, &hw, set);
+        w.step(dt, &mut rng);
+        most = most.max(s.az.abs().to_degrees());
+        n += s.out.drain(..).filter(|o| matches!(o, Out::Image(..))).count();
+    }
+    println!("{n} images, antenna to {most:.1} deg");
+    assert!(n > 5 && most < 60.0);
+    // Directly to the side: no image.
+    let side = Setup { spot: Some((w.own[0] + 20_000.0, w.own[1])), ..set };
+    for _ in 0..100 {
+        let dt = s.step(&w, &hw, side);
+        w.step(dt, &mut rng);
+    }
+    assert!(s.message.is_some_and(|m| m.starts_with("GIMBAL LIMIT")));
+}
