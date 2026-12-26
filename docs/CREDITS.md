@@ -1,6 +1,6 @@
 # Credits
 
-`src/models.bin` contains height maps that `tools/models.py` makes from 3D models of the
+`src/models.bin` and `src/bellies.bin` contain height maps that `tools/models.py` makes from 3D models of the
 [FlightGear](https://www.flightgear.org) project. The GNU General Public License, version 2 or later, applies
 to the aircraft of FlightGear. DecRADAR uses them under version 3 or later.
 
