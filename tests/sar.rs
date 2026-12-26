@@ -206,9 +206,62 @@ fn beam_sharpening_shows_lakes() {
     assert!(n >= 1);
 }
 
+/// DBS1 and DBS2 are sharper than DBS, and strong reflectors are at their true places, also after
+/// some sweeps from a moving aircraft.
+#[test]
+fn sharper_beams() {
+    let mut last = f64::MAX;
+    for kind in [Type::Dbs, Type::Dbs1, Type::Dbs2] {
+        let s = shoot(Band::X, Setup { kind, ..Setup::default() }, 16.0);
+        let mut wide = vec![];
+        if kind.patch() {
+            // Compare the image with the ground itself, at some offsets.
+            let own = [0.0, 0.0, 6096.0];
+            let list: Vec<(usize, usize, f64)> = (20..DBS_COLS - 20).step_by(5).flat_map(|c| (20..460).step_by(4).map(move |g| (c, g))).map(|(c, g)| {
+                let q = s.plan.world(c as f64 + 0.5, g as f64 + 0.5, own);
+                (c, g, 10.0 * f64::from(scene::at(q.0, q.1).gamma).max(1e-4).log10())
+            }).collect();
+            let like = |dc: i64, dg: i64| {
+                let v: Vec<(f64, f64)> = list.iter().filter_map(|t| {
+                    let x = *s.cols.get(&((t.0 as i64 + dc) as usize))?.get((t.1 as i64 + dg) as usize)?;
+                    x.is_finite().then_some((f64::from(x), t.2))
+                }).collect();
+                let n = v.len() as f64;
+                let (a, b) = v.iter().fold((0.0, 0.0), |m, x| (m.0 + x.0 / n, m.1 + x.1 / n));
+                let k = v.iter().fold([0.0; 3], |k, x| [k[0] + (x.0 - a) * (x.1 - b), k[1] + (x.0 - a).powi(2), k[2] + (x.1 - b).powi(2)]);
+                (k[0] / (k[1] * k[2]).sqrt(), v.len() as f64 / list.len() as f64)
+            };
+            let best = (-12..=12).step_by(2).flat_map(|c| (-12..=12).step_by(2).map(move |g| (c, g))).max_by(|a, b| like(a.0, a.1).0.total_cmp(&like(b.0, b.1).0)).unwrap();
+            println!("{kind:?}: agrees best with the ground at offset {best:?}: {:.2}, filled {:.2}", like(best.0, best.1).0, like(0, 0).1);
+            assert!(best.0.abs() <= 2 && best.1.abs() <= 2 && like(best.0, best.1).0 > 0.3 && like(0, 0).1 > 0.9);
+        }
+        // The width of the strongest lines of the image, in degrees.
+        let mut tops: Vec<(f32, usize, usize)> = s.cols.iter().flat_map(|(c, v)| v.iter().enumerate().map(|(g, x)| (*x, *c, g))).filter(|t| t.0.is_finite() && (40..DBS_COLS - 40).contains(&t.1)).collect();
+        tops.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut used: Vec<(usize, usize)> = vec![];
+        for (v, c, g) in tops {
+            if used.iter().any(|u| u.0.abs_diff(c) < 60 && u.1.abs_diff(g) < 6) {
+                continue;
+            }
+            used.push((c, g));
+            let on = |c: usize| s.cols[&c][g] > v - 3.0;
+            let n = (1..40).take_while(|k| on(c + k)).count() + (1..40).take_while(|k| on(c - k)).count() + 1;
+            wide.push(n as f64 * 2.0 * s.plan.half.to_degrees() / DBS_COLS as f64);
+            if used.len() == 25 {
+                break;
+            }
+        }
+        wide.sort_by(f64::total_cmp);
+        let w = wide[wide.len() / 2];
+        println!("{kind:?}: strong echoes are {w:.3} deg wide, load {:.0} %, longest {:.0} ms", s.load * 100.0, s.longest * 1e3);
+        assert!(w < 0.75 * last);
+        last = w;
+    }
+}
+
 #[test]
 fn sar_is_faster_than_real_time() {
-    for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0), (Type::Gmti, 0.0)] {
+    for (kind, res) in [(Type::Strip, 1.0), (Type::Strip, 3.0), (Type::Strip, 10.0), (Type::Spot, 0.3), (Type::Dbs, 0.0), (Type::Dbs1, 0.0), (Type::Dbs2, 0.0), (Type::Gmti, 0.0)] {
         let s = shoot(Band::X, Setup { kind, res, gmti: true, rows: 1000, ..Setup::default() }, 6.0);
         println!("{kind:?} {res} m: {:.0} % of the time, longest step {:.0} ms", s.load * 100.0, s.longest * 1000.0);
         // The sound card has 90 ms of sound.

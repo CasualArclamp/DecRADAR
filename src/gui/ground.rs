@@ -136,11 +136,12 @@ impl App {
         let plan = self.ground.plan.clone();
         let kind = self.c.sar.kind;
         let text = plan.as_ref().filter(|p| p.kind == kind).map_or(String::new(), |p| match kind {
+            Type::Dbs1 | Type::Dbs2 => format!("{:.0} m range rows · {:.0}° sector · click a place for a spotlight image", p.px, 2.0 * p.half.to_degrees()),
             Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
             Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
             _ => format!("{:.1} m · {} look{}{} · click a place for a spotlight image", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }),
         });
-        let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA"][kind as usize];
+        let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA", "DOPPLER BEAM SHARPENING 1", "DOPPLER BEAM SHARPENING 2"][kind as usize];
         let s = Scope::new(ui, rect, title, &text);
         self.ask_height(if kind == Type::Spot { s.h.min(s.w) } else { s.h });
         let Some(plan) = plan.filter(|p| p.kind == kind) else {
@@ -151,13 +152,14 @@ impl App {
         let place = match kind {
             Type::Strip => self.draw_strip(&s, &plan, v.own_vel[1], dt),
             Type::Spot => self.draw_spot(&s, &plan),
-            Type::Dbs | Type::Gmti => self.draw_dbs(&s, &plan, v.own),
+            _ => self.draw_dbs(&s, &plan, v.own),
         };
         let p = s.painter();
         // Screen place of an image pixel, and the opposite.
         let first = self.ground.next.saturating_sub(s.w) as f64;
         let to_screen = |c: f64, r: f64| place.min + vec2((c - if kind == Type::Strip { first } else { 0.0 }) as f32, r as f32) / ppp;
-        let per_px = if kind.sector() { self.dbs_scale(&s, &plan, v.own) } else { plan.px };
+        let base = plan.from(v.own);
+        let per_px = if kind.sector() { Self::sector_view(&s, &plan, v.own).0 } else { plan.px };
         if !kind.sector() {
             if self.hint {
                 self.draw_marks(&p, &plan, to_screen);
@@ -194,14 +196,16 @@ impl App {
                     note(&p, pos2(s.plot.center().x, s.plot.min.y + 6.0), Align2::CENTER_TOP, &format!("resolution now {:.1} m", (plan.res / f64::from(part.max(0.01))).min(999.0)), AMBER);
                 }
             }
-            Type::Dbs | Type::Gmti => {
-                let own = pos2(s.plot.center().x, place.max.y);
+            _ => {
+                let own = place.max;
                 let far = (plan.near + DBS_ROWS as f64 * plan.px) / NM;
-                for r in (1..=8).map(|i| nice(far / 3.0) * f64::from(i)).filter(|r| *r < far) {
+                let near = if kind.patch() { plan.near / NM } else { 0.0 };
+                let step = nice((far - near) / 3.0);
+                for r in (1..=8).map(|i| ((near / step).floor() + f64::from(i)) * step).filter(|r| *r < far) {
                     let q = (r * NM / per_px) as f32 / ppp;
-                    let arc = (0..=48).map(|k| (f64::from(k) / 24.0 - 1.0) * DBS_HALF).map(|a| own + vec2(a.sin() as f32, -a.cos() as f32) * q).collect();
+                    let arc = (0..=48).map(|k| plan.mid + (f64::from(k) / 24.0 - 1.0) * plan.half).map(|a| own + vec2(a.sin() as f32, -a.cos() as f32) * q).collect();
                     p.add(egui::Shape::line(arc, Stroke::new(1.0, TRACE.gamma_multiply(0.35))));
-                    note(&p, own + vec2(DBS_HALF.sin() as f32, -DBS_HALF.cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &format!("{r:.0} nm"), TEXT);
+                    note(&p, own + vec2((plan.mid + plan.half).sin() as f32, -(plan.mid + plan.half).cos() as f32) * q - vec2(6.0, 0.0), Align2::RIGHT_BOTTOM, &if step < 1.0 { format!("{r:.1} nm") } else { format!("{r:.0} nm") }, TEXT);
                 }
                 if kind == Type::Gmti {
                     let at = |q: (f64, f64)| own + vec2((q.0 - v.own[0]) as f32, -(q.1 - v.own[1]) as f32) / (per_px as f32 * ppp);
@@ -221,6 +225,8 @@ impl App {
                     }
                 }
                 if let Some((az, _)) = v.sar {
+                    // During the sweep of a patch, the aircraft moves on.
+                    let own = own + vec2((v.own[0] - base[0]) as f32, -(v.own[1] - base[1]) as f32) / (per_px as f32 * ppp);
                     p.line_segment([own, own + vec2(az.sin() as f32, -az.cos() as f32) * ((far * NM / per_px) as f32 / ppp)], Stroke::new(1.0, TRACE));
                 }
             }
@@ -233,8 +239,8 @@ impl App {
         {
             let d = (q - place.min) * ppp;
             let at = if kind.sector() {
-                let d = (q - pos2(plot.center().x, place.max.y)) * ppp;
-                (v.own[0] + f64::from(d.x) * per_px, v.own[1] - f64::from(d.y) * per_px)
+                let d = (q - place.max) * ppp;
+                (base[0] + f64::from(d.x) * per_px, base[1] - f64::from(d.y) * per_px)
             } else {
                 plan.world(f64::from(d.x) + if kind == Type::Strip { first } else { 0.0 }, f64::from(d.y), v.own)
             };
@@ -434,41 +440,48 @@ impl App {
         place
     }
 
-    /// Pixels between the aircraft and the bottom of the display, to put the sector in the middle.
-    fn dbs_base(s: &Scope, plan: &Plan, own: [f64; 3], m: f64) -> usize {
-        let r = plan.near + DBS_ROWS as f64 * plan.px;
-        let used = (r * r - own[2] * own[2]).max(1.0).sqrt() / m;
-        ((s.h as f64 - used) / 2.0).max(0.0) as usize
-    }
-
-    /// Metres on the ground for each pixel of the beam-sharpened map.
-    fn dbs_scale(&self, s: &Scope, plan: &Plan, own: [f64; 3]) -> f64 {
-        let r = plan.near + DBS_ROWS as f64 * plan.px;
-        let far = (r * r - own[2] * own[2]).max(1.0).sqrt();
-        (far / (0.95 * s.h as f64)).max(far * DBS_HALF.sin() * 2.0 / (0.98 * s.w as f64))
+    /// Metres on the ground for each pixel of a sector, and the pixel of the aircraft: x and y.
+    fn sector_view(s: &Scope, plan: &Plan, own: [f64; 3]) -> (f64, f64, f64) {
+        let ground = |r: f64| (r * r - own[2] * own[2]).max(1.0).sqrt();
+        let (w, h) = (s.w as f64, s.h as f64);
+        let far = ground(plan.near + DBS_ROWS as f64 * plan.px);
+        if !plan.kind.patch() {
+            let m = (far / (0.95 * h)).max(far * DBS_HALF.sin() * 2.0 / (0.98 * w));
+            return (m, w / 2.0, h - ((h - far / m) / 2.0).max(0.0).floor());
+        }
+        // A patch fills the display, and the aircraft is usually below it.
+        let mut b = [f64::MAX, f64::MIN, f64::MAX, f64::MIN];
+        for d in [ground(plan.near), far] {
+            for i in -12..=12 {
+                let a = plan.mid + f64::from(i) / 12.0 * plan.half;
+                let (x, y) = (d * a.sin(), d * a.cos());
+                b = [b[0].min(x), b[1].max(x), b[2].min(y), b[3].max(y)];
+            }
+        }
+        let m = ((b[1] - b[0]) / (0.98 * w)).max((b[3] - b[2]) / (0.95 * h));
+        (m, w / 2.0 - (b[0] + b[1]) / 2.0 / m, h / 2.0 + (b[2] + b[3]) / 2.0 / m)
     }
 
     fn draw_dbs(&mut self, s: &Scope, plan: &Plan, own: [f64; 3]) -> Rect {
-        let m = self.dbs_scale(s, plan, own);
+        let (m, ox, oy) = Self::sector_view(s, plan, own);
         let (w, h) = (s.w, s.h);
-        let base = Self::dbs_base(s, plan, own, m) as f64;
         // The ground is dim below the movers.
         let gain = self.gain - if plan.kind == Type::Gmti { 9.0 } else { 0.0 };
         let g = &mut self.ground;
         let key = (w, h, self.gain.to_bits(), g.starts);
         if g.key.map(|k| (k.0, k.1, k.3)) != Some((w, h, g.starts)) || g.table.len() != w * h {
-            let across = DBS_COLS as f64 / (2.0 * DBS_HALF);
+            let across = DBS_COLS as f64 / (2.0 * plan.half);
             g.table = (0..w * h)
                 .map(|i| {
-                    let (x, y) = (((i % w) as f64 + 0.5 - w as f64 / 2.0) * m, ((h - i / w) as f64 - 0.5 - base) * m);
-                    let (a, d) = (x.atan2(y), x.hypot(y).max(1.0));
+                    let (x, y) = (((i % w) as f64 + 0.5 - ox) * m, (oy - (i / w) as f64 - 0.5) * m);
+                    let (a, d) = (crate::dsp::wrap(x.atan2(y) - plan.mid), x.hypot(y).max(1.0));
                     let row = (d.hypot(own[2]) - plan.near) / plan.px;
-                    if a.abs() >= DBS_HALF || row < 0.0 || row >= DBS_ROWS as f64 {
+                    if a.abs() >= plan.half || row < 0.0 || row >= DBS_ROWS as f64 {
                         return [0; 3];
                     }
                     // Near the aircraft, a pixel covers more than one azimuth column.
                     let n = (across * m / d).ceil().clamp(1.0, 40.0);
-                    let c = ((a + DBS_HALF) * across - n / 2.0 + 0.5).clamp(0.0, DBS_COLS as f64 - n);
+                    let c = ((a + plan.half) * across - n / 2.0 + 0.5).clamp(0.0, DBS_COLS as f64 - n);
                     [c as u16, n as u16, row as u16]
                 })
                 .collect();
@@ -492,8 +505,8 @@ impl App {
             g.pic.set(s.ui, "sar", w, h, px);
         }
         g.pic.draw(&s.painter(), s.plot);
-        // The bottom of this rectangle is the place of the aircraft.
-        Rect::from_min_max(s.plot.min, pos2(s.plot.max.x, s.plot.max.y - base as f32 / s.ui.ctx().pixels_per_point()))
+        // The last corner of this rectangle is the place of the aircraft.
+        Rect::from_min_max(s.plot.min, s.plot.min + vec2(ox as f32, oy as f32) / s.ui.ctx().pixels_per_point())
     }
 
     /// Objects that move: a square where the image shows them, and a line to their true place.
@@ -565,7 +578,7 @@ impl App {
                     [(a, 0.0), (b, 0.0), (b, n), (a, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect()
                 }
                 Type::Spot => [(0.0, 0.0), (n, 0.0), (n, n), (0.0, n)].iter().map(|q| plan.world(q.0, q.1, v.own)).map(|q| at(q.0, q.1)).collect(),
-                Type::Dbs | Type::Gmti => {
+                _ => {
                     let g = |c: f64, r: f64| {
                         let q = plan.world(c, r, v.own);
                         at(q.0, q.1)
@@ -714,7 +727,21 @@ impl App {
         heading(ui, "GROUND MAP");
         let s = &mut self.c.sar;
         let old = s.kind;
-        choice(ui, "Type", &mut s.kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS"), (Type::Gmti, "GMTI")]);
+        // The three types of beam sharpening have one button here, and their own line below it.
+        let mut kind = if s.kind.patch() { Type::Dbs } else { s.kind };
+        let shown = kind;
+        choice(ui, "Type", &mut kind, &[(Type::Strip, "Strip"), (Type::Spot, "Spotlight"), (Type::Dbs, "DBS"), (Type::Gmti, "GMTI")]);
+        if kind != shown {
+            s.kind = kind;
+        }
+        if s.kind.dbs() {
+            choice(ui, "Sharpness", &mut s.kind, &[(Type::Dbs, "DBS"), (Type::Dbs1, "DBS1"), (Type::Dbs2, "DBS2")]);
+        }
+        if s.kind.patch() {
+            let limit = s.kind.aim_limit();
+            s.aim = s.aim.clamp(-limit, limit);
+            slide(ui, "Centre", &mut s.aim, -limit..=limit, 1.0, "°");
+        }
         if s.kind != old {
             s.spot = None;
             s.res = if s.kind == Type::Spot { 1.0 } else { s.res.max(3.0) };
@@ -725,7 +752,7 @@ impl App {
                 choice(ui, "Looks", &mut s.looks, &[(1, "1"), (2, "2"), (3, "3"), (4, "4")]);
             }
             Type::Spot => choice(ui, "Detail", &mut s.res, &[(3.0, "3 m"), (1.0, "1 m"), (0.3, "0.3 m")]),
-            Type::Dbs | Type::Gmti => {}
+            _ => {}
         }
         if !s.kind.sector() {
             let side = s.right;

@@ -34,7 +34,8 @@ Options:
   --tilt N           antenna elevation in degrees
   --steer AZ,EL      no scan: the beam stays at this azimuth and elevation
   --velocity         HPRF velocity search
-  --sar T            map the ground: strip | spot | dbs (airborne radar)
+  --sar T            map the ground: strip | spot | dbs | dbs1 | dbs2 | gmti (airborne radar)
+  --aim N            azimuth of the middle of a dbs1 or dbs2 sector in degrees
   --res N            SAR resolution in metres
   --range N          SAR range in nautical miles, 5 to 40
   --looks N          strip map looks, 1 to 4
@@ -150,12 +151,15 @@ fn parse() -> Result<Args, String> {
                     "strip" => Type::Strip,
                     "spot" => Type::Spot,
                     "dbs" => Type::Dbs,
+                    "dbs1" => Type::Dbs1,
+                    "dbs2" => Type::Dbs2,
                     "gmti" => Type::Gmti,
                     o => return Err(format!("unknown SAR type '{o}'")),
                 };
                 c.sar.res = if c.sar.kind == Type::Spot { 1.0 } else { 3.0 };
             }
             "--res" => c.sar.res = num::<f64>(val()?)?.clamp(0.3, 30.0),
+            "--aim" => c.sar.aim = num(val()?)?,
             "--range" => c.sar.range = num::<f64>(val()?)?.clamp(5.0, 40.0),
             "--looks" => c.sar.looks = num::<usize>(val()?)?.clamp(1, 4),
             "--movers" => c.sar.gmti = true,

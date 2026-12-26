@@ -120,12 +120,16 @@ ground dish to the airborne radar.
 | `Strip` | The antenna looks to the side, and the image grows with the flight. Detail 10, 3 or 1 m |
 | `Spotlight` | The antenna stays on one place. The image becomes sharp in some seconds. Detail 3, 1 or 0.3 m |
 | `DBS` | A fast and coarse map in front of the aircraft, ±60°. It has no fine detail at the nose |
+| `DBS1` | A 60° sector, two times as sharp as `DBS` |
+| `DBS2` | A 30° sector, four times as sharp as `DBS` |
 | `GMTI` | A wide map of what moves, ±60°, on a dim ground map. Each sweep takes about 3 s |
 
 - Click a place on the image or on the map to make a spotlight image of it. `Strip` or `Esc` goes back.
 - `Next place` selects the next airfield, town, depot, lake or ship at anchor in front of the aircraft.
 - Some airfields are airports with airliners, and others are air bases with bombers, fighters and helicopters.
 - `Look` selects the land at the right or the sea at the left. The flight is always to the north.
+- `DBS1` and `DBS2` are in the line `Sharpness` when the type is `DBS`. `Centre` turns the sector, and `Range` moves
+  it. `Ctrl` and the arrow keys do the same.
 - `Looks` averages some images. More looks make less grain.
 - `Gain` in the `View` tab makes the image brighter.
 - `Hint` marks objects that move. The square is their place in the image, and the red cross is their true place.
@@ -271,7 +275,7 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 `decradar --help` shows all options. `--render OUT.wav` writes the sound with no window.
 `--shot FILE.png` saves a picture of the window. `--band`, `--freq`, `--dish`, `--type`, `--power`
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
-`--sar strip`, `spot`, `dbs` or `gmti` starts a ground map, with `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
+`--sar strip`, `spot`, `dbs`, `dbs1`, `dbs2` or `gmti` starts a ground map, with `--aim`, `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
 `--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
 `--course` gives the aircraft of `--fighter` a compass course in degrees.

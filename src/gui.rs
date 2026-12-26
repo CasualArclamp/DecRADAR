@@ -1143,7 +1143,7 @@ impl App {
         let Some(v) = &self.view else { return };
         let sar = self.c.mapping();
         let kind = self.c.sar.kind;
-        let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING", "MOVING TARGETS"][kind as usize] } else { self.shown().name() };
+        let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING", "MOVING TARGETS", "BEAM SHARPENING 1", "BEAM SHARPENING 2"][kind as usize] } else { self.shown().name() };
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
             Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
@@ -1662,6 +1662,11 @@ impl App {
             let d;
             (d, b) = take(b, 6.0 * y, 0.5);
             c.sar.range = (c.sar.range + d).clamp(5.0, 40.0);
+            if c.sar.kind.patch() {
+                let (d, limit) = (take(a, 20.0 * x, 1.0), c.sar.kind.aim_limit());
+                a = d.1;
+                c.sar.aim = (c.sar.aim + d.0).clamp(-limit, limit);
+            }
         } else {
             let (limit, ground) = (c.centre_limit(), c.platform == Platform::Ground);
             let (d, e);
