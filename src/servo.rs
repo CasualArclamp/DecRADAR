@@ -42,7 +42,11 @@ impl Drive {
     pub fn of(size: f64) -> Self {
         let k = 2.5 / size;
         let tens = |v: f64| (v / 10.0).round() * 10.0;
-        Self { speed: (60.0 * k.powf(0.75)).round().clamp(10.0, 100.0), accel: tens(150.0 * k.powf(1.5)).clamp(20.0, 400.0), size, ..Self::default() }
+        let d = Self { speed: (60.0 * k.powf(0.75)).round().clamp(10.0, 100.0), size, ..Self::default() };
+        // The torque that stays at full speed, with a margin of 10 %.
+        let torque = 0.9 / (1.0 + d.speed / (MOTOR_STEP / d.gear) / CORNER) - FRICTION;
+        let most = (d.strength() * torque / 10.0).floor() * 10.0;
+        Self { accel: tens(150.0 * k.powf(1.5)).min(most).clamp(20.0, 400.0), ..d }
     }
     /// Acceleration that uses the full motor torque at a gear of 36, deg/s2. A large dish
     /// has a larger motor, but its inertia grows more.
@@ -155,9 +159,11 @@ mod tests {
 
     #[test]
     fn good_limits_lose_no_steps() {
-        for size in [0.3, 0.6, 1.0, 2.5, 4.2, 6.0, 9.0] {
+        for size in (3..=90).map(|s| f64::from(s) / 10.0) {
             let mut a = Axis::default();
-            a.run(&Drive::of(size), 3.0, 0.0, 9.0, 12.0, &mut vec![]);
+            // Also from a turn in the other direction, as at the end of a scan line.
+            a.run(&Drive::of(size), -3.0, 0.0, 9.0, 0.5, &mut vec![]);
+            a.run(&Drive::of(size), 3.0, 0.0, 9.0, 14.0, &mut vec![]);
             assert_eq!(a.lost, 0, "{size} m");
             assert!((a.count - 3.0).abs() < 0.001, "{size} m");
         }

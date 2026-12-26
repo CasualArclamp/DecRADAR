@@ -1150,7 +1150,7 @@ impl App {
                     }
                 } else if !self.c.can_change_prf() {
                     missing(ui, "Auto PRF", 74.0);
-                } else if button(ui, "Auto PRF", self.c.auto_prf, 74.0, "After the lock, the radar selects HPRF, MPRF or LPRF for the target (P)") {
+                } else if button(ui, "Auto PRF", self.c.auto_prf, 74.0, "After the lock, the radar selects the best mode for the target. In the notch, it can use Pulse mode (P)") {
                     self.c.auto_prf = !self.c.auto_prf;
                 }
             }
@@ -1307,7 +1307,7 @@ impl App {
         row(ui, OK, "Pulse", format!("{:.2} kHz · {:.1} µs · {:.1} %", prf / 1e3, w.tx as f64 * w.tg * 1e6, 100.0 * w.tx as f64 / w.gates as f64));
         let ghost = |x: f64, unit: &str| format!("{x:.1} {unit}");
         row(ui, OK, "Clear", format!("{} · ±{}", ghost(self.u.far(w.ru()), self.u.dist), ghost(prf * v.hw.lambda / 4.0 / KT * self.u.far, self.u.speed)));
-        if self.c.mode == Mode::Pulse {
+        if self.shown() == Mode::Pulse {
             row(ui, OK, "Sum", format!("{} pulses · no Doppler", w.pulses));
         } else {
             row(ui, OK, "FFT", format!("{} pts · {:.0} Hz", w.pulses, prf / w.pulses as f64));
@@ -1347,7 +1347,8 @@ impl App {
         let mode = if sar { ["STRIP MAP", "SPOTLIGHT", "BEAM SHARPENING", "MOVING TARGETS", "BEAM SHARPENING 1", "BEAM SHARPENING 2"][kind as usize] } else { self.shown().name() };
         let (name, c, bg) = match &v.stt {
             Some(s) if s.hold => ("HOLD", TRACE, BAR),
-            Some(s) if s.locked() && s.coast < 0.15 => ("LOCK", OK, OK_BG),
+            // A weak echo in Pulse mode is frequently absent for a short time.
+            Some(s) if s.locked() && s.coast < if v.mode == Mode::Pulse { 0.4 } else { 0.15 } => ("LOCK", OK, OK_BG),
             Some(s) if s.locked() => (if s.memory { "MEMORY" } else if s.notched { "NOTCH" } else { "COAST" }, AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             Some(_) => ("ACQUIRE", AMBER, Color32::from_rgb(0x4a, 0x3a, 0x1c)),
             None if self.c.paused => ("PAUSED", AMBER, BAR),
@@ -1407,14 +1408,14 @@ impl App {
             None => {
                 item(height(v.cursor.1, v.el), &format!("{} beam at {:.0} {}", u.alt, u.far(v.cursor.1), u.dist), BIG);
                 if self.c.steer.is_none() {
-                    item(format!("{}/{}", v.bar + 1, self.c.bars), "bar", 20.0);
+                    item(format!("{}/{}", self.c.bars - v.bar.min(self.c.bars - 1), self.c.bars), "bar", 20.0);
                     item(format!("{:4.1}", v.frame_s), "s frame", 20.0);
                 }
             }
         }
         let used = x;
         // An echo that moves with the ground is probably the ground.
-        let still = v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
+        let still = self.c.mode == self.shown() && v.stt.is_some_and(|s| s.locked() && s.coast < 0.15 && (s.closure - v.vm).abs() < 12.0 * KT);
         let text = if v.message.is_empty() && still { "STATIONARY ECHO" } else { &v.message };
         let mut right = rect.max.x - 10.0;
         let mut release = false;
@@ -1815,7 +1816,7 @@ impl App {
     fn waterfall(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
         let Some(v) = self.view.clone() else { return };
         let sar = self.c.mapping();
-        let range = self.wf_range || self.c.mode == Mode::Pulse && !sar;
+        let range = self.wf_range || self.shown() == Mode::Pulse && !sar;
         let low = matches!(self.shown(), Mode::Pulse | Mode::Lprf);
         let title = if range { "RANGE WATERFALL" } else { "DOPPLER WATERFALL" };
         let what = if sar { "after presum" } else if v.stt.is_some() && !range { "tracked gate" } else { "all gates" };

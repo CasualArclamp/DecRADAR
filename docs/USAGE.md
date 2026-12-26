@@ -257,9 +257,10 @@ search, and it comes back after the lock.
 |---|---|
 | HPRF | The target is more than 20 nm away and closes fast |
 | LPRF | The target is less than 10 nm away, and the beam does not touch the ground |
+| Pulse | The target flies across the beam and is in the notch, and its echo is stronger than the ground |
 | MPRF | All other targets, for example a target that turns away |
 
-The ranges are smaller for a radar with a short range. `Auto PRF` does nothing in Pulse mode. If you
+The ranges are smaller for a radar with a short range. `Auto PRF` does nothing if you select Pulse mode yourself. If you
 select a mode in a lock, `Auto PRF` goes off.
 
 ## Ground echoes in Pulse mode
