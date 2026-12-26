@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Make src/models.bin from 3D models of the FlightGear project (docs/CREDITS.md).
+"""Make src/models.bin and src/bellies.bin from 3D models of the FlightGear project (docs/CREDITS.md).
 
     python tools/models.py [--preview OUT.png]
 
 The models are AC3D text files in reference/models, which git ignores: x aft, y up, z right.
-Each model becomes a grid of heights and of reflection values, seen from above.
+Each model becomes a grid of heights and of reflection values, seen from above. The planes also have
+the same grids seen from below, with the wheels up: ISAR sees that side when the radar is lower.
 """
 import re
 import struct
@@ -19,6 +20,10 @@ SRC = ROOT / "reference" / "models"
 # Lights, effects, spare parts and the inside: not a part of the shape.
 SKIP = re.compile(r"spot|light|lnd|beam|flame|flash|parachute|chute|interior|cabin|seat|pilot|shadow|glow|contrail|smoke|"
                   r"disc|disk|propblur|blur|stewardess|fuelhose|boom_?down|hud|panel-|cockpit(?!shell|windows)|tracer|water|wake|trous|^rect$", re.I)
+
+# The wheels and their doors: not on the lower side in flight.
+GEAR = re.compile(r"gear|^mg|mgdoor|wheel|tyre|tire|oleo|strut|scissor|^roue|porteroue|^temp|articule|^UC-(?!.*Sponson)|hub$|nlg|wlg|"
+                  r"compression|taxi|ladder|retract|(main|nose) door|(main|inner|outer)door|door(inner|outer)|[lr]hng|damper", re.I)
 
 # name, files with an offset, metres for each cell, radar kind, extra names to skip
 P, B = "planes/", "buildings/"
@@ -104,14 +109,14 @@ def load(path):
     return out
 
 
-def raster(objects, cell):
-    """The highest surface in each cell. Rows: x (nose first). Columns: z."""
+def raster(objects, cell, box=None):
+    """The highest surface in each cell. Rows: x (nose first). Columns: z. `box`: the limits of the grid."""
     tri = []
     for _, v, faces in objects:
         for f in faces:
             tri += [(v[f[0]], v[f[k]], v[f[k + 1]]) for k in range(1, len(f) - 1)]
     tri = np.array(tri)
-    lo, hi = tri.min((0, 1)), tri.max((0, 1))
+    lo, hi = box or (tri.min((0, 1)), tri.max((0, 1)))
     # Three points across each cell, then the highest one: thin parts stay.
     fine = cell / 3
     n = [int(np.ceil((hi[c] - lo[c]) / cell)) + 2 for c in (0, 2)]
@@ -202,31 +207,59 @@ def build(name, files, cell, kind, skip):
     h = np.where(solid, np.maximum(h - low, 0.05), 0.0)
     top = h.max()
     # Edges, creases and small parts reflect in many directions. Smooth skin does not.
-    step = ndimage.maximum_filter(h, 3) - ndimage.minimum_filter(h, 3)
-    bend = np.abs(h - ndimage.uniform_filter(h, 5))
-    rough = np.clip(bend / cell * 0.45 + step / cell * 0.05, 0, 1)
-    mat = np.where(solid, 1 + np.round(254 * rough), 0).astype(np.uint8)
+    mat = material(h, solid, cell)
     # No empty border.
     r, c = np.where(solid.any(1))[0], np.where(solid.any(0))[0]
     s = np.s_[r[0]:r[-1] + 1, c[0]:c[-1] + 1]
-    return h[s], mat[s], top
+    if kind != "plane":
+        return h[s], mat[s], top, None
+    # The lower side: the same grid with the height turned over.
+    flip = np.array((1, -1, 1))
+    every = np.concatenate([v for _, v, _ in objects])
+    lo, hi = every.min(0), every.max(0)
+    # The Cessna and the helicopter fly with the wheels down. The boom of the tanker is up.
+    keep = name in ("Cessna", "UH-60")
+    boom = {"tube", "cylinder", "leftfin", "rightfin"} if name == "KC-135" else set()
+    body = [(n, v * flip, q) for n, v, q in objects if keep or not (GEAR.search(n) or n in boom)]
+    b = raster(body, cell, (np.array((lo[0], -hi[1], lo[2])), np.array((hi[0], -lo[1], hi[2]))))
+    if hi[2] - lo[2] > 15 and not keep:
+        # Close the wheel wells below the fuselage.
+        mid = np.abs(np.arange(b.shape[1]) * cell - (hi[2] - lo[2]) / 2) < 2.1
+        b = np.where(mid & (b > -1e8), ndimage.grey_closing(b, size=(1, int(4 / cell) | 1)), b)
+    there = (b > -1e8) & solid
+    b = np.where(there, np.clip(-b - low, 0, h), 0.0)
+    return h[s], mat[s], top, (b[s], material(b, there, cell)[s])
+
+
+def material(h, solid, cell):
+    """Reflection values, 1 to 255, and 0 where nothing is."""
+    step = ndimage.maximum_filter(h, 3) - ndimage.minimum_filter(h, 3)
+    bend = np.abs(h - ndimage.uniform_filter(h, 5))
+    rough = np.clip(bend / cell * 0.45 + step / cell * 0.05, 0, 1)
+    return np.where(solid, 1 + np.round(254 * rough), 0).astype(np.uint8)
 
 
 def main():
-    out, shots = [], []
+    out, shots, below = [], [], []
     for name, files, cell, kind, skip in MODELS:
-        h, mat, top = build(name, files, cell, kind, skip)
+        h, mat, top, under = build(name, files, cell, kind, skip)
         print(f"{name:15} {h.shape[0] * cell:6.1f} x {h.shape[1] * cell:5.1f} m, {top:5.1f} m high, {h.size // 1024} k cells")
         out.append(struct.pack("<16sHHff", name.encode(), *h.shape, cell, top))
         out.append(np.round(h / top * 255).astype(np.uint8).tobytes())
         out.append(mat.tobytes())
         shots.append((name, h, mat, cell))
+        if under:
+            below.append(np.round(under[0] / top * 255).astype(np.uint8).tobytes() + under[1].tobytes())
+            shots.append((name + " below", under[0], under[1], cell))
+        else:
+            below.append(b"")
     data = struct.pack("<I", len(MODELS)) + b"".join(out)
     (ROOT / "src" / "models.bin").write_bytes(data)
-    print(len(data) // 1024, "kB")
+    (ROOT / "src" / "bellies.bin").write_bytes(b"".join(below))
+    print(len(data) // 1024, "kB, lower sides", sum(map(len, below)) // 1024, "kB")
     if "--preview" in sys.argv:
         from PIL import Image, ImageDraw
-        page = Image.new("L", (1800, 1500), 30)
+        page = Image.new("L", (1800, 2000), 30)
         d = ImageDraw.Draw(page)
         x = y = row = 0
         for name, h, mat, cell in shots:

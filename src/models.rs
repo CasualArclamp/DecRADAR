@@ -13,13 +13,17 @@ pub struct Model {
     height: &'static [u8],
     /// 0: no surface. 1: smooth. 255: edges and small parts.
     rough: &'static [u8],
+    /// The same two grids of the lower side. Only aircraft have them.
+    below: Option<(&'static [u8], &'static [u8])>,
 }
 
 static DATA: &[u8] = include_bytes!("models.bin");
+/// The lower sides of the aircraft, in the order of `ALL`.
+static BELLIES: &[u8] = include_bytes!("bellies.bin");
 
 /// All models, in the order of the file.
 pub static ALL: LazyLock<Vec<Model>> = LazyLock::new(|| {
-    let mut at = 0;
+    let (mut at, mut low) = (0, 0);
     let mut take = |n: usize| {
         at += n;
         &DATA[at - n..at]
@@ -28,11 +32,16 @@ pub static ALL: LazyLock<Vec<Model>> = LazyLock::new(|| {
     let f32 = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let n = take(4)[0];
     (0..n)
-        .map(|_| {
+        .map(|i| {
             let name = std::str::from_utf8(take(16)).unwrap_or("").trim_end_matches('\0');
             let (rows, cols) = (u16(take(2)), u16(take(2)));
             let (cell, top) = (f64::from(f32(take(4))), f32(take(4)));
-            Model { name, rows, cols, cell, top, height: take(rows * cols), rough: take(rows * cols) }
+            let n = rows * cols;
+            let below = (i <= UH60 as u8 || i >= B737 as u8).then(|| {
+                low += 2 * n;
+                (&BELLIES[low - 2 * n..low - n], &BELLIES[low - n..low])
+            });
+            Model { name, rows, cols, cell, top, height: take(n), rough: take(n), below }
         })
         .collect()
 });
@@ -67,6 +76,26 @@ impl Model {
     /// Length and width, metres.
     pub fn size(&self) -> (f64, f64) {
         (self.rows as f64 * self.cell, self.cols as f64 * self.cell)
+    }
+
+    /// Lowest and highest surface of an aircraft at a place from the middle, metres.
+    pub fn solid(&self, u: f64, v: f64) -> Option<(f32, f32)> {
+        let i = self.cell_at(u, v)?;
+        let k = self.top / 255.0;
+        Some((self.below.filter(|b| b.1[i] > 0).map_or(0.0, |b| f32::from(b.0[i]) * k), f32::from(self.height[i]) * k))
+    }
+
+    /// Height and roughness of the lower side.
+    pub fn under(&self, u: f64, v: f64) -> Option<(f32, f32)> {
+        let i = self.cell_at(u, v)?;
+        let (h, m) = self.below.map(|b| (b.0[i], b.1[i])).filter(|b| b.1 > 0)?;
+        Some((f32::from(h) / 255.0 * self.top, f32::from(m - 1) / 254.0))
+    }
+
+    fn cell_at(&self, u: f64, v: f64) -> Option<usize> {
+        let (r, c) = (u / self.cell + self.rows as f64 / 2.0, v / self.cell + self.cols as f64 / 2.0);
+        let i = (r >= 0.0 && c >= 0.0 && r < self.rows as f64 && c < self.cols as f64).then(|| r as usize * self.cols + c as usize)?;
+        (self.rough[i] > 0).then_some(i)
     }
 
     /// Height in metres and roughness (0 to 1) at a place from the middle.
@@ -108,6 +137,11 @@ mod tests {
             assert_eq!(ALL[i].name, name);
         }
         assert_eq!(ALL.len(), CESSNA + 1);
+        assert_eq!(ALL.iter().filter_map(|m| m.below).map(|b| 2 * b.0.len()).sum::<usize>(), BELLIES.len());
+        // The engines of a 757 hang below the wing: the lower side is much lower than the wing.
+        let m = &ALL[B757];
+        let gap = |v: f64| (-80..80).filter_map(|i| m.solid(f64::from(i) * 0.25, v)).map(|s| s.0).fold(f32::MAX, f32::min);
+        assert!(gap(6.6) < gap(11.0) - 1.0 && gap(-6.6) < gap(-11.0) - 1.0, "{} {}", gap(6.6), gap(11.0));
         // The real 747-400 is 70.7 m long and 64.4 m wide, with a tail of 19.4 m.
         let m = &ALL[B747];
         assert!((m.size().0 - 70.7).abs() < 1.5 && (m.size().1 - 64.4).abs() < 1.5 && (m.top - 19.4).abs() < 1.0);

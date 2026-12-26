@@ -240,6 +240,8 @@ hides the points behind it. In a lock, the radar puts two kinds of pulses betwee
 - Wideband pulses with a resolution of 0.3 or 0.5 m (less fine in the low bands). They give the range
   profile. While the target turns, the program adds the pulses with the correct phase for each pixel, and
   this is the ISAR image. A turn of 2 to 4° in X band gives the same resolution in the two directions.
+  Each aircraft has a map of its upper side and one of its lower side, with the wheels up. A line from each part to the
+  radar, with the true elevation, shows if the body hides that part.
   An image uses the pulses of the last 45 seconds.
 - A burst of 2048 pulses at 20.48 kHz. Its spectrum shows the engine lines. For the sideband sound,
   the burst is continuous. A notch removes the body line, and a filter keeps one sideband.

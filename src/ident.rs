@@ -94,8 +94,17 @@ struct Part {
     share: f64,
 }
 
-/// The parts of each type.
-static PARTS: LazyLock<Vec<Vec<Part>>> = LazyLock::new(|| {
+/// The parts of a type, with the heights from the mean height.
+struct Body {
+    parts: Vec<Part>,
+    /// The parts from here on are on the lower side.
+    under: usize,
+    /// Mean height, metres.
+    up: f64,
+}
+
+/// The upper and the lower side of each type.
+static PARTS: LazyLock<Vec<Body>> = LazyLock::new(|| {
     TYPES
         .iter()
         .map(|t| {
@@ -105,30 +114,30 @@ static PARTS: LazyLock<Vec<Vec<Part>>> = LazyLock::new(|| {
             let n = 4;
             let (rows, cols) = ((len / step).ceil() as i32, (wide / step).ceil() as i32);
             let mut out = vec![];
-            for i in 0..rows {
-                for j in 0..cols {
-                    // The strongest place in each square.
-                    let mut best: Option<Part> = None;
-                    for k in 0..n * n {
-                        let at = |a: i32, b: i32, l: f64| (f64::from(a) + (f64::from(b) + 0.5) / f64::from(n)) * step - l / 2.0;
-                        let (u, v) = (at(i, k / n, len), at(j, k % n, wide));
-                        if let Some((h, rough)) = m.at(u, v) {
-                            let share = 0.02 + f64::from(rough).powi(2);
-                            if best.is_none_or(|b| share > b.share) {
-                                best = Some(Part { pos: [-u, v, f64::from(h)], share });
+            let mut under = 0;
+            for side in 0..2 {
+                under = out.len();
+                for i in 0..rows {
+                    for j in 0..cols {
+                        // The strongest place in each square.
+                        let mut best: Option<Part> = None;
+                        for k in 0..n * n {
+                            let at = |a: i32, b: i32, l: f64| (f64::from(a) + (f64::from(b) + 0.5) / f64::from(n)) * step - l / 2.0;
+                            let (u, v) = (at(i, k / n, len), at(j, k % n, wide));
+                            if let Some((h, rough)) = if side == 0 { m.at(u, v) } else { m.under(u, v) } {
+                                let share = 0.02 + f64::from(rough).powi(2);
+                                if best.is_none_or(|b| share > b.share) {
+                                    best = Some(Part { pos: [-u, v, f64::from(h)], share });
+                                }
                             }
                         }
+                        out.extend(best);
                     }
-                    out.extend(best);
                 }
             }
-            let sum: f64 = out.iter().map(|p| p.share).sum();
             let up = out.iter().map(|p| p.pos[2]).sum::<f64>() / out.len() as f64;
-            for p in &mut out {
-                p.share /= sum;
-                p.pos[2] -= up;
-            }
-            out
+            out.iter_mut().for_each(|p| p.pos[2] -= up);
+            Body { parts: out, under, up }
         })
         .collect()
 });
@@ -143,28 +152,38 @@ fn along(p: &[f64; 3], l: &[f64; 3]) -> f64 {
     p[0] * l[0] + p[1] * l[1] + p[2] * l[2]
 }
 
-/// The parts of a type that the radar sees from one direction. The body hides parts behind it.
-fn seen(kind: usize, phi: f64) -> Vec<Part> {
+/// The parts of a type that the radar sees from one direction. `el`: the elevation of the target, so
+/// with a positive value the radar sees the lower side. The body hides parts behind it.
+fn seen(kind: usize, phi: f64, el: f64) -> Vec<Part> {
     let m = &models::ALL[TYPES[kind].model];
-    let parts = &PARTS[kind];
-    let up = {
-        // The heights of the parts are from their mean.
-        let p = &parts[0];
-        m.at(-p.pos[0], p.pos[1]).map_or(0.0, |h| f64::from(h.0)) - p.pos[2]
-    };
-    // To the radar, in the axes of the model.
-    let (du, dv) = (phi.cos(), -phi.sin());
-    parts
+    let body = &PARTS[kind];
+    // To the radar, in the axes of the model. The line goes down when the radar is lower.
+    let (du, dv, fall) = (phi.cos(), -phi.sin(), el.tan());
+    let mut out: Vec<Part> = body
+        .parts
         .iter()
-        .map(|p| {
-            let h = (p.pos[2] + up) as f32;
-            let hidden = (2..90).any(|i| {
-                let d = f64::from(i) * 0.6;
-                m.at(-p.pos[0] + du * d, p.pos[1] + dv * d).is_some_and(|q| q.0 > h + 0.8)
+        .enumerate()
+        .map(|(i, p)| {
+            let (u, v, h) = (-p.pos[0], p.pos[1], p.pos[2] + body.up);
+            // A thin part, as a wing, has a side that turns away from the radar. Its edges show a little.
+            let away = if i < body.under { el } else { -el };
+            let thin = m.solid(u, v).is_none_or(|s| s.1 - s.0 < 1.5);
+            let turned = if thin && away > 0.0 { (1.0 - away / 0.14).max(0.06) } else { 1.0 };
+            // The first metre is the part itself. The line can go through a thin wing between two
+            // steps, so also look if it goes from one side of the body to the other.
+            let over = i < body.under;
+            let hidden = (3..130).any(|i| {
+                let d = f64::from(i) * 0.4;
+                let z = (h - d * fall) as f32;
+                m.solid(u + du * d, v + dv * d).is_some_and(|s| z > s.0 + 0.4 && z < s.1 - 0.4 || if over { z < s.0 } else { z > s.1 })
             });
-            Part { share: p.share * if hidden { 0.06 } else { 1.0 }, ..*p }
+            Part { share: p.share * if hidden { 0.06 } else { turned }, ..*p }
         })
-        .collect()
+        .collect();
+    // The radar cross-section of the type is that of what the radar sees.
+    let sum: f64 = out.iter().map(|p| p.share).sum();
+    out.iter_mut().for_each(|p| p.share /= sum);
+    out
 }
 
 /// Range cells of the profiles.
@@ -359,7 +378,7 @@ pub struct Ident {
     seen: f64,
     /// Error of the aspect that the track gives.
     error: f64,
-    visible: (f64, usize, Vec<Part>),
+    visible: (f64, usize, Vec<Part>, f64),
     mean: Vec<f32>,
     weight: f32,
     spectrum: Vec<f32>,
@@ -391,7 +410,7 @@ impl Ident {
             told: 0.0,
             seen: 0.0,
             error: 0.0,
-            visible: (9.0, 0, vec![]),
+            visible: (9.0, 0, vec![], 0.0),
             mean: vec![],
             weight: 0.0,
             spectrum: vec![],
@@ -423,7 +442,7 @@ impl Ident {
         self.pulses.clear();
         (self.phi, self.told, self.seen) = (phi, now, now);
         self.error = f64::from(self.rng.cn().re) * 0.03;
-        self.visible = (9.0, 0, vec![]);
+        self.visible = (9.0, 0, vec![], 0.0);
         self.mean = vec![0.0; self.cells.n];
         self.weight = 0.0;
         self.spectrum = vec![];
@@ -446,8 +465,8 @@ impl Ident {
             self.start(now, t.id, hw, phi);
         }
         let ty = &TYPES[t.kind];
-        if self.visible.1 != t.kind || wrap(self.visible.0 - phi).abs() > 0.05 {
-            self.visible = (phi, t.kind, seen(t.kind, phi));
+        if self.visible.1 != t.kind || wrap(self.visible.0 - phi).abs() > 0.05 || (self.visible.3 - l.el).abs() > 0.02 {
+            self.visible = (phi, t.kind, seen(t.kind, phi, l.el), l.el);
         }
         // An echo of one square metre has this strength for a time `s` on the target.
         const DUTY: f64 = 0.05;
@@ -601,7 +620,7 @@ impl Ident {
     fn library(&self, kind: usize, phi: f64, el: f64) -> Vec<f32> {
         let sight = sight(phi, el);
         let mut out = vec![0f32; self.cells.n];
-        for p in seen(kind, phi) {
+        for p in seen(kind, phi, el) {
             self.cells.add(&mut out, along(&p.pos, &sight), p.share as f32, true);
         }
         out
@@ -793,4 +812,31 @@ impl Ident {
 /// The type with this name.
 pub fn find(name: &str) -> Option<usize> {
     TYPES.iter().position(|t| t.name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A radar below the aircraft sees the engines below the wings. From above, the wing hides them.
+    #[test]
+    fn engines_show_from_below() {
+        for (name, engine) in [("757", 6.6), ("737", 4.9), ("KC-135", 8.3)] {
+            let k = find(name).unwrap();
+            let m = &models::ALL[TYPES[k].model];
+            // Lower parts of an engine where the top is the wing: as high as the wing beside it.
+            let below = |p: &Part| {
+                let (u, v) = (-p.pos[0], p.pos[1].abs());
+                let wing = |v: f64| m.solid(u, v).map_or(-9.0, |s| s.1);
+                (v - engine).abs() < 1.0 && (wing(engine + 1.8) - wing(v)).abs() < 0.6 && m.solid(u, v).is_some_and(|s| s.1 - s.0 > 1.2 && f64::from(s.0) > p.pos[2] + PARTS[k].up - 0.3)
+            };
+            // The line of sight goes to the left side of the aircraft, so that the engine at the right (positive) is far.
+            let part = |el: f64, side: f64| seen(k, 1.0, el).iter().filter(|p| below(p) && p.pos[1] * side > 0.0).map(|p| p.share).sum::<f64>() * 100.0;
+            let v = [-0.5, 0.04, 0.5].map(|el| [part(el, -1.0), part(el, 1.0)]);
+            println!("{name}: near and far engine below the wing, percent of the echo: from above {:.2?}, almost level {:.2?}, from below {:.2?}", v[0], v[1], v[2]);
+            assert!(v[2][0] > 0.1 && v[2][1] > 0.1);
+            assert!(v[0][0] < 0.35 * v[2][0] && v[0][1] < 0.35 * v[2][1]);
+            assert!(v[1][0] > 0.5 * v[2][0]);
+        }
+    }
 }

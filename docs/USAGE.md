@@ -201,6 +201,8 @@ In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in
 - `Hear` plays the sideband that has the box at the right. The radar moves it to the audio band, and
   the PRF tone stops. Push the button again to go back to the usual sound. `no lines` shows that the
   radar does not see the engine.
+- The image shows the side that the radar sees. From below, the engines are complete below the wings. From above, the wings
+  hide their rear part.
 - Pulse mode has no Doppler, so it has no ISAR image and no engine lines.
 
 ## A target that turns across the beam
