@@ -11,6 +11,7 @@
 
 use super::{Gates, hamming, share};
 use crate::dsp::C32;
+use crate::world::RE;
 use rustfft::{Fft, FftPlanner};
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -47,8 +48,11 @@ pub struct Patch {
     /// Phase between the channels for each m/s, and the radial speed that the samples do not have.
     pub lag: f64,
     pub base: f64,
-    /// The samples are not on the polar grid: gates in front of and behind the place have a bend.
-    pub curved: bool,
+    /// Power of ground with a sigma zero of 1 in one line of the image, for a window of 1.
+    pub unit: f64,
+    /// The patch comes from a strip. Its middle is where the Doppler is zero, so the range does not
+    /// change with the radial speed, and gates in front of and behind the place have a bend.
+    pub strip: bool,
     /// All pulses of a gate, and then the next gate.
     pub diff: Vec<C32>,
 }
@@ -93,9 +97,9 @@ pub struct Object {
 
 /// Work on all movers of the list. A strong mover can cover a weak one, so try again after its echo
 /// is gone. Returns the movers in focus and their places. `one` gives the place and the speed.
-pub fn all(list: &[Want], mut one: impl FnMut(&Want) -> Option<((f64, f64), f64)>) -> Vec<(u32, (f64, f64))> {
+/// `done`: the movers that are in focus already.
+pub fn all(list: &[Want], mut done: Vec<((f64, f64), f64)>, mut one: impl FnMut(&Want) -> Option<((f64, f64), f64)>) -> Vec<(u32, (f64, f64))> {
     let mut out = vec![];
-    let mut done: Vec<((f64, f64), f64)> = vec![];
     let mut left = list.to_vec();
     for _ in 0..3 {
         let n = left.len();
@@ -131,7 +135,7 @@ pub struct Fixed {
 /// Put all movers of a spotlight image in focus. `width`: columns of the image.
 pub fn spot(mut s: Patch, width: usize, list: &[Want]) -> Fixed {
     let mut out = Fixed { echo: vec![C32::default(); s.diff.len()], moved: vec![0.0; s.g.n * width], at: vec![] };
-    out.at = all(list, |m| {
+    out.at = all(list, vec![], |m| {
         let o = one(&s, m)?;
         for p in 0..s.m {
             let at = s.column(p);
@@ -153,6 +157,200 @@ pub fn spot(mut s: Patch, width: usize, list: &[Want]) -> Fixed {
     out
 }
 
+/// A part of a strip: the difference of the channels, pulse after pulse, and what the focus needs.
+pub struct Part {
+    pub lambda: f64,
+    pub g: Gates,
+    pub dx: f64,
+    pub px: f64,
+    pub band: f64,
+    pub y0: f64,
+    pub x0: f64,
+    pub look: (f64, f64),
+    pub alt: f64,
+    pub v: f64,
+    pub res: f64,
+    pub lag: f64,
+    /// Index of the first pulse.
+    pub first: i64,
+    pub diff: Vec<Arc<Vec<C32>>>,
+    /// Movers in focus before: the place in the image without a correction, and the speed.
+    pub done: Vec<((f64, f64), f64)>,
+}
+
+/// A mover for the strip.
+#[derive(Clone, Copy)]
+pub struct Pass {
+    pub id: u32,
+    /// The pulse at which its Doppler is zero, and its slant range and distance on the ground then.
+    pub pulse: i64,
+    pub r: f64,
+    pub d: f64,
+    /// Its true distance along the flight from the place at which the image shows it.
+    pub ahead: f64,
+    pub away: f64,
+    pub sigma: f64,
+}
+
+/// A mover of a strip in focus: how to correct the samples and the columns.
+pub struct Moved {
+    /// First pulse and first gate of the echo, and its number of gates.
+    pub pulse: i64,
+    pub gate: usize,
+    pub gates: usize,
+    pub echo: Vec<C32>,
+    pub part: Vec<C32>,
+    /// Column, gate, and power to add there.
+    pub power: Vec<(i64, usize, f32)>,
+}
+
+pub struct Strip {
+    pub moved: Vec<Moved>,
+    pub at: Vec<(u32, (f64, f64))>,
+    pub done: Vec<((f64, f64), f64)>,
+}
+
+impl Part {
+    /// Half of the aperture at a range, in pulses.
+    pub fn half(lambda: f64, band: f64, dx: f64, r: f64) -> i64 {
+        (lambda * r * band / 4.0 / dx).ceil() as i64
+    }
+    /// The slant range at which the radar passes the object: the image has it there.
+    fn pass(p: &Pass) -> f64 {
+        (p.r * p.r - p.ahead * p.ahead).max(1.0).sqrt()
+    }
+    /// The samples around a mover, without the change of range of a fixed place.
+    fn patch(&self, p: &Pass, gates: (usize, usize), planner: &mut FftPlanner<f32>) -> Patch {
+        let m = 2 * Self::half(self.lambda, self.band, self.dx, p.r) as usize;
+        let n = (m * 5 / 4).next_power_of_two();
+        let all = gates.1 - gates.0;
+        let nr = (all + 16).next_power_of_two();
+        let (fwd, inv) = (planner.plan_fft_forward(nr), planner.plan_fft_inverse(nr));
+        let from = (p.pulse - m as i64 / 2 - self.first) as usize;
+        let mut rows = vec![C32::default(); nr * m];
+        share(&mut rows, nr, |first, part| {
+            let mut scratch = vec![C32::default(); fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())];
+            for (i, row) in part.chunks_mut(nr).enumerate() {
+                row[..all].copy_from_slice(&self.diff[from + first + i][gates.0..gates.1]);
+                fwd.process_with_scratch(row, &mut scratch);
+                nearer(row, self.farther(p, m, first + i), self.g.dr, self.lambda, 1.0 / nr as f32);
+                inv.process_with_scratch(row, &mut scratch);
+            }
+        });
+        let mut g = self.g.clone();
+        g.r0 += gates.0 as f64 * g.dr;
+        g.n = all;
+        let mut patch = Patch {
+            lambda: self.lambda,
+            n,
+            m,
+            dphi: self.dx / p.d,
+            dv: self.lambda * p.r / (2.0 * self.dx * n as f64),
+            g,
+            centre: self.image(p),
+            rc: p.r,
+            cos: p.d / p.r,
+            look: self.look,
+            along: (0.0, 1.0),
+            d: p.d,
+            v: self.v,
+            time: m as f64 * self.dx / self.v,
+            res: self.res,
+            lag: self.lag,
+            base: p.away,
+            unit: self.dx,
+            strip: true,
+            diff: vec![C32::default(); n * all],
+        };
+        for (i, row) in rows.chunks(nr).enumerate() {
+            let c = patch.column(i);
+            for (g, v) in row[..all].iter().enumerate() {
+                patch.diff[g * n + c] = *v;
+            }
+        }
+        patch
+    }
+    /// The place at which the image shows the mover without a correction.
+    fn image(&self, p: &Pass) -> (f64, f64) {
+        (self.x0 + self.look.0 * p.d, self.y0 + p.pulse as f64 * self.dx)
+    }
+    /// The change of range of a fixed place at a pulse of the patch.
+    fn farther(&self, p: &Pass, m: usize, i: usize) -> f64 {
+        p.r.hypot((m as f64 / 2.0 - i as f64) * self.dx) - p.r
+    }
+    /// The true place on a flat ground, which is how the image is drawn.
+    fn true_place(&self, p: &Pass, at: (f64, f64)) -> (f64, f64) {
+        let up = (at.0 - self.x0) * self.look.0 - p.d;
+        let r = Self::pass(p) + up * p.d / p.r;
+        let mut d = p.d;
+        for _ in 0..4 {
+            d = (r * r - (self.alt + d * d / (2.0 * RE)).powi(2)).max(1.0).sqrt();
+        }
+        (self.x0 + self.look.0 * d, at.1 + p.ahead)
+    }
+}
+
+/// Put movers of a strip in focus.
+pub fn strip(mut s: Part, list: &[Pass]) -> Strip {
+    let planner = &mut FftPlanner::<f32>::new();
+    let mut out = Strip { moved: vec![], at: vec![], done: vec![] };
+    let want: Vec<Want> = list.iter().map(|p| Want { id: p.id, at: s.image(p), away: p.away, sigma: p.sigma }).collect();
+    let find = |id: u32| list.iter().find(|p| p.id == id);
+    let before = std::mem::take(&mut s.done);
+    let at = all(&want, before, |w| {
+        let p = find(w.id)?;
+        let reach = (HALF + 60.0) * p.d / p.r / s.g.dr + 8.0;
+        let mid = s.g.pos(p.r);
+        let gates = ((mid - reach).max(0.0) as usize, ((mid + reach).max(0.0) as usize).min(s.g.n));
+        if gates.1 < gates.0 + 16 {
+            return None;
+        }
+        let patch = s.patch(p, gates, planner);
+        let m = patch.m;
+        let o = one(&patch, w)?;
+        // Back to the samples of the strip, with the change of range.
+        let all = o.gates;
+        let nr = (all + 16).next_power_of_two();
+        let (fwd, inv) = (planner.plan_fft_forward(nr), planner.plan_fft_inverse(nr));
+        let back = |x: &[C32]| {
+            let mut v = vec![C32::default(); nr * m];
+            share(&mut v, nr, |first, part| {
+                let mut scratch = vec![C32::default(); fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())];
+                for (i, row) in part.chunks_mut(nr).enumerate() {
+                    let k = first + i;
+                    row[..all].copy_from_slice(&x[k * all..(k + 1) * all]);
+                    fwd.process_with_scratch(row, &mut scratch);
+                    nearer(row, -s.farther(p, m, k), s.g.dr, s.lambda, 1.0 / nr as f32);
+                    inv.process_with_scratch(row, &mut scratch);
+                }
+            });
+            v.chunks(nr).flat_map(|r| r[..all].iter().copied()).collect::<Vec<C32>>()
+        };
+        let (echo, part) = (back(&o.echo), back(&o.part));
+        let (pulse, gate) = (p.pulse - m as i64 / 2, gates.0 + o.first);
+        for (i, row) in part.chunks(all).enumerate() {
+            let line = Arc::make_mut(&mut s.diff[(pulse - s.first) as usize + i]);
+            line[gate..gate + all].iter_mut().zip(row).for_each(|(v, e)| *v -= e);
+        }
+        let near = (Part::pass(p) - p.r) / s.g.dr;
+        let y = p.pulse as f64 * s.dx + p.ahead;
+        let power = o
+            .power
+            .iter()
+            .filter_map(|(g, j, v)| {
+                let g = (gates.0 + g) as f64 + near;
+                let c = ((y + f64::from(*j) * patch.dv) / s.px).floor() as i64;
+                (g > 0.0 && g < s.g.n as f64 - 1.0).then_some((c, g.round() as usize, v * (patch.dv / s.px) as f32))
+            })
+            .collect();
+        out.moved.push(Moved { pulse, gate, gates: all, echo, part, power });
+        out.done.push((o.at, o.away));
+        Some((o.at, o.away))
+    });
+    out.at = at.into_iter().filter_map(|(id, at)| Some((id, s.true_place(find(id)?, at)))).collect();
+    out
+}
+
 struct Work<'a> {
     s: &'a Patch,
     lambda: f64,
@@ -168,6 +366,16 @@ struct Work<'a> {
     window: Vec<f32>,
 }
 
+/// Move a range spectrum nearer by `d` metres, correct the phase for it, and multiply it with `k`.
+fn nearer(row: &mut [C32], d: f64, dr: f64, lambda: f64, k: f32) {
+    let n = row.len();
+    let (step, phase) = (TAU * d / dr / n as f64, 2.0 * TAU / lambda * d);
+    for (j, v) in row.iter_mut().enumerate() {
+        let f = if j < n / 2 { j as f64 } else { j as f64 - n as f64 };
+        *v *= C32::from_polar(k, ((phase + step * f) % TAU) as f32);
+    }
+}
+
 impl Work<'_> {
     /// Range lines of all pulses without the radial motion `a`: pulse after pulse.
     fn still(&self, a: f64) -> Vec<C32> {
@@ -181,20 +389,12 @@ impl Work<'_> {
         });
         x
     }
-    /// Move a range spectrum nearer by the change of range, and correct the phase for it.
     fn shift(&self, row: &mut [C32], away: f64, sign: f64) {
-        let d = sign * away * self.s.cos;
-        let step = TAU * d / self.s.g.dr / self.nr as f64;
-        let phase = 2.0 * TAU / self.lambda * d;
-        let k = 1.0 / (self.nr as f32).sqrt();
-        for (j, v) in row.iter_mut().enumerate() {
-            let f = if j < self.nr / 2 { j as f64 } else { j as f64 - self.nr as f64 };
-            *v *= C32::from_polar(k, ((phase + step * f) % TAU) as f32);
-        }
+        nearer(row, sign * away * self.s.cos, self.s.g.dr, self.lambda, 1.0 / (self.nr as f32).sqrt());
     }
     fn bend(&self, p: usize, gate: usize, b: f64) -> f32 {
         let (t, ph) = self.pulses[p];
-        let curve = if self.s.curved { (self.s.g.pos(self.s.rc) - (self.first + gate) as f64) * self.s.g.dr * ph * ph / 2.0 } else { 0.0 };
+        let curve = if self.s.strip { (self.s.g.pos(self.s.rc) - (self.first + gate) as f64) * self.s.g.dr * (self.s.cos * ph).powi(2) / 2.0 } else { 0.0 };
         (2.0 * TAU / self.lambda * (self.s.cos * b * t * ph + curve) % TAU) as f32
     }
     /// The image of one gate.
@@ -284,16 +484,21 @@ pub fn one(s: &Patch, m: &Want) -> Option<Object> {
     // Speeds of ground traffic, with steps that bend the phase by about one radian.
     let edge = s.time / 2.0 * s.m as f64 / 2.0 * s.dphi * 2.0 * TAU / lambda * s.cos;
     let step = (1.2 / edge).clamp(0.05, 3.0);
-    let mut x = w.still(m.away);
+    let away = if s.strip { 0.0 } else { m.away };
+    let mut x = w.still(away);
     let b = best(&list(0.0, step, (12.0 / step).ceil() as i32), |b| score(&x, b))?;
     // The range changes by about half a pixel at the end of the aperture for each step.
     let fine = (0.6 * s.res / s.time).min(0.4);
-    let a = best(&list(m.away, fine, 4), |a| score(&w.still(a), b))?;
-    x = w.still(a);
+    let a = if s.strip { away } else { best(&list(away, fine, 4), |a| score(&w.still(a), b))? };
+    if !s.strip {
+        x = w.still(a);
+    }
     let b = best(&list(b, step / 2.0, 4), |b| score(&x, b))?;
     // The two speeds have an effect on each other, so do it again with small steps.
-    let a = best(&list(a, fine / 2.0, 2), |a| score(&w.still(a), b)).unwrap_or(a);
-    x = w.still(a);
+    let a = if s.strip { a } else { best(&list(a, fine / 2.0, 2), |a| score(&w.still(a), b)).unwrap_or(a) };
+    if !s.strip {
+        x = w.still(a);
+    }
     let b = best(&list(b, step / 4.0, 3), |b| score(&x, b)).unwrap_or(b);
     let mut img = w.image(&x, b, (0, all));
     drop(x);
@@ -364,7 +569,7 @@ pub fn one(s: &Patch, m: &Want) -> Option<Object> {
     img.iter_mut().zip(&keep).for_each(|(v, k)| if !*k { *v = C32::default() });
 
     // Power for the image: ground with a sigma zero of 1 has a power of 1.
-    let e = w.window.iter().map(|v| v * v).sum::<f32>() * size as f32 * s.dv as f32 * part.norm_sqr();
+    let e = w.window.iter().map(|v| v * v).sum::<f32>() * s.unit as f32 * part.norm_sqr();
     let mut power = vec![];
     // The gates are too coarse for a move by a part of a gate, which gives lines in range. A taper
     // on the range spectrum removes them. It makes the object a little wider.
@@ -428,5 +633,5 @@ pub fn one(s: &Patch, m: &Want) -> Option<Object> {
         full.extend(row[..all].iter().map(|v| v * k));
     }
     let at = (s.centre.0 + look.0 * u + along.0 * c, s.centre.1 + look.1 * u + along.1 * c);
-    Some(Object { at, away: a, power, first: gates.0, gates: all, echo: full, part })
+    Some(Object { at, away: s.base + a, power, first: gates.0, gates: all, echo: full, part })
 }
