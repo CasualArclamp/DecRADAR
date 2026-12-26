@@ -1175,13 +1175,14 @@ impl Engine {
         // FM ranging moves the clutter up in frequency by its delay. A closing target is
         // above the clutter and farther away, so it moves up more and stays clear.
         let reach = if self.ctl.platform == Platform::Ground { 45e3 } else { 90e3 };
-        let high = notch + w.ramp * 2.0 * reach / C;
+        let shift = w.ramp * 2.0 * reach / C;
+        let (low, high) = (-notch + shift.min(0.0), notch + shift.max(0.0));
         // Very strong ground near the radar leaks into all filters of its gate. The leak is 80 to
         // 115 dB below the ground, so an echo must be stronger. HPRF folds all ranges together.
         let leak: Vec<f32> = power.chunks_exact(n).map(|r| if ng < 40 { 0.0 } else { LEAK * r.iter().copied().fold(0.0, f32::max) }).collect();
         for k in 0..n {
             let f = circ(k as f64 * bin, w.prf());
-            if f > -notch && f < high {
+            if f > low && f < high {
                 continue;
             }
             let at = |g: usize, k: usize| power[(g % ng) * n + k % n];
@@ -1394,6 +1395,11 @@ impl Engine {
                     let mut waves = wave::dwell(self.mode(), self.ctl.scale, self.turn);
                     if self.ctl.velocity && self.mode() == Mode::Hprf {
                         waves.truncate(1);
+                    }
+                    // The FM slope moves far ground through many filters. When the beam sees the
+                    // ground, the slope goes down: the ground then moves away from closing targets.
+                    if self.ctl.platform == Platform::Airborne && self.scan_el() < 0.5 * self.hw.bw_el {
+                        waves.iter_mut().zip([0.0, -0.5, -1.0]).for_each(|(w, k)| w.ramp = k * wave::RAMP);
                     }
                     self.turn += 1;
                     self.dwell = Some(Dwell { waves, next: 0, dets: vec![], beams: vec![] });
@@ -1770,19 +1776,19 @@ impl Engine {
             Mode::Hprf => {
                 let mut out: Vec<Plot> = vec![];
                 let bin = d.waves[0].prf() / d.waves[0].pulses as f64;
-                let k = d.waves[1].ramp;
+                let (k, twice) = (d.waves[1].ramp, d.waves[2].ramp / d.waves[1].ramp);
                 for a in &d.dets[0] {
-                    // One ramp moves the line by s, the double ramp by 2s: s gives the range.
+                    // One slope moves the line by s, the double slope by 2s: s gives the range.
                     let mut best: Option<(f64, f64, Det, Det)> = None;
                     for b in &d.dets[1] {
                         let s = b.f - a.f;
-                        if s < 0.0 || s / k * C / 2.0 > max || (a.g - b.g).abs() > 1.6 || !together(0, a, 1, b) {
+                        if s / k < 0.0 || s / k * C / 2.0 > max || (a.g - b.g).abs() > 1.6 || !together(0, a, 1, b) {
                             continue;
                         }
                         for c in &d.dets[2] {
-                            let e = (c.f - a.f - 2.0 * s).abs();
+                            let e = (c.f - a.f - twice * s).abs();
                             if e < 1.5 * bin && (a.g - c.g).abs() <= 1.6 && together(0, a, 2, c) && best.is_none_or(|x| e < x.0) {
-                                best = Some((e, (s + 2.0 * (c.f - a.f)) / 5.0, *b, *c));
+                                best = Some((e, (s + twice * (c.f - a.f)) / (1.0 + twice * twice), *b, *c));
                             }
                         }
                     }

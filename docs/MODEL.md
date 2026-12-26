@@ -58,6 +58,11 @@ beam, or to the track antenna, when the angle is good. The track antenna must al
 | MPRF | 9.9 to 16.4 kHz | 8 × 64 pulses | 3 of 8 PRFs agree | 3 of 8 PRFs agree |
 | HPRF | 187 to 215 kHz | 3 × 2048 pulses | FM ranging | Direct |
 
+HPRF measures the range with FM: two of the three CPIs have a frequency slope, and the echo moves by an
+amount that shows the range. The slope also moves the ground, and far ground moves the most. When the beam
+of the aircraft radar sees the ground, the slope goes down. The ground then moves away from the targets that
+come nearer. A target with a low closing speed at a long range can still go into the notch.
+
 On the 160 nm scale, Pulse has 14 pulses and LPRF has 32. In a lock the engine selects a PRF that
 keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
 
