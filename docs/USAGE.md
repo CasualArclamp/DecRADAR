@@ -70,7 +70,7 @@ column at the left has these tabs:
 |---|---|
 | B-SCOPE | Azimuth (horizontal) and range (vertical). HPRF velocity search shows closure. |
 | RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. The two blue lines are the clutter notch, and LPRF has them only at the ranges where the beam sees the ground. Pulse mode shows an A-scope here. |
-| MAP | The ground, the beam and the tracks. North is up. Click a track to lock it. |
+| MAP | The ground, the beam and the tracks. North is up. Click a track to select it, and double-click it to lock it. |
 | HEIGHT | Click `HEIGHT` in the title to show it in place of the map. Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
 | WATERFALL | Doppler or range against time, 60 rows each second. |
 
@@ -118,7 +118,8 @@ Pulse mode shows no single echoes there, because most of them are the ground.
 
 | Key | Action |
 |---|---|
-| Left click | Lock the track or plot at this place. Pulse mode: the strongest echo there |
+| Left click | Select the track at this place and show its ID display. The scan continues |
+| Double click | Lock the track or plot at this place (STT). Pulse mode: the strongest echo there |
 | Drag on RANGE-DOPPLER | Lock the strongest signal in the box |
 | Shift + click | Hold this place. The dish stays there and tracks nothing |
 | Right click | Move the cursor |
@@ -224,7 +225,8 @@ yourself, drag a box over it. A click makes a small box.
 ## Type of the target
 
 Each target is one of 12 aircraft: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60 or Cessna 172.
-In a lock, the ID display takes the place of the map. Click `MAP` or `HEIGHT` in its title to go back.
+In a lock, the ID display takes the place of the map. It also appears when you select a track with one click.
+An `Array` then finds the type with its track beams, and other antennas need a lock for it. `Esc` ends the selection. Click `MAP` or `HEIGHT` in its title to go back.
 
 - NCTR gives the type with its probability. Green is a safe decision, and `UNKNOWN` is not safe.
 - `ENGINE LINES` shows the lines of the compressor, the propeller or the rotor. The radar sees a compressor

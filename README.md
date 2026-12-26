@@ -38,7 +38,7 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 2. Start `exe\decradar.exe`.
 3. Select a dish and push `START RADAR`.
 4. Select a mode.
-5. Click a track on the B-scope to lock it.
+5. Click a track on the B-scope to select it, and double-click it to lock it.
 
 ## More information
 
