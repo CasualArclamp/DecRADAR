@@ -1180,7 +1180,10 @@ impl Sar {
         // The bandwidth of the pulse is 1 GHz at most.
         let sharp = set.res.max(0.15 / cos);
         let mut across = sharp;
-        while time(across) > if ahead { 20.0 } else { 14.0 } || a + turn(across) > limit.min(PI - 0.2) || turn(across) > 1.0 {
+        // A box for fine detail always gets the finest image that the flight path permits: the radar looks at
+        // it for as long as that needs, to one minute.
+        let most = if detail.is_some() { 60.0 } else if ahead { 20.0 } else { 14.0 };
+        while time(across) > most || a + turn(across) > limit.min(PI - 0.2) || turn(across) > 1.0 {
             across *= 1.1;
         }
         let res = if ahead { sharp.max(across / 4.0) } else { across };
