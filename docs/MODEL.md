@@ -51,18 +51,21 @@ beam, or to the track antenna, when the angle is good. The track antenna must al
 
 ## Real radars
 
-The values are in `src/radars.rs`. Public sources give the modes and the X band. The beam of the AN/APQ-120
-(3.7°) and its scan of 120° are published too. The other values are estimates:
+The values are in `src/radars.rs`. Public sources give the X band and most of the modes. A forum gives
+1 kW mean power, a duty cycle of 44 % and a largest range of 62 nm for the AN/AWG-10. The MPRF of the AN/APG-71,
+the LPRF of the AN/APG-82(V)1 and the other values are estimates:
 
 | Radar | Antenna | Peak power | Loss against the nose antenna | Range, 5 m² |
 |---|---|---|---|---|
-| AN/APQ-120 | Cassegrain, 0.56 m | 80 kW | +13 dB | 48 nm |
+| AN/AWG-10A | Cassegrain, 0.81 m | 2.3 kW | -0.9 dB | 63 nm |
 | AN/AWG-9 | Flat, 0.91 m | 10 kW | -4 dB | 110 nm |
+| AN/APG-71 | Flat, 0.91 m | 10 kW | -6 dB | 122 nm |
 | AN/APG-63 | Flat, 0.91 m | 5.2 kW | -1 dB | 83 nm |
+| AN/APG-82(V)1 | Flat, 0.91 m | 20 kW | -6 dB | 143 nm |
 | Captor-E | Flat, 0.70 m | 14 kW | -5 dB | 100 nm |
 
 The loss contains the receiver, the integration and the pulse length. The pulses and the PRFs are those of this
-program, not those of the real radars. The Captor-E moves its beam as a mechanical antenna does: the fast
+program, not those of the real radars. The Captor-E and the AN/APG-82(V)1 move their beams as a mechanical antenna does: the fast
 electronic scan is not in the model. `Modern DSP` assumes that the processor measures the phase of each
 transmitted pulse. The Doppler modes and SAR need this.
 

@@ -1495,9 +1495,13 @@ fn real_radars_have_only_their_modes() {
         c.fit()
     };
     let f4 = c("f4", Mode::Mprf, false);
-    assert!(f4.mode == Mode::Pulse && !f4.auto_prf && !f4.mti && !f4.mapping() && f4.scan == 60.0 && !f4.digital());
+    assert!(f4.mode == Mode::Hprf && f4.allows(Mode::Pulse) && !f4.auto_prf && !f4.mti && !f4.mapping() && f4.scan == 60.0 && !f4.digital());
     let f14 = c("f14", Mode::Lprf, false);
     assert!(f14.mode == Mode::Hprf && !f14.auto_prf && !f14.mapping() && f14.allows(Mode::Pulse) && !f14.allows(Mode::Mprf));
+    let f14d = c("f14d", Mode::Lprf, false);
+    assert!(f14d.mode == Mode::Mprf && f14d.auto_prf && f14d.mapping() && f14d.digital() && f14d.allows(Mode::Pulse) && f14d.scan == 65.0);
+    let ex = c("f15ex", Mode::Lprf, false);
+    assert!(ex.mode == Mode::Lprf && ex.mapping() && ex.scan == 60.0 && ex.sar.kind == decradar::sar::Type::Spot);
     let f15 = c("f15", Mode::Pulse, false);
     assert!(f15.mode == Mode::Mprf && f15.auto_prf && !f15.mapping());
     let eu = c("typhoon", Mode::Lprf, false);
@@ -1516,9 +1520,8 @@ fn real_radars_lock_a_target() {
         for (i, r) in RADARS.iter().enumerate() {
             for &mode in r.modes {
                 t.spawn(move || {
-                    let c = Controls { mode, radar: Some(i), antenna: r.antenna(), clutter: true, ..Controls::default() };
+                    let c = Controls { mode, radar: Some(i), antenna: r.antenna(), clutter: true, tilt: 2.5, ..Controls::default() };
                     let hw = c.beams()[0];
-                    // The Phantom in Pulse mode sees this target in some scans only, so the seed is important.
                     let mut e = Engine::new(c, 1);
                     e.command(Cmd::Spawn(26_000.0 * 0.3048, 22.0 * 1852.0, 2, Turn::Hot));
                     let (mut held, mut n) = (0, 0);
