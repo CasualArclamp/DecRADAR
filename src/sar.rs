@@ -568,7 +568,7 @@ impl Sar {
     /// No echo for the time `dt`.
     fn quiet(&mut self, dt: f64) -> f64 {
         let n = (dt * 1000.0).round().max(1.0) as usize;
-        self.echo = Some(Echo { iq: (0..n).map(|_| self.rng.cn() * 0.1).collect(), prf: n as f64 / dt, shift: Some(0.0), pitch: 400.0 });
+        self.echo = Some(Echo { iq: (0..n).map(|_| self.rng.cn() * 0.1).collect(), prf: n as f64 / dt, shift: Some(0.0), pitch: 400.0, level: false });
         dt
     }
 
@@ -722,7 +722,7 @@ impl Sar {
         let iq: Vec<C32> = (0..pulses).filter_map(|i| s.raw.1.get((s.now + i - s.raw.0) as usize).map(|p| p[mid])).collect();
         let level = iq.iter().map(|c| c.norm_sqr()).sum::<f32>() / iq.len() as f32;
         let k = 0.5 / level.max(1e-20).sqrt();
-        self.echo = Some(Echo { iq: iq.iter().map(|c| c * k).collect(), prf: v / s.dx, shift: Some(0.0), pitch: 420.0 });
+        self.echo = Some(Echo { iq: iq.iter().map(|c| c * k).collect(), prf: v / s.dx, shift: Some(0.0), pitch: 420.0, level: false });
         s.now += pulses;
         let wait = self.strip_movers(n, s);
         let margin = (STRIP_SIDE / s.dx) as i64;
@@ -1342,7 +1342,7 @@ impl Sar {
         }
         let level = iq.iter().map(|c| c.norm_sqr()).sum::<f32>() / iq.len() as f32;
         let k = 0.5 / level.max(1e-20).sqrt();
-        self.echo = Some(Echo { prf: iq.len() as f64 / DT, iq: iq.into_iter().map(|c| c * k).collect(), shift: Some(0.0), pitch: 420.0 });
+        self.echo = Some(Echo { prf: iq.len() as f64 / DT, iq: iq.into_iter().map(|c| c * k).collect(), shift: Some(0.0), pitch: 420.0, level: false });
         (DT, true)
     }
 
@@ -1552,7 +1552,7 @@ impl Sar {
         self.spectrum = Some((level(&line), level(&range)));
         self.span = d.prf;
         let k = 0.5 / (d.echo.iter().map(|c| c.norm_sqr()).sum::<f32>() / d.echo.len() as f32).max(1e-20).sqrt();
-        self.echo = Some(Echo { iq: d.echo.iter().map(|c| c * k).collect(), prf: d.prf, shift: Some(0.0), pitch: 420.0 });
+        self.echo = Some(Echo { iq: d.echo.iter().map(|c| c * k).collect(), prf: d.prf, shift: Some(0.0), pitch: 420.0, level: false });
         self.message = None;
         if s.beam * s.dir >= most {
             s.dir = -s.dir;
@@ -1778,7 +1778,7 @@ impl Sar {
         let all = s.rest.len();
         let long = (0.15 * s.prf) as usize;
         let n = if all <= long { all } else { all / all.div_ceil(long) };
-        self.echo = Some(Echo { iq: s.rest.drain(..n).collect(), prf: s.prf, shift: Some(0.0), pitch: 420.0 });
+        self.echo = Some(Echo { iq: s.rest.drain(..n).collect(), prf: s.prf, shift: Some(0.0), pitch: 420.0, level: false });
         n as f64 / s.prf
     }
 

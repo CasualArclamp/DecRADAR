@@ -63,6 +63,9 @@ amount that shows the range. The slope also moves the ground, and far ground mov
 of the aircraft radar sees the ground, the slope goes down. The ground then moves away from the targets that
 come nearer. A target with a low closing speed at a long range can still go into the notch.
 
+LPRF keeps its PRF for one sweep of the scan (2 s or more), and uses the other PRF when it scans the same bar again. A target that is blind at one
+PRF then shows at the other. The line of an aircraft stays at one place while the beam passes it.
+
 The clutter notch removes the ground in the main beam. In LPRF, each gate has the ground of a known range, so the
 aircraft radar calculates how strong the ground can be there: from the altitude, the beam and the power. Gates in
 which the ground is below the noise have no notch. Ground beyond the pulse interval folds in, so a level beam
