@@ -1541,25 +1541,38 @@ fn real_radars_lock_a_target() {
     });
 }
 
-/// With some bars, each bar goes from left to right, from the top bar to the bottom bar, as on a TV.
+/// The beam goes to and fro from the top bar to the bottom bar. Then it goes up to the top left.
 #[test]
 fn scan_goes_from_the_top_left() {
     for p in [Platform::Airborne, Platform::Ground] {
         let c = Controls { mode: Mode::Mprf, platform: p, antenna: Antenna::of(p), scan: 20.0, bars: 4, tilt: 6.0, traffic: false, ..Default::default() };
         let mut e = Engine::new(c, 1);
-        let (mut order, mut az, mut wrong) = (vec![], 0.0, 0);
-        while order.len() < 9 && e.world.time < 60.0 {
-            let plots = e.view(0.0);
-            if order.last() != Some(&plots.bar) {
-                order.push(plots.bar);
-            } else if p == Platform::Airborne && plots.az < az {
-                wrong += 1;
+        // Each bar with the azimuth at its start and at its end.
+        let mut bars: Vec<(usize, f64, f64)> = vec![];
+        while bars.len() < 10 && e.world.time < 60.0 {
+            let v = e.view(0.0);
+            let az = v.az.to_degrees();
+            match bars.last_mut() {
+                Some(b) if b.0 == v.bar => b.2 = az,
+                _ => bars.push((v.bar, az, az)),
             }
-            az = plots.az;
+            // From two bars to four: the scan must find its order again.
+            if bars.len() == 6 && e.ctl.bars == 4 {
+                e.control(Controls { bars: 2, ..e.ctl });
+            } else if bars.len() == 8 && e.ctl.bars == 2 {
+                e.control(Controls { bars: 4, ..e.ctl });
+            }
             e.step();
         }
-        assert_eq!(order, [3, 2, 1, 0, 3, 2, 1, 0, 3], "{p:?}");
-        assert_eq!(wrong, 0);
+        println!("{p:?} {bars:.0?}");
+        assert_eq!(bars[..5].iter().map(|b| b.0).collect::<Vec<_>>(), [3, 2, 1, 0, 3], "{p:?}");
+        for (k, b) in bars[1..5].iter().enumerate() {
+            let right = k % 2 == 1;
+            assert!((b.1 < -15.0) == right && (b.2 > 15.0) == right, "{p:?} {b:?}");
+        }
+        // The last complete bar has the correct direction again.
+        let b = bars[bars.len() - 2];
+        assert!((b.2 > 15.0) == (e.ctl.bars - 1 - b.0).is_multiple_of(2), "{p:?} {b:?}");
     }
 }
 

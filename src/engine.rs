@@ -664,8 +664,6 @@ pub struct Engine {
     az: f64,
     dir: f64,
     bar: usize,
-    /// The dish goes back from the end of a bar to the start of the next one. It makes no plots.
-    back: bool,
     turn: usize,
     /// Complete scans of all bars, and the time of the last one that counts. Short scans count together.
     sweeps: usize,
@@ -738,7 +736,6 @@ impl Engine {
             az: 0.0,
             dir: 1.0,
             bar: ctl.bars - 1,
-            back: false,
             turn: 0,
             sweeps: 0,
             swept: 0.0,
@@ -1690,12 +1687,6 @@ impl Engine {
         }
         let mut cpi = self.receive(wave, true_az, true_el);
         self.sounds(&cpi, true_az, true_el);
-        if self.stt.is_none() && self.back {
-            (self.dwell, self.first) = (None, None);
-            self.advance();
-            self.add_rows();
-            return;
-        }
         if self.stt.is_none() && let Some(d) = &mut self.dwell {
             d.heard.push((wave, cpi.ch[0].clone(), cpi.vm));
         }
@@ -2393,12 +2384,11 @@ impl Engine {
             None => {
                 // One beam step in the time of one dwell.
                 let dwell: f64 = wave::dwell(self.ctl.mode, self.ctl.scale, 0).iter().map(Wave::duration).sum();
-                let rate = if self.back { 9.0 } else { 0.7 * spread(self.hw.bw_az, el) / dwell };
-                let dir = if self.back { -1.0 } else { self.dir };
+                let rate = 0.7 * spread(self.hw.bw_az, el) / dwell;
                 let goal = if self.ctl.scan >= 180.0 {
                     a.count + 1.0
                 } else {
-                    a.count + dir * (self.ctl.scan.to_radians() + 0.01) - self.ctl.from_middle(a.count)
+                    a.count + self.dir * (self.ctl.scan.to_radians() + 0.01) - self.ctl.from_middle(a.count)
                 };
                 a.run(&d, goal, 0.0, rate, dur, &mut clicks);
                 e.run(&d, el, 0.0, 9.0, dur, &mut clicks);
@@ -2410,10 +2400,7 @@ impl Engine {
     /// Move the beam to the next position.
     fn advance(&mut self) {
         let span = self.ctl.scan.to_radians();
-        // With some bars, the beam scans as on a TV: each bar from left to right, from the top to the bottom.
-        let tv = self.ctl.bars > 1 && self.ctl.scan < 180.0;
         if let Some((az, _)) = self.ctl.steer {
-            self.back = false;
             self.az = wrap(if self.ctl.platform == Platform::Ground { self.dish.0.count } else { az.to_radians() });
             return;
         }
@@ -2421,15 +2408,7 @@ impl Engine {
             let az = wrap(self.dish.0.count);
             let end = if self.ctl.scan >= 180.0 { az < self.az - 3.0 } else { self.ctl.from_middle(az) * self.dir >= span };
             self.az = az;
-            if self.back {
-                // Some speed is necessary at the start of the bar, so the dish does not need to be exactly there.
-                self.back = self.ctl.scan < 180.0 && self.ctl.from_middle(az) > -span + 0.01;
-                self.dir = 1.0;
-            } else if end && tv {
-                self.back = self.dir > 0.0;
-                self.dir = 1.0;
-                self.end_bar();
-            } else if end {
+            if end {
                 self.dir = if self.ctl.scan >= 180.0 { 1.0 } else { -self.dir };
                 self.end_bar();
             }
@@ -2451,9 +2430,6 @@ impl Engine {
         if full {
             self.az -= 2.0 * span;
             self.dir = 1.0;
-        } else if tv {
-            self.az = mid - span;
-            self.dir = 1.0;
         } else {
             self.az = mid + self.dir * span;
             self.dir = -self.dir;
@@ -2462,7 +2438,13 @@ impl Engine {
     }
 
     fn end_bar(&mut self) {
-        // Bar 0 is the lowest one.
+        // The beam goes to and fro, from the top bar to the bottom bar (bar 0), and then up to the top left. So the top
+        // bar goes from left to right. After a change of the bars, one bar can have the wrong direction: scan it again.
+        let from_top = self.ctl.bars - 1 - self.bar;
+        let next = if from_top.is_multiple_of(2) { -1.0 } else { 1.0 };
+        if self.ctl.bars > 1 && self.ctl.scan < 180.0 && self.dir != next {
+            return;
+        }
         if self.bar > 0 {
             self.bar -= 1;
         } else {
