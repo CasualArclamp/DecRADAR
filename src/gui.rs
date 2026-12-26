@@ -690,8 +690,9 @@ impl App {
                 let far = self.u.far(hw.reach());
                 let mut text = format!("5 m² target to {far:.0} {}", self.u.dist);
                 if hw.array {
-                    let edge = crate::world::ARRAY_SCAN;
-                    text += &format!(" · {:.0} at {edge:.0}°", self.u.far(hw.steered(edge.to_radians(), 0.0).reach()));
+                    let edge = self.c.gimbal();
+                    // A short text: the column is narrow.
+                    text = format!("5 m² to {far:.0} {} · {:.0} at {edge:.0}°", self.u.dist, self.u.far(hw.steered(edge.to_radians(), 0.0).reach()));
                 }
                 ui.label(RichText::new(text).color(MUTED).small());
                 if own && a.power != 1.0 && ui.small_button("usual").clicked() {
@@ -831,7 +832,8 @@ impl App {
         let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
         let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: a.size > 1.5, plate: !ground, kind: a.kind };
         // An array does not move: only its beam does.
-        let pose = if a.kind == Kind::Array { Pose { az: 0.0, el: 0.0, ..pose } } else { pose };
+        let turn = a.turn.to_radians() as f32;
+        let pose = if a.kind == Kind::Array { Pose { az: pose.az.clamp(-turn, turn), el: 0.0, ..pose } } else { pose };
         let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
         self.draw_dish(ui, CARDS + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
         let p = ui.painter();
