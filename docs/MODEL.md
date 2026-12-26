@@ -43,11 +43,27 @@ efficiency × (π × diameter / wavelength)².
 | Dish | 70 | 0.60 | -30 and -40 dB |
 | Cassegrain | 65 | 0.66 | -26 and -38 dB |
 | Flat | 70 | 0.61 | -35 and -48 dB |
+| Array | 70 | 0.61 | -35 and -48 dB |
 
 The wide search feed lights one fifth of the dish height. So the beam is five times as high (30°
 maximum), and the gain is 7 dB lower. A lock starts with the search beam and changes to the pencil
 beam, or to the track antenna, when the angle is good. The track antenna must also get an echo of
 14 dB or more. The nose antenna has half of the power.
+
+## Array
+
+`Array` is a generic phased array from the textbooks. It is not a model of a real radar. The plate is fixed in
+the nose, and the beam moves to ±60° with no motors.
+
+- From an angle θ, the plate looks smaller by cos θ. The beam becomes wider by 1 / cos θ in that direction.
+- The gain decreases by cos θ to the power 1.5, one way. At 60° this is 4.5 dB, and 9 dB for the echo.
+  The detection range there is 60 % of the range on the axis.
+- The scan steps become larger with the beam, so the edges of the scan have fewer beams.
+- The beam can jump. Between two beams of the scan, one beam can go to a track. A new track gets a second
+  look immediately, and each track gets a look each second. Not more than each second beam goes to a track.
+- The B-scope shows a track beam in amber. Pulse mode has no track beams.
+
+The model does not have these parts: search during a lock, nulls against interference, and failed elements.
 
 ## Real radars
 

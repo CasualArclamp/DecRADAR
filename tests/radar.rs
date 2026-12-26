@@ -1541,6 +1541,69 @@ fn real_radars_lock_a_target() {
     });
 }
 
+/// An array loses gain and gets a wider beam when its beam points away from its axis.
+#[test]
+fn array_has_scan_loss() {
+    let p = Platform::Airborne;
+    let a = Antenna { kind: Kind::Array, ..Antenna::of(p) };
+    use decradar::world::Hardware;
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 0.02, "{a} {b}");
+    let hw = Hardware::new(p, &a, false);
+    let side = hw.steered(60f64.to_radians(), 0.0);
+    near(hw.gain_db - side.gain_db, 4.52);
+    near(side.bw_az / hw.bw_az, 2.0);
+    near(side.bw_el / hw.bw_el, 1.0);
+    near(side.reach() / hw.reach(), 0.6);
+    assert!(hw.steered(0.0, 0.0) == hw);
+    // An antenna that turns has no loss, and an array is not for a ground mount.
+    let flat = Hardware::new(p, &Antenna::of(p), false);
+    assert!(flat.steered(1.0, 0.0) == flat);
+    assert!(a.fit(Platform::Ground).kind == Kind::Flat);
+    let c = Controls { antenna: a, scan: 100.0, ..Default::default() }.fit();
+    assert!(c.scan == 60.0 && c.gimbal() == 60.0);
+}
+
+/// An array sends beams to its tracks between the beams of the scan: the tracks are newer, and they start earlier.
+#[test]
+fn array_updates_tracks_between_search_beams() {
+    let run = |kind: Kind| {
+        let p = Platform::Airborne;
+        let c = Controls { mode: Mode::Mprf, antenna: Antenna { kind, ..Antenna::of(p) }, scenario: Scenario::Raid, scan: 60.0, bars: 4, tilt: 0.0, ..Default::default() };
+        let r: Vec<(f64, f64, f64, usize)> = std::thread::scope(|q| {
+            (0..4u64).map(|seed| q.spawn(move || {
+                let mut e = Engine::new(c, seed);
+                let (mut age, mut n, mut first, mut beams) = (0.0, 0.0, f64::NAN, 0usize);
+                while e.world.time < 30.0 {
+                    e.step();
+                    let now = e.world.time;
+                    let firm: Vec<_> = e.tracks.iter().filter(|t| t.firm()).collect();
+                    if first.is_nan() && !firm.is_empty() {
+                        first = now;
+                    }
+                    if now > 12.0 {
+                        age += firm.iter().map(|t| now - t.last).sum::<f64>();
+                        n += firm.len() as f64;
+                        beams += usize::from(e.view(0.0).visit);
+                    }
+                }
+                // A track must be an aircraft.
+                let real = e.tracks.iter().filter(|t| t.firm()).filter(|t| e.world.targets.iter().any(|x| (x.pos[0] - t.pos[0]).hypot(x.pos[1] - t.pos[1]) < 3000.0)).count();
+                let all = e.tracks.iter().filter(|t| t.firm()).count();
+                assert!(all - real <= 1, "{kind:?} seed {seed}: {all} tracks, {real} real");
+                (age / n, first, e.view(0.0).frame_s, beams)
+            })).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let k = r.len() as f64;
+        let mean = (r.iter().map(|x| x.0).sum::<f64>() / k, r.iter().map(|x| x.1).sum::<f64>() / k, r.iter().map(|x| x.2).sum::<f64>() / k, r.iter().map(|x| x.3).sum::<usize>());
+        println!("{kind:?}: mean track age {:.2} s, first track at {:.1} s, frame {:.1} s, {} track beams", mean.0, mean.1, mean.2, mean.3);
+        mean
+    };
+    let (flat, array) = (run(Kind::Flat), run(Kind::Array));
+    assert!(flat.3 == 0 && array.3 > 50);
+    assert!(array.0 < 0.8 && array.0 < 0.5 * flat.0, "age {array:?} {flat:?}");
+    assert!(array.1 < flat.1, "first {array:?} {flat:?}");
+}
+
 /// The beam goes to and fro from the top bar to the bottom bar. Then it goes up to the top left.
 #[test]
 fn scan_goes_from_the_top_left() {

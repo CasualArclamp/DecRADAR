@@ -554,7 +554,9 @@ impl Sar {
     pub fn step(&mut self, w: &World, hw: &Hardware, set: Setup) -> f64 {
         // GMTI runs beside the image: its switch does not start the image again.
         // A box for fine detail also keeps the image, and it fixes the place that the radar chose.
-        let mut key = (Setup { gmti: false, detail: None, ..set }, w.own[2].to_bits(), *hw);
+        // The beam of an array changes with its direction. That does not start the image again.
+        let fixed = if hw.array { Hardware { bw_az: 0.0, bw_el: 0.0, gain_db: 0.0, scan_db: 0.0, ..*hw } } else { *hw };
+        let mut key = (Setup { gmti: false, detail: None, ..set }, w.own[2].to_bits(), fixed);
         if let (Some((old, ..)), Some(_)) = (&self.key, set.detail) && old.spot.is_none() {
             key.0.spot = None;
         }

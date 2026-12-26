@@ -656,7 +656,11 @@ impl App {
             a.ghz = usual;
         }
         slide(ui, "Carrier", &mut a.ghz, lo..=hi, 0.05, " GHz");
-        choice(ui, "Type", &mut a.kind, &Kind::ALL);
+        // Only the nose of an aircraft has a fixed array.
+        choice(ui, "Type", &mut a.kind, &Kind::ALL[..3]);
+        if p == Platform::Airborne {
+            choice(ui, " ", &mut a.kind, &Kind::ALL[3..]);
+        }
         a = a.fit(p);
         let (lo, hi) = a.limits(p);
         slide(ui, "Diameter", &mut a.size, lo..=hi, 0.05, " m");
@@ -682,8 +686,14 @@ impl App {
         if !self.select {
             ui.horizontal(|ui| {
                 tag(ui, "");
-                let far = self.u.far(Hardware::new(p, &a, self.edit_track).reach());
-                ui.label(RichText::new(format!("5 m² target to {far:.0} {}", self.u.dist)).color(MUTED).small());
+                let hw = Hardware::new(p, &a, self.edit_track);
+                let far = self.u.far(hw.reach());
+                let mut text = format!("5 m² target to {far:.0} {}", self.u.dist);
+                if hw.array {
+                    let edge = crate::world::ARRAY_SCAN;
+                    text += &format!(" · {:.0} at {edge:.0}°", self.u.far(hw.steered(edge.to_radians(), 0.0).reach()));
+                }
+                ui.label(RichText::new(text).color(MUTED).small());
                 if own && a.power != 1.0 && ui.small_button("usual").clicked() {
                     a.power = 1.0;
                 }
@@ -820,6 +830,8 @@ impl App {
         let narrow = self.view.as_ref().and_then(|v| v.stt).is_some_and(|s| s.narrow);
         let a = self.c.track.filter(|_| narrow).unwrap_or(self.c.antenna);
         let pose = Pose { az: crate::dsp::wrap(az) as f32, el: el as f32, mast: a.size > 1.5, plate: !ground, kind: a.kind };
+        // An array does not move: only its beam does.
+        let pose = if a.kind == Kind::Array { Pose { az: 0.0, el: 0.0, ..pose } } else { pose };
         let split = if ground { rect.max.x - 74.0 } else { rect.max.x };
         self.draw_dish(ui, CARDS + 1, Rect::from_min_max(rect.min + vec2(2.0, 18.0), pos2(split, rect.max.y - 18.0)), pose, 1.0);
         let p = ui.painter();
@@ -1324,6 +1336,10 @@ impl App {
             row(ui, OK, "FFT", format!("{} pts · {:.0} Hz", w.pulses, prf / w.pulses as f64));
         }
         row(ui, OK, "CFAR", format!("{} plots · {} tracks", v.plots.len(), v.tracks.len()));
+        if v.hw.array {
+            let beam = if v.stt.is_some() { "lock" } else if v.visit { "track beam" } else { "search beam" };
+            row(ui, if v.visit { AMBER } else { OK }, "Array", format!("{:+.1} dB · {:.1}° wide · {beam}", 2.0 * v.hw.scan_db, v.hw.bw_az.to_degrees()));
+        }
         load(ui);
     }
 
@@ -1534,7 +1550,7 @@ impl App {
                 hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("{} {:.0} {} {place}", t.name(), u.far(l.range), u.dist), &mut used);
             }
         }
-        p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, TRACE));
+        p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, if v.visit { AMBER } else { TRACE }));
         if v.dish.0.lost > 0 {
             // Where the dish really points.
             p.vline(at(v.dish.0.dish), s.plot.y_range(), Stroke::new(1.0, FAULT));

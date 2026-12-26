@@ -25,7 +25,7 @@ Options:
   --dish N           antenna diameter in metres
   --radar T          f4 | f14 | f14d | f15 | f15ex | typhoon: a real radar with only its own modes
   --modern           a modern processor for that radar: all modes, and SAR
-  --type T           dish | cassegrain | flat
+  --type T           dish | cassegrain | flat | array
   --track B,N        own antenna for the lock: band and diameter in metres
   --power N          peak transmit power in kW
   --feed F           wide | pencil: the search beam of the ground dish
@@ -116,6 +116,7 @@ fn parse() -> Result<Args, String> {
                     "dish" => Kind::Dish,
                     "cassegrain" => Kind::Cassegrain,
                     "flat" => Kind::Flat,
+                    "array" => Kind::Array,
                     o => return Err(format!("unknown antenna type '{o}'")),
                 });
             }
