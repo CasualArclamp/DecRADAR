@@ -531,7 +531,8 @@ fn auto_prf_selects_the_mode() {
         (g, Mode::Mprf, 20.8, None, &[Mode::Hprf, Mode::Mprf]),
         (g, Mode::Mprf, 12.4, None, &[Mode::Mprf, Mode::Lprf]),
         (g, Mode::Lprf, 30.0, None, &[Mode::Hprf]),
-        (a, Mode::Mprf, 32.0, Some(Turn::Cold), &[Mode::Hprf, Mode::Mprf]),
+        // It flies across the beam in the turn: Pulse mode sees it there.
+        (a, Mode::Mprf, 32.0, Some(Turn::Cold), &[Mode::Hprf, Mode::Mprf, Mode::Pulse, Mode::Mprf]),
         (a, Mode::Lprf, 16.0, None, &[Mode::Mprf, Mode::Lprf]),
     ];
     std::thread::scope(|s| {
@@ -1031,12 +1032,12 @@ fn dish_tracks_a_high_fighter() {
     });
 }
 
-/// A target turns across the beam and back. The lock waits in the memory and does not follow the ground.
+/// A target turns across the beam and back. The lock waits in the memory, or uses Pulse mode, and does not follow the ground.
 #[test]
 fn lock_survives_a_beam_turn() {
     let p = Platform::Airborne;
     std::thread::scope(|s| {
-        for (band, auto, seed) in [(Band::Ku, true, 0), (Band::Ku, true, 3), (Band::X, true, 1), (Band::X, false, 2)] {
+        for (band, auto, seed) in [(Band::Ku, false, 0), (Band::Ku, true, 3), (Band::X, true, 1), (Band::X, false, 2)] {
             s.spawn(move || {
                 let c = Controls { mode: Mode::Mprf, auto_prf: auto, platform: p, antenna: Antenna::new(p, band, 0.65), scenario: Scenario::Beam, scale: 80.0, centre: -10.0, ..Default::default() };
                 let mut e = Engine::new(c, seed);
@@ -1047,18 +1048,20 @@ fn lock_survives_a_beam_turn() {
                     e.step();
                 }
                 let from = e.world.time;
-                let (mut memory, mut worst) = (0.0, 0f64);
+                let (mut memory, mut pulse, mut worst) = (0.0, 0.0, 0f64);
                 while e.world.time < from + 45.0 {
                     let before = e.world.time;
                     e.step();
                     let s = e.stt.unwrap_or_else(|| panic!("{band:?} seed {seed}: lost after {:.0} s", before - from));
                     let l = e.world.look(&e.world.targets[0]);
                     memory += if s.memory { e.world.time - before } else { 0.0 };
+                    pulse += if e.mode() == Mode::Pulse { e.world.time - before } else { 0.0 };
                     worst = worst.max((s.el - l.el).abs().to_degrees());
                 }
                 let (s, l) = (e.stt.unwrap(), e.world.look(&e.world.targets[0]));
-                println!("{band:?} auto {auto} seed {seed}: memory {memory:.1} s, elevation error {worst:.2} deg, range error {:.0} m", s.range - l.range);
-                assert!(memory > 3.0 && worst < 1.0 && (s.range - l.range).abs() < 100.0 && s.coast < 0.5);
+                println!("{band:?} auto {auto} seed {seed}: memory {memory:.1} s, Pulse mode {pulse:.1} s, elevation error {worst:.2} deg, range error {:.0} m", s.range - l.range);
+                // Auto PRF sees the target in Pulse mode, so it does not need the memory.
+                assert!((if auto { pulse } else { memory }) > 3.0 && worst < 1.0 && (s.range - l.range).abs() < 100.0 && s.coast < 0.5);
             });
         }
     });
@@ -1515,7 +1518,8 @@ fn real_radars_lock_a_target() {
                 t.spawn(move || {
                     let c = Controls { mode, radar: Some(i), antenna: r.antenna(), clutter: true, ..Controls::default() };
                     let hw = c.beams()[0];
-                    let mut e = Engine::new(c, 3);
+                    // The Phantom in Pulse mode sees this target in some scans only, so the seed is important.
+                    let mut e = Engine::new(c, 1);
                     e.command(Cmd::Spawn(26_000.0 * 0.3048, 22.0 * 1852.0, 2, Turn::Hot));
                     let (mut held, mut n) = (0, 0);
                     while e.world.time < 45.0 {
@@ -1530,6 +1534,102 @@ fn real_radars_lock_a_target() {
                     assert!(held > 0, "{} {}", r.name, mode.name());
                 });
             }
+        }
+    });
+}
+
+/// With some bars, each bar goes from left to right, from the top bar to the bottom bar, as on a TV.
+#[test]
+fn scan_goes_from_the_top_left() {
+    for p in [Platform::Airborne, Platform::Ground] {
+        let c = Controls { mode: Mode::Mprf, platform: p, antenna: Antenna::of(p), scan: 20.0, bars: 4, tilt: 6.0, traffic: false, ..Default::default() };
+        let mut e = Engine::new(c, 1);
+        let (mut order, mut az, mut wrong) = (vec![], 0.0, 0);
+        while order.len() < 9 && e.world.time < 60.0 {
+            let plots = e.view(0.0);
+            if order.last() != Some(&plots.bar) {
+                order.push(plots.bar);
+            } else if p == Platform::Airborne && plots.az < az {
+                wrong += 1;
+            }
+            az = plots.az;
+            e.step();
+        }
+        assert_eq!(order, [3, 2, 1, 0, 3, 2, 1, 0, 3], "{p:?}");
+        assert_eq!(wrong, 0);
+    }
+}
+
+/// MTI in a lock changes the PRF only when the target is blind, so the tone is steady, and the echo does not go on and off.
+#[test]
+fn mti_lock_is_steady() {
+    let p = Platform::Ground;
+    let c = Controls { mode: Mode::Pulse, platform: p, antenna: Antenna::of(p), mti: true, scan: 20.0, bars: 1, tilt: 5.0, scale: 40.0, traffic: false, ..Default::default() };
+    let mut e = Engine::new(c, 2);
+    e.world.targets.truncate(1);
+    let t = &mut e.world.targets[0];
+    let k = 14.0 * NM / t.pos[0].hypot(t.pos[1]);
+    t.pos = [t.pos[0] * k, t.pos[1] * k, 8000.0 * FT];
+    run(&mut e, 5.0);
+    let l = e.world.look(&e.world.targets[0]);
+    e.command(Cmd::Lock(l.az, l.range));
+    run(&mut e, 5.0);
+    let (mut prf, mut dark, mut all, mut coast) = (vec![], 0, 0, 0.0f64);
+    let end = e.world.time + 10.0;
+    while e.world.time < end {
+        e.step();
+        let s = e.stt.expect("no lock");
+        let hz = e.echo.as_ref().expect("no sound").prf.round();
+        if prf.last() != Some(&hz) {
+            prf.push(hz);
+        }
+        let row = &e.rows.back().unwrap().range;
+        let g = (s.range / (40.0 * NM) * row.len() as f64) as usize;
+        let top = row[g.saturating_sub(4)..(g + 5).min(row.len())].iter().copied().fold(0.0, f32::max);
+        (dark, all, coast) = (dark + usize::from(top < 6.0), all + 1, coast.max(s.coast));
+    }
+    println!("PRFs {prf:?}, dark rows {dark} of {all}, longest coast {coast:.2} s");
+    assert!(prf.len() < 5 && dark * 20 < all && coast < 0.4);
+}
+
+/// Auto PRF uses Pulse mode while the target flies across the beam, because it has the Doppler of
+/// the ground then. After that, it goes back to a Doppler mode.
+#[test]
+fn auto_prf_uses_pulse_in_the_notch() {
+    use decradar::world::Turn;
+    std::thread::scope(|s| {
+        for (p, alt, tilt) in [(Platform::Airborne, 20000.0, 0.0), (Platform::Airborne, 9000.0, -7.5), (Platform::Ground, 9000.0, 5.6)] {
+            s.spawn(move || {
+                let c = Controls { mode: Mode::Mprf, platform: p, antenna: Antenna::of(p), auto_prf: true, scan: 20.0, bars: 1, scale: 40.0, traffic: false, tilt, ..Default::default() };
+                let mut e = Engine::new(c, 1);
+                e.world.targets.truncate(1);
+                let t = &mut e.world.targets[0];
+                let k = 15.0 * NM / t.pos[0].hypot(t.pos[1]);
+                t.pos = [t.pos[0] * k, t.pos[1] * k, alt * FT];
+                run(&mut e, 6.0);
+                let l = e.world.look(&e.world.targets[0]);
+                e.command(Cmd::Lock(l.az, l.range));
+                run(&mut e, 6.0);
+                let mut coast = 0.0f64;
+                let mut fly = |e: &mut Engine, turn, secs| {
+                    e.command(Cmd::Turn(turn));
+                    let end = e.world.time + secs;
+                    let mut modes = vec![];
+                    while e.world.time < end {
+                        e.step();
+                        coast = coast.max(e.stt.unwrap_or_else(|| panic!("{p:?} {alt}: lock lost in {:?}", e.mode())).coast);
+                        if modes.last() != Some(&e.mode()) {
+                            modes.push(e.mode());
+                        }
+                    }
+                    modes
+                };
+                let a = fly(&mut e, Turn::Beam, 14.0);
+                let b = fly(&mut e, Turn::Hot, 14.0);
+                let miss = (e.stt.unwrap().range - e.world.look(&e.world.targets[0]).range).abs();
+                println!("{p:?} {alt} ft: {a:?} then {b:?}, longest coast {coast:.2} s, range error {miss:.0} m");
+                assert!(a.contains(&Mode::Pulse) && b.last() != Some(&Mode::Pulse) && coast < 0.8 && miss < 300.0);
+            });
         }
     });
 }

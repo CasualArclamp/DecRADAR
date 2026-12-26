@@ -80,7 +80,11 @@ amount that shows the range. The slope also moves the ground, and far ground mov
 of the aircraft radar sees the ground, the slope goes down. The ground then moves away from the targets that
 come nearer. A target with a low closing speed at a long range can still go into the notch.
 
-LPRF keeps its PRF for one sweep of the scan (2 s or more), and uses the other PRF when it scans the same bar again. A target that is blind at one
+The scan goes from the top left as on a TV: each bar from left to right, and the lowest bar last. The aircraft
+beam then starts again immediately. The dish on the ground must travel back after each bar, and it makes no plots
+then. A scan with one bar goes to and fro, and a 360° scan turns in one direction.
+
+LPRF keeps its PRF for one scan of all bars (2 s or more), and uses the other PRF in the next scan. A target that is blind at one
 PRF then shows at the other. The line of an aircraft stays at one place while the beam passes it.
 
 The clutter notch removes the ground in the main beam. In LPRF, each gate has the ground of a known range, so the
@@ -92,10 +96,15 @@ noise has no notch.
 On the 160 nm scale, Pulse has 14 pulses and LPRF has 32. In a lock the engine selects a PRF that
 keeps the echo clear of the transmitter pulse, the clutter and the altitude return.
 
-`Auto PRF` changes between HPRF, MPRF and LPRF in a lock. HPRF stays while the closure is more than
+`Auto PRF` changes between HPRF, MPRF, LPRF and Pulse in a lock. HPRF stays while the closure is more than
 120 m/s above the speed of the own aircraft (ground radar: above zero). HPRF measures the range only
 roughly, so the radar measures it again after HPRF: eight CPIs with different PRFs must agree. MPRF
 corrects a speed that is wrong by complete folds, because such a speed makes a constant range error.
+
+A target that flies across the beam has the speed of the ground, so its echo goes into the notch. Then
+`Auto PRF` calculates the level of the echo in Pulse mode from its usual level in the lock. It also calculates
+the ground in the same gate from the altitude and the beam. When the echo is at least six times the mean ground
+and two times the noise, the lock changes to Pulse mode. It goes back when the speed is clear of the notch.
 
 A Pulse scan uses two PRFs in each beam position. Ground beyond the range scale folds into the first
 one, but the pulse interval of the second one is longer than the range of all ground echoes. The radar
@@ -106,16 +115,18 @@ keeps the lower level of the two, so the folded ground disappears. A Pulse plot 
 
 A Pulse track must agree with the range of its plots, because the range is exact and the angle is not.
 
-The airborne antenna turns to 70° from the nose. A lock ends there. A 360° scan has a rotating antenna,
-so it has no limit.
+The airborne antenna turns to 100° from the nose, and the antennas of the real radars turn less. A lock ends there.
 
 `MTI` in Pulse mode subtracts the level of the last scan, in dB, from the level of this scan. It
 uses the highest level of the near cells, so that the wind and small beam errors leave no edges.
 Each bar has its own map, because each bar sees other ground.
 
 In a lock, `MTI` removes the slow part of the I/Q samples of each gate: a constant, a line, a parabola and more
-curves when the ground has more speeds. A target is blind when its Doppler is near a multiple of the PRF. The PRF
-changes from CPI to CPI, so that the other PRF sees it. The B-scope also subtracts what the locked beam saw in
+curves when the ground has more speeds. A target is blind when its Doppler is near
+a multiple of the PRF, because the filter then removes its echo too. The radar measures what the filter removes at
+the target. When the echo is gone and that part is strong, the radar changes to the other PRF (667 or 600 Hz), at
+most two times each second. The tone and the echo are thus steady. The pictures of a Pulse lock join the echoes of
+the last 0.12 s, so that a weak echo does not go on and off, but the tracker uses each echo alone. The B-scope also subtracts what the locked beam saw in
 the last four seconds.
 
 ## Plots and tracks in a scan
