@@ -1380,3 +1380,32 @@ fn lprf_sees_to_the_side() {
         assert!(seen * 100 > all * 90 && bad == 0);
     }
 }
+
+/// An aircraft on a collision course stays at one azimuth, also when the radar changes its speed.
+/// An aircraft that points at the radar does not.
+#[test]
+fn collision_course_keeps_the_azimuth() {
+    for (az, nm) in [(-11.6f64, 30.0), (35.0, 30.0), (-55.0, 25.0)] {
+        let drift = |turn: Turn| {
+            let mut w = decradar::world::World::new(Platform::Airborne, Scenario::Pair, 80.0 * NM, 0.0);
+            let mut rng = decradar::dsp::Rng::new(1);
+            w.traffic = false;
+            w.targets.clear();
+            w.spawn(nm * NM, az.to_radians(), w.own[2], 257.0, turn, 0.0, 0);
+            let (mut far, mut near) = (0f64, f64::MAX);
+            while w.time < 200.0 && near > 2.0 * NM {
+                if w.time > 20.0 {
+                    w.own_speed = 205.0;
+                }
+                w.step(0.02, &mut rng);
+                let l = w.look(&w.targets[0]);
+                near = near.min(l.range);
+                far = far.max((l.az.to_degrees() - az).abs());
+            }
+            (far, near / NM)
+        };
+        let (a, b) = (drift(Turn::Collide), drift(Turn::Hot));
+        println!("from {az}: collision course {:.2} deg of drift to {:.1} nm, to the radar {:.1} deg to {:.1} nm", a.0, a.1, b.0, b.1);
+        assert!(a.0 < 1.0 && a.1 <= 2.0 && b.0 > 5.0 * a.0);
+    }
+}

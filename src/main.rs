@@ -51,6 +51,7 @@ Options:
   --keys             show the list of keys
   --fighter FT,NM    spawn an aircraft: altitude and distance
   --course DEG       its compass course. Without this, it flies to the radar
+  --collide          it flies to the place where it meets the radar
   --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna
   --no-traffic       no civil aircraft
   --lock N           lock the best track after N seconds
@@ -192,6 +193,7 @@ fn parse() -> Result<Args, String> {
                 let v = val()?;
                 a.opt.kind = decradar::ident::find(&v).ok_or(format!("unknown aircraft '{v}'"))?;
             }
+            "--collide" => a.opt.collide = true,
             "--course" => a.opt.course = Some(num::<f64>(val()?)?.rem_euclid(360.0)),
             "--fighter" => {
                 let s = val()?;
@@ -243,7 +245,7 @@ fn render(path: &str, a: &Args) -> Result<(), String> {
     let mut buf = vec![];
     let mut locked = false;
     if let Some((ft, nm)) = a.opt.fighter {
-        e.command(Cmd::Spawn(ft * decradar::world::FT, nm * NM, a.opt.kind, a.opt.course.map_or(decradar::world::Turn::Hot, |c| decradar::world::Turn::Course(c.to_radians()))));
+        e.command(Cmd::Spawn(ft * decradar::world::FT, nm * NM, a.opt.kind, a.opt.course.map_or(if a.opt.collide { decradar::world::Turn::Collide } else { decradar::world::Turn::Hot }, |c| decradar::world::Turn::Course(c.to_radians()))));
     }
     while e.world.time < a.secs {
         if let Some(t) = a.opt.lock

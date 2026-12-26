@@ -260,6 +260,8 @@ pub enum Turn {
     Cold,
     /// A constant compass course, rad from north.
     Course(f64),
+    /// To the place where it meets the radar: its azimuth stays the same.
+    Collide,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +427,11 @@ impl World {
             }
             Turn::Cold => to_radar + std::f64::consts::PI,
             Turn::Course(c) => c,
+            Turn::Collide => {
+                // The two speeds across the line of sight must be the same. A slow aircraft does its best.
+                let across = self.own_speed * to_radar.sin() / t.speed.max(1.0);
+                to_radar - across.clamp(-1.0, 1.0).asin()
+            }
         }
     }
 

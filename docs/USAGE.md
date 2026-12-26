@@ -70,7 +70,8 @@ scan needs fewer beam positions.
 
 Select a type below `NEW AIRCRAFT`. `Spawn` puts it in the direction of the beam, at the `Altitude` and `Distance` of the two
 sliders. The distance is over the ground. `Flies` selects its direction: to the radar, away from it, or a compass `Course` (0° is north, the top of
-the map). The aircraft flies to the radar by default and stays at its altitude. To
+the map). `Collide` aims ahead of you, so the aircraft stays at one azimuth and comes straight down the B-scope.
+An aircraft that flies `To radar` points at you, and passes to one side while you fly on. The aircraft flies to the radar by default and stays at its altitude. To
 see it, set `Tilt` to the elevation that `Hint` shows.
 
 `Civil traffic` in the Target tab keeps 8 airliners and 4 Cessnas in the air. A new one comes from the edge
@@ -281,4 +282,4 @@ and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 `--sar strip`, `spot`, `dbs`, `dbs1`, `dbs2` or `gmti` starts a ground map, with `--aim`, `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
 `--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
-`--course` gives the aircraft of `--fighter` a compass course in degrees.
+`--course` gives the aircraft of `--fighter` a compass course in degrees, and `--collide` a collision course.
