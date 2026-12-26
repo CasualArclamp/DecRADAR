@@ -161,6 +161,8 @@ ground dish to the airborne radar.
   it. `Ctrl` and the arrow keys do the same.
 - `Looks` averages some images. More looks make less grain.
 - Drag a box on a spotlight image to scan that part again in fine detail. The image around the box does not change.
+  The radar looks at the box for as long as the finest detail (0.15 m) needs, to one minute. The image
+  itself has 14 s at most, so the box is finer when the aperture time limits the image. Zoom in when the label of the box tells you to.
   The radar first completes the image. Then it scans the box with a resolution of up to 0.15 m, and the text
   above the box shows the progress. Zoom in to see all the detail. `remove` removes the box.
 - The knobs `Bright` and `Contrast` at the lower right change the image. Drag a knob up or down, or use the

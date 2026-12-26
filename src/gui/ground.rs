@@ -257,6 +257,10 @@ impl App {
         if let Some((p, v, part)) = fine {
             let now = p.across / f64::from(part.max(0.01));
             text = if *part < 1.0 { format!("scan {:.0} %", part * 100.0) } else { format!("{:.2} m", p.across) };
+            // One pixel of the display must not be larger than one pixel of the fine image.
+            if *part == 1.0 && plan.px / place.zoom > 1.2 * p.px {
+                text += " · zoom in to see it";
+            }
             if now < plan.across && w > 0 && h > 0 {
                 let key = [Arc::as_ptr(v) as *const u8 as u64, place.from.0.to_bits(), place.from.1.to_bits(), place.zoom.to_bits(), u64::from(mark), x0 as u64, y0 as u64, w as u64, h as u64];
                 if g.fine_key != Some(key) {
@@ -335,7 +339,7 @@ impl App {
             Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
             Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
             Type::Spot if p.across > 1.05 * p.res => format!("DBS spotlight · {:.1} m in range, {:.1} m along · limited by the flight path", p.res, p.across),
-            _ => format!("{:.1} m · {} look{}{} · {}", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited { " · limited by the antenna" } else { "" }, if kind == Type::Spot { "drag a box for fine detail" } else { "click a place for a spotlight image" }),
+            _ => format!("{:.1} m · {} look{}{} · {}", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited && kind == Type::Spot { " · limited by the aperture time" } else if p.limited { " · limited by the antenna" } else { "" }, if kind == Type::Spot { "drag a box for fine detail" } else { "click a place for a spotlight image" }),
         });
         let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA", "DOPPLER BEAM SHARPENING 1", "DOPPLER BEAM SHARPENING 2"][kind as usize];
         let mut s = Scope::new(ui, rect, title, &text);
