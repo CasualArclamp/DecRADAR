@@ -2232,7 +2232,16 @@ impl App {
             s.x_ticks(s.x(0.0, top), &even(0.0, top, 4, |v| if top < 1.0 { format!("{:.2}", v * self.u.far) } else { format!("{:.0}", v * self.u.far) }), false);
         } else {
             let half = v.wf_span / 2e3;
-            s.x_ticks(s.x(-half, half), &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
+            let ax = s.x(-half, half);
+            s.x_ticks(ax, &even(-half, half, 4, |v| if half < 5.0 { format!("{v:+.2}") } else { format!("{v:+.0}") }), false);
+            // A box around the line of the locked target, as on the range-Doppler map.
+            if let Some(t) = v.stt.as_ref().filter(|t| !sar && !t.hold) {
+                let f = circ(2.0 * (t.closure - v.vm) / v.hw.lambda, v.wave.prf()) / 1e3;
+                if f.abs() < half {
+                    let r = Rect::from_center_size(pos2(ax.at(f), s.plot.center().y), vec2(16.0, s.plot.height() - 1.0));
+                    s.painter().rect_stroke(r, 0.0, Stroke::new(1.0, OK.gamma_multiply(0.7)), StrokeKind::Middle);
+                }
+            }
         }
         let secs = s.h as f64 / 60.0;
         s.y_ticks(Axis(0.0, secs, s.plot.min.y, s.plot.max.y), &even(0.0, secs, 2, |v| format!("{v:.1} s")), false);
