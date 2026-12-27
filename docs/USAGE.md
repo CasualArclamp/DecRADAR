@@ -74,7 +74,7 @@ column at the left has these tabs:
 | RANGE-DOPPLER | The folded map of one CPI. HPRF has 5 gates and shows the speeds to 1200 kt. LPRF shows 10 nm around the target in a lock. The two blue lines are the clutter notch, and LPRF has them only at the ranges where the beam sees the ground. Pulse mode shows an A-scope here. |
 | MAP | The ground, the beam and the tracks. North is up. Click a track to select it, and double-click it to lock it. |
 | HEIGHT | Click `HEIGHT` in the title to show it in place of the map. Height against distance over the ground. Blue: the beam. Brown: the ground in the direction of the beam. |
-| WATERFALL | Doppler or range against time, 60 rows each second. |
+| WATERFALL | Doppler or range against time, 60 rows each second. In a lock, a green box shows the line of the locked target. |
 
 On the B-scope, a bar is a detection and a square is a track. The line from a square shows the
 movement in 30 seconds. The number is the altitude in thousands of feet. `Truth` shows the true
