@@ -247,6 +247,11 @@ In the memory, the angle rate grows as the target comes nearer: a straight fligh
 range, range and angle rate constant. With a constant rate, the beam is behind the target after a long
 memory.
 
+A beam that looks up has little ground in it. In a lock from the air in MPRF or HPRF, the radar measures
+the ground in the filters of the notch, in the gates near the gate of the lock. An echo in the notch that
+is 12 dB or more above this level is the target, and the lock stays on it. The PRF of a lock keeps the echo
+out of the transmitter pulse and off the altitude line, also when the echo is in the notch with each PRF.
+
 ## SAR
 
 The engine makes I/Q samples for each range gate and each pulse, after the radar adds groups of pulses
