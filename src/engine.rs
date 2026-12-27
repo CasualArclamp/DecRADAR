@@ -1352,11 +1352,13 @@ impl Engine {
             let start = (-2.0 * TAU * l.range / self.hw.lambda - self.nco).rem_euclid(TAU);
             let rot = C32::from_polar(1.0, step.rem_euclid(TAU) as f32);
             let mut ph = C32::from_polar(1.0, start as f32);
-            // Engine blades (JEM): lines on the two sides of the body line, nose and tail.
-            // Propellers and rotors: their lines are near the body line.
-            let jem = if t.jem < 1000.0 { 0.04 } else { 0.11 * l.aspect.cos().abs() as f32 };
-            let jrot = C32::from_polar(1.0, (TAU * t.jem * wave.pri()).rem_euclid(TAU) as f32);
-            let mut jp = C32::from_polar(jem, (TAU * t.jem * (self.world.time - dur)).rem_euclid(TAU) as f32);
+            // Engine blades (JEM): lines on the two sides of the body line, nose and tail. Propellers and
+            // rotors: their lines are near the body line. They are the lines that the ID burst measures.
+            let t0 = self.world.time - dur;
+            let mut jem: Vec<(C32, C32)> = crate::ident::echo_lines(t.kind, t.id, l.aspect)
+                .into_iter()
+                .map(|(f, a, p)| (C32::from_polar(a, ((TAU * f * t0).rem_euclid(TAU) + f64::from(p)) as f32), C32::from_polar(1.0, (TAU * f * wave.pri()).rem_euclid(TAU) as f32)))
+                .collect();
             let mix = |f: C32| C32::new(0.55, 0.0) + f * 0.83;
             let (a0, a1) = (mix(fade0) * amp as f32, mix(t.fade) * amp as f32);
             // The compressed pulse is a triangle over two gates.
@@ -1365,14 +1367,14 @@ impl Engine {
             let off = [1.0, self.hw.ratio(daz, self.hw.bw_az) as f32, self.hw.ratio(del, self.hw.bw_el) as f32, self.hw.guard(daz, del) as f32];
             for i in 0..n {
                 let a = a0 + (a1 - a0) * (i as f32 / n as f32);
-                let s = a * ph * (C32::new(1.0, 0.0) + jp + jp.conj() * 0.7);
+                let s = a * ph * (C32::new(1.0, 0.0) + jem.iter().map(|x| x.0).sum::<C32>());
                 for (g, w) in cells {
                     for (c, o) in ch.iter_mut().zip(off) {
                         c[g * n + i] += s * (w * o);
                     }
                 }
                 ph *= rot;
-                jp *= jrot;
+                jem.iter_mut().for_each(|x| x.0 *= x.1);
                 if i % 256 == 255 {
                     ph /= ph.norm();
                 }
@@ -2416,9 +2418,11 @@ impl Engine {
         // Engine blade lines are at the place of the body, but weaker and with a wrong speed.
         // With a steady beam, the transmitter can cover the body at one moment, so use the last second.
         let recent: Vec<Plot> = self.plots.iter().filter(|q| self.ctl.steer.is_some() && now - q.time < 1.0).copied().collect();
+        // HPRF: a group of lines that are near to each other gets a wrong range from the FM slope.
+        let wide = if self.mode() == Mode::Hprf { 3000.0 } else { 400.0 };
         let blade = |p: &Plot| {
             plots.iter().chain(&recent).any(|q| {
-                let near = p.range.zip(q.range).is_some_and(|(a, b)| (a - b).abs() < if q.time < now { 1500.0 } else { 400.0 });
+                let near = p.range.zip(q.range).is_some_and(|(a, b)| (a - b).abs() < if q.time < now { 1500f64.max(wide) } else { wide });
                 // The same line again is not a blade line.
                 let line = q.time == now || p.closure.zip(q.closure).is_some_and(|(a, b)| (a - b).abs() > 20.0);
                 near && line && q.snr_db > p.snr_db + 10.0 && off_beam((q.az, q.el), p.az, p.el).0.abs() < self.hw.bw_az
@@ -2543,7 +2547,7 @@ impl Engine {
                     && self.tracks.iter().any(|t| {
                         let dt = now - t.last;
                         let e: [f64; 3] = std::array::from_fn(|k| t.pos[k] + t.vel[k] * dt - pos[k]);
-                        t.snr_db > p.snr_db + 10.0 && e[0].hypot(e[1]) < 1500.0
+                        t.snr_db > p.snr_db + 10.0 && e[0].hypot(e[1]) < 3000.0
                     }) => {}
                 None if self.tracks.len() < 200 => {
                     let v = radial.unwrap_or(0.0);

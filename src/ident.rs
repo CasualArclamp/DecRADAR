@@ -251,6 +251,33 @@ fn lines(t: &Type, pace: f64) -> Vec<(f64, f64)> {
     out
 }
 
+/// The engine lines in the echo of each pulse, for the radar that searches and tracks: frequency from the
+/// body line with its sign (Hz), level relative to the body, and phase at the time 0. They are the lines
+/// of the burst for the type, with the same view of the blades and the same engine speed. For a jet, they
+/// are the blade rate and two times the blade rate, without the shaft lines beside them.
+pub fn echo_lines(kind: usize, id: u32, aspect: f64) -> Vec<(f64, f32, f32)> {
+    let Some(ty) = TYPES.get(kind) else { return vec![] };
+    let look = blades(ty, aspect);
+    if look <= 0.0 {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (k, (f, level)) in lines(ty, pace(id)).into_iter().enumerate() {
+        // A jet has five lines in each group, one shaft speed from each other. The filters of a search or a
+        // track cannot separate them, and a lock on the group loses the target. Only the middle line is here.
+        if ty.power == Power::Jet && k % 5 != 2 {
+            continue;
+        }
+        for (j, side) in [-1.0, 1.0].into_iter().enumerate() {
+            let a = look * 10f64.powf((level - if side < 0.0 { 2.0 } else { 0.0 }) / 20.0);
+            // Each line has its own phase, and the phase stays the same for all time.
+            let phase = (f64::from(id) * 0.754_877 + (2 * k + j) as f64 * 0.569_840).fract() * TAU;
+            out.push((side * f, a as f32, phase as f32));
+        }
+    }
+    out
+}
+
 /// A group of engine lines of the decided type: its place in the burst spectrum, Hz.
 #[derive(Clone, Copy, Debug)]
 pub struct Band {

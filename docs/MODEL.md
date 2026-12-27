@@ -9,7 +9,10 @@ result is the same, and the calculation is much smaller. These effects are in th
 - the radar equation, the loss in the air, the antenna pattern and slow target fading;
 - the echo phase from the true range, thus the Doppler shift and its folds;
 - the range folds, and the loss while the transmitter is on (eclipse);
-- lines from the engine blades at the nose and the tail;
+- lines from the engine blades, the propellers and the rotors, with the levels, the engine speed and the
+  view rule of the ID burst. A jet has a line at the blade rate (19 dB below the body) and one at two times
+  the blade rate (26 dB below) on each side, and the radar sees them only near the nose and the tail. The
+  shaft lines beside them are only in the ID burst. A propeller has ten lines each side, at all angles;
 - receiver noise in the sum channel, in the two monopulse channels and in the guard channel.
 
 ## Clutter
