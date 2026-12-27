@@ -2069,6 +2069,10 @@ impl App {
             self.steer_boresight(ui, x, y, dt * if slow { 0.2 } else { 1.0 });
             return;
         }
+        // The ground map has its own cursor.
+        if self.c.mapping() {
+            return;
+        }
         // The view is late, so the keys work on their own copy.
         let (mut az, mut r) = self.cursor.unwrap_or(v.cursor);
         if x != 0.0 || y != 0.0 {

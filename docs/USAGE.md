@@ -34,6 +34,7 @@ The second row has the radars of six fighters. Each one has only the modes that 
 | `F-14A Tomcat` | AN/AWG-9 | Pulse, HPRF | ±65° |
 | `F-14D Tomcat` | AN/APG-71 | Pulse, HPRF, MPRF, Auto PRF, SAR | ±65° |
 | `F-15C Eagle` | AN/APG-63 | HPRF, MPRF, Auto PRF | ±60° |
+| `F-16C Fighting Falcon` | AN/APG-68(V)9 | HPRF, MPRF, Auto PRF, SAR | ±60° |
 | `F-15EX Eagle II` | AN/APG-82(V)1 | HPRF, MPRF, LPRF, Auto PRF, SAR | ±60° |
 | `Typhoon` | Captor-E | HPRF, MPRF, LPRF, Auto PRF, SAR | ±100° |
 
@@ -48,7 +49,7 @@ they make spotlight, DBS and GMTI images, but no strip map.
 `Radar` in the `ANTENNA` section changes the radar in the window. `Own` gives the nose antenna again. The
 power of a real radar can change, but not its antenna.
 
-`--radar f4`, `f14`, `f14d`, `f15`, `f15ex` or `typhoon` selects a real radar, and `--modern` adds the modern
+`--radar f4`, `f14`, `f14d`, `f15`, `f16`, `f15ex` or `typhoon` selects a real radar, and `--modern` adds the modern
 processor.
 
 ## Window
@@ -349,7 +350,7 @@ The status strip, the top bar and the settings column keep the DecSAT look.
 |---|---|---|
 | `DecSAT` | The usual colours | `Own` |
 | `Amber` | An analogue tube with one colour. It shows the echoes only, with no track symbols | F-4S |
-| `Green` | A green raster display with a bezel | F-14A, F-14D, F-15C |
+| `Green` | A green raster display with a bezel | F-14A, F-14D, F-15C, F-16C |
 | `Colour` | A colour display with a bezel. A red track is a military type, a green track is a civil type, and a yellow track has no type | F-15EX, Typhoon |
 
 The selection of a real radar sets its skin. The eras are estimates. `Modern DSP` adds the track symbols to the `Amber` skin.
@@ -361,6 +362,14 @@ reverse video shows a function that is on.
 - Bottom: `STT` (lock the best track), `UNLK`, `ID`, `MAN` (manual steering), `HINT`, `FRZ` (pause).
 - Left: `RNG+`, `RNG-`, the scan width, the number of bars.
 - Right: `TLT+`, `TLT-` (tilt), `GN+`, `GN-` (gain).
+- In `SAR`, the left side has `STRP`, `SPOT`, `DBS`, `GMTI` and `MOV` (movers). Push `DBS` again for `DBS1` and `DBS2`.
+- In `SAR`, the right side has the detail, the look side, `NEXT` (next place), `DESG`, `RNG+` and `RNG-`.
+
+On a DBS or GMTI map, the arrow keys move a cursor across the ground. `Shift` makes it slow. `Enter` or `DESG` makes a
+spotlight image of the place below the cursor. A click on the map does the same.
+
+In a DBS sweep the antenna turns slowly near the nose and quickly at the sides, because the radar needs more time for
+each beam width where the Doppler change is small.
 
 With `Amber` or `Green`, `Ground map` in the `View` tab selects the colour of the SAR and ISAR pictures: the skin colour
 or `B/W` (`--grey-maps`).

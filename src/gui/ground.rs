@@ -60,6 +60,8 @@ impl Look {
 pub struct Ground {
     /// The pictures keep their grey levels in a skin with one colour.
     pub(super) keep: bool,
+    /// Sector maps: the place on the ground of the cursor that the arrow keys move, metres.
+    pub(super) slew: Option<(f64, f64)>,
     plan: Option<Arc<Plan>>,
     /// Columns that wait, so that the strip moves at a steady speed.
     pending: VecDeque<(usize, Vec<f32>)>,
@@ -337,11 +339,11 @@ impl App {
         let plan = self.ground.plan.clone();
         let kind = self.c.sar.kind;
         let text = plan.as_ref().filter(|p| p.kind == kind).map_or(String::new(), |p| match kind {
-            Type::Dbs1 | Type::Dbs2 => format!("{:.0} m range rows · {:.0}° sector · click a place for a spotlight image", p.px, 2.0 * p.half.to_degrees()),
-            Type::Dbs => format!("{:.0} m range rows · click a place for a spotlight image", p.px),
+            Type::Dbs1 | Type::Dbs2 => format!("{:.0} m range rows · {:.0}° sector · click, or arrows and Enter: spotlight", p.px, 2.0 * p.half.to_degrees()),
+            Type::Dbs => format!("{:.0} m range rows · click, or arrows and Enter: spotlight", p.px),
             Type::Gmti => format!("{:.0} m range rows · click an object for a spotlight image", p.px),
             Type::Spot if p.across > 1.05 * p.res => format!("DBS spotlight · {:.1} m in range, {:.1} m along · limited by the flight path", p.res, p.across),
-            _ => format!("{:.1} m · {} look{}{} · {}", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited && kind == Type::Spot { " · limited by the aperture time" } else if p.limited { " · limited by the antenna" } else { "" }, if kind == Type::Spot { "drag a box for fine detail" } else { "click a place for a spotlight image" }),
+            _ => format!("{:.1} m · {} look{}{} · {}", p.res, p.looks, if p.looks > 1 { "s" } else { "" }, if p.limited && kind == Type::Spot { " · limited by the aperture time" } else if p.limited { " · limited by the antenna" } else { "" }, if kind == Type::Spot { "drag a box for fine detail" } else { "click, or arrows and Enter: spotlight" }),
         });
         let title = ["SAR STRIP MAP", "SAR SPOTLIGHT", "DOPPLER BEAM SHARPENING", "GMTI WIDE AREA", "DOPPLER BEAM SHARPENING 1", "DOPPLER BEAM SHARPENING 2"][kind as usize];
         let mut s = Scope::new(ui, rect, title, &text);
@@ -473,6 +475,44 @@ impl App {
                 }
             }
         }
+        // Sector maps: a cursor that the arrow keys move. Enter makes a spotlight image of its place.
+        let mut chosen = None;
+        if kind.sector() {
+            let (x, y, slow, enter, ctrl, step) = ui.input(|i| {
+                let k = |a, b| f64::from(i8::from(i.key_down(a)) - i8::from(i.key_down(b)));
+                (k(Key::ArrowRight, Key::ArrowLeft), k(Key::ArrowUp, Key::ArrowDown), i.modifiers.shift, i.key_pressed(Key::Enter), i.modifiers.ctrl, f64::from(i.stable_dt.min(0.1)))
+            });
+            let free = !ctrl && !ui.ctx().egui_wants_keyboard_input();
+            if free && (x != 0.0 || y != 0.0) {
+                let d = (s.plot.center() - sector) * ppp;
+                let (cx, cy) = self.ground.slew.unwrap_or((base[0] + f64::from(d.x) * per_px, base[1] - f64::from(d.y) * per_px));
+                // From one side to the other in four seconds.
+                let k = per_px * s.w as f64 * step * if slow { 0.05 } else { 0.25 };
+                self.ground.slew = Some((cx + x * k, cy + y * k));
+                ui.ctx().request_repaint();
+            }
+            if let Some((cx, cy)) = self.ground.slew {
+                let q = sector + vec2(((cx - base[0]) / per_px) as f32, ((base[1] - cy) / per_px) as f32) / ppp;
+                let line = Stroke::new(1.0, Color32::WHITE);
+                p.hline(s.plot.min.x..=q.x - 9.0, q.y, line);
+                p.hline(q.x + 9.0..=s.plot.max.x, q.y, line);
+                p.vline(q.x, s.plot.min.y..=q.y - 9.0, line);
+                p.vline(q.x, q.y + 9.0..=s.plot.max.y, line);
+                let (dx, dy) = (cx - base[0], cy - base[1]);
+                let text = format!("{:.1} {} · {:03.0}° · Enter: spotlight", self.u.far(dx.hypot(dy)), self.u.dist, dx.atan2(dy).to_degrees().rem_euclid(360.0));
+                // The text stays in the display.
+                if q.x < s.plot.center().x {
+                    note(&p, q + vec2(12.0, -10.0), Align2::LEFT_BOTTOM, &text, Color32::WHITE);
+                } else {
+                    note(&p, q + vec2(-12.0, -10.0), Align2::RIGHT_BOTTOM, &text, Color32::WHITE);
+                }
+                if free && enter {
+                    chosen = self.ground.slew.take();
+                }
+            }
+        } else {
+            self.ground.slew = None;
+        }
         s.border();
         let plot = s.plot;
         let resp = ui.interact(plot, ui.id().with("sar"), Sense::click_and_drag());
@@ -522,6 +562,9 @@ impl App {
                 plan.world(c, r, v.own)
             };
             self.spotlight(at.0, at.1);
+        }
+        if let Some((x, y)) = chosen {
+            self.spotlight(x, y);
         }
     }
 

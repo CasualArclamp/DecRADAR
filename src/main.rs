@@ -23,7 +23,7 @@ Options:
   --band B           L, S, C, X, Ku or Ka
   --freq GHZ         carrier frequency in the band
   --dish N           antenna diameter in metres
-  --radar T          f4 | f14 | f14d | f15 | f15ex | typhoon: a real radar with only its own modes
+  --radar T          f4 | f14 | f14d | f15 | f16 | f15ex | typhoon: a real radar with only its own modes
   --modern           a modern processor for that radar: all modes, and SAR
   --type T           dish | cassegrain | flat | array
   --track B,N        own antenna for the lock: band and diameter in metres
