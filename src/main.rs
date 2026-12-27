@@ -57,6 +57,8 @@ Options:
   --collide          it flies to the place where it meets the radar
   --aircraft NAME    its type: F-16, F-15, A-10, B-52, KC-135, C-130, 747, 757, 737, ATR-72, UH-60, Cessna, MiG-29, Su-33
   --no-traffic       no civil aircraft
+  --skin NAME        the look of the displays: decsat, amber, green or colour
+  --grey-maps        with amber or green: ground maps keep their grey levels
   --react WHAT       a locked military aircraft: on (flies on), away or beam
   --lock N           lock the best track after N seconds
   --lock-at AZ,NM    with --lock: click this place (degrees, nautical miles)
@@ -92,7 +94,7 @@ fn parse() -> Result<Args, String> {
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
             s.parse().map_err(|_| format!("'{s}' is not a correct number"))
         }
-        any |= !matches!(arg.as_str(), "--metric" | "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
+        any |= !matches!(arg.as_str(), "--metric" | "--skin" | "--grey-maps" | "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
         match arg.as_str() {
             "--render" => a.render = Some(val()?),
             "--mode" => {
@@ -187,6 +189,11 @@ fn parse() -> Result<Args, String> {
                 a.opt.tab = Tab::ALL.iter().find(|t| t.1.eq_ignore_ascii_case(&v)).ok_or(format!("unknown tab '{v}'"))?.0;
             }
             "--height" => a.opt.height = true,
+            "--skin" => {
+                let v = val()?;
+                a.opt.skin = Some(decradar::gui::Skin::named(&v).ok_or("--skin needs decsat, amber, green or colour")?);
+            }
+            "--grey-maps" => a.opt.grey_maps = true,
             "--keys" => a.opt.keys = true,
             "--hear" => c.hear = true,
             "--nctr" => c.nctr = true,

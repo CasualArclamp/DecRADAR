@@ -339,3 +339,28 @@ and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 The selection screen opens only when there are no radar options.
 `--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
 `--course` gives the aircraft of `--fighter` a compass course in degrees, and `--collide` a collision course.
+
+## Skins
+
+A skin gives the four displays the look of a radar era. Select it with `Skin` in the `View` tab, or with `--skin NAME`.
+The status strip, the top bar and the settings column keep the DecSAT look.
+
+| Skin | Look | Default for |
+|---|---|---|
+| `DecSAT` | The usual colours | `Own` |
+| `Amber` | An analogue tube with one colour. It shows the echoes only, with no track symbols | F-4S |
+| `Green` | A green raster display with a bezel | F-14A, F-14D, F-15C |
+| `Colour` | A colour display with a bezel. A red track is a military type, a green track is a civil type, and a yellow track has no type | F-15EX, Typhoon |
+
+The selection of a real radar sets its skin. The eras are estimates. `Modern DSP` adds the track symbols to the `Amber` skin.
+
+The bezel of the B-scope and of the SAR image has buttons that work. Their labels are on the display, and a label in
+reverse video shows a function that is on.
+
+- Top: `PUL`, `HPRF`, `MPRF`, `LPRF`, `SAR`, and `AUTO` (Auto PRF) or `MTI`.
+- Bottom: `STT` (lock the best track), `UNLK`, `ID`, `MAN` (manual steering), `HINT`, `FRZ` (pause).
+- Left: `RNG+`, `RNG-`, the scan width, the number of bars.
+- Right: `TLT+`, `TLT-` (tilt), `GN+`, `GN-` (gain).
+
+With `Amber` or `Green`, `Ground map` in the `View` tab selects the colour of the SAR and ISAR pictures: the skin colour
+or `B/W` (`--grey-maps`).

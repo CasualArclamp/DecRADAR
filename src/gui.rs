@@ -4,6 +4,8 @@
 
 mod ground;
 mod ident;
+mod skin;
+pub use skin::Skin;
 
 use crate::dish3d::{self, Pose};
 use crate::dsp::{circ, off_beam, resample, spread};
@@ -15,7 +17,7 @@ use crate::servo::{Drive, MOTOR_STEP};
 use crate::wave::Mode;
 use crate::world::{Antenna, Band, Feed, FT, Hardware, KT, Kind, Look, NM, Platform, RE, React, Scenario, Turn, World};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke,
+    self, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, TextStyle, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use std::collections::VecDeque;
@@ -91,6 +93,10 @@ pub struct Options {
     pub keys: bool,
     /// Show km, m and km/h.
     pub metric: bool,
+    /// The look of the displays. None: the look of the time of the radar.
+    pub skin: Option<Skin>,
+    /// Ground maps keep their grey levels in a skin with one colour.
+    pub grey_maps: bool,
 }
 
 /// The units on the display. The controls and the axes stay in nautical miles, feet and knots.
@@ -168,8 +174,12 @@ impl Picture {
         }
     }
     fn draw(&self, p: &Painter, r: Rect) {
+        self.draw_as(p, r, Color32::WHITE);
+    }
+    /// `tint`: white, or `skin::KEEP` for a picture that keeps its colours in each skin.
+    fn draw_as(&self, p: &Painter, r: Rect, tint: Color32) {
         if let Some(t) = &self.tex {
-            p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
     }
 }
@@ -251,6 +261,9 @@ struct App {
     isar_key: (usize, usize),
     help: bool,
     ground: ground::Ground,
+    skin: Skin,
+    /// Ground maps keep their grey levels in a skin with one colour.
+    grey_maps: bool,
 }
 
 fn style(ctx: &egui::Context) {
@@ -502,6 +515,8 @@ impl App {
             view: None,
             video: vec![0.0; VIDEO_AZ * VIDEO_R],
             pal: palette(),
+            skin: Skin::Plain,
+            grey_maps: opt.grey_maps,
             rows: VecDeque::new(),
             pending: VecDeque::new(),
             owed: 0.0,
@@ -531,6 +546,8 @@ impl App {
             asked: None,
             locked: false,
         };
+        let skin = app.opt.skin.unwrap_or_else(|| app.c.radar.map_or(Skin::Plain, |i| Skin::of_radar(RADARS[i].id)));
+        app.set_skin(skin);
         if !app.select {
             app.launch();
         }
@@ -620,6 +637,7 @@ impl App {
         self.edit_track = false;
         self.c.radar = Some(i);
         self.c = self.c.fit();
+        self.set_skin(Skin::of_radar(RADARS[i].id));
     }
 
     /// The switch for a modern processor. It shows only with a real radar that does not have all modes.
@@ -1144,6 +1162,14 @@ impl App {
         ui.checkbox(&mut self.c.guard, "Guard: reject sidelobe echoes");
         choice(ui, "Waterfall", &mut self.wf_range, &[(false, "Doppler"), (true, "Range")]);
         choice(ui, "Side", &mut self.map_side, &[(true, "Map"), (false, "Height")]);
+        let mut skin = self.skin;
+        choice(ui, "Skin", &mut skin, &Skin::ALL);
+        if skin != self.skin {
+            self.set_skin(skin);
+        }
+        if self.skin.mono() {
+            choice(ui, "Ground map", &mut self.grey_maps, &[(false, "Skin colour"), (true, "B/W")]);
+        }
         let mut g = f64::from(self.gain);
         slide(ui, "Gain", &mut g, -20.0..=20.0, 1.0, " dB");
         self.gain = g as f32;
@@ -1549,7 +1575,8 @@ impl App {
             let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(4.0), 4.0));
             p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
         }
-        if !vs {
+        // An analogue tube shows the echoes only. A modern processor adds the track symbols.
+        if !vs && (self.skin != Skin::Amber || self.c.modern) {
             for t in &v.tracks {
                 let dt = v.time - t.last;
                 let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt - v.own[i]);
@@ -1557,12 +1584,19 @@ impl App {
                 let a = place(pos);
                 // Where the target goes in 30 seconds, relative to the radar.
                 let b = place(std::array::from_fn(|i| pos[i] + (t.vel[i] - v.own_vel[i]) * 30.0));
-                p.rect_stroke(Rect::from_center_size(a, vec2(12.0, 12.0)), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
+                // A colour display shows the class of a track that has a type: red is military.
+                let class = match (self.skin, t.kind) {
+                    (Skin::Colour, Some((name, _))) if TYPES.iter().position(|x| x.name == name).is_some_and(crate::world::military) => FAULT,
+                    (Skin::Colour, Some(_)) => OK,
+                    (Skin::Colour, None) => Color32::from_rgb(0xff, 0xd2, 0x3c),
+                    _ => Color32::WHITE,
+                };
+                p.rect_stroke(Rect::from_center_size(a, vec2(12.0, 12.0)), 0.0, Stroke::new(1.0, class), StrokeKind::Middle);
                 if v.picked == Some(t.id) {
                     p.rect_stroke(Rect::from_center_size(a, vec2(18.0, 18.0)), 0.0, Stroke::new(2.0, TRACE), StrokeKind::Middle);
                 }
                 if (a - b).length() < s.plot.width() / 2.0 {
-                    p.line_segment([a, b], Stroke::new(1.0, Color32::WHITE));
+                    p.line_segment([a, b], Stroke::new(1.0, class));
                 }
                 if v.tracks.len() < 30 {
                     let alt = (pos[2] + v.own[2]) / FT / 1000.0;
@@ -2208,37 +2242,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(plain(BG, 6)).show(ui, |ui| {
             self.strip(ui);
             let r = ui.available_rect_before_wrap();
-            let c = r.center();
-            let gap = 2.0;
-            if self.c.mapping() {
-                // A large image, with the map and the waterfall beside it.
-                let x = (r.min.x + r.width() * 0.66).round();
-                self.sar_image(ui, Rect::from_min_max(r.min, pos2(x - gap, r.max.y)), dt);
-                self.map(ui, Rect::from_min_max(pos2(x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
-                let mut low = c.y + gap;
-                if self.moving() {
-                    let y = (c.y + (r.max.y - c.y) * 0.5).round();
-                    self.movers_panel(ui, Rect::from_min_max(pos2(x + gap, low), pos2(r.max.x, y - gap)));
-                    low = y + gap;
-                }
-                self.waterfall(ui, Rect::from_min_max(pos2(x + gap, low), r.max), dt);
-                return;
-            }
-            if self.isar_page && self.has_id() {
-                self.id_page(ui, r);
-                return;
-            }
-            self.b_scope(ui, Rect::from_min_max(r.min, c - vec2(gap, gap)));
-            self.range_doppler(ui, Rect::from_min_max(pos2(c.x + gap, r.min.y), pos2(r.max.x, c.y - gap)));
-            let side = Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y));
-            if self.shows_id() {
-                self.id_panel(ui, side);
-            } else if self.map_side {
-                self.map(ui, side);
-            } else {
-                self.height(ui, side);
-            }
-            self.waterfall(ui, Rect::from_min_max(c + vec2(gap, gap), r.max), dt);
+            self.skinned(ui, r, dt);
         });
         self.keys_window(ui.ctx());
         *self.sh.controls.lock().unwrap() = self.c;
@@ -2250,6 +2254,61 @@ impl eframe::App for App {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+impl App {
+    /// The displays in `r`. It gives the place of each one, and if its bezel has buttons.
+    fn scopes(&mut self, ui: &mut Ui, r: Rect, dt: f32) -> Vec<(Rect, bool)> {
+        self.ground.keep = self.tint() == skin::KEEP;
+        let mut frames = vec![];
+        // A display with a bezel is smaller than its place.
+        let mut cut = |app: &Self, outer: Rect, keys: bool| {
+            if app.skin.bezel() {
+                frames.push((outer, keys));
+            }
+            app.inside(outer, keys)
+        };
+        let c = r.center();
+        let gap = 2.0;
+        if self.c.mapping() {
+            // A large image, with the map and the waterfall beside it.
+            let x = (r.min.x + r.width() * 0.66).round();
+            let q = cut(self, Rect::from_min_max(r.min, pos2(x - gap, r.max.y)), true);
+            self.sar_image(ui, q, dt);
+            let q = cut(self, Rect::from_min_max(pos2(x + gap, r.min.y), pos2(r.max.x, c.y - gap)), false);
+            self.map(ui, q);
+            let mut low = c.y + gap;
+            if self.moving() {
+                let y = (c.y + (r.max.y - c.y) * 0.5).round();
+                let q = cut(self, Rect::from_min_max(pos2(x + gap, low), pos2(r.max.x, y - gap)), false);
+                self.movers_panel(ui, q);
+                low = y + gap;
+            }
+            let q = cut(self, Rect::from_min_max(pos2(x + gap, low), r.max), false);
+            self.waterfall(ui, q, dt);
+            return frames;
+        }
+        if self.isar_page && self.has_id() {
+            let q = cut(self, r, false);
+            self.id_page(ui, q);
+            return frames;
+        }
+        let q = cut(self, Rect::from_min_max(r.min, c - vec2(gap, gap)), true);
+        self.b_scope(ui, q);
+        let q = cut(self, Rect::from_min_max(pos2(c.x + gap, r.min.y), pos2(r.max.x, c.y - gap)), false);
+        self.range_doppler(ui, q);
+        let side = cut(self, Rect::from_min_max(pos2(r.min.x, c.y + gap), pos2(c.x - gap, r.max.y)), false);
+        if self.shows_id() {
+            self.id_panel(ui, side);
+        } else if self.map_side {
+            self.map(ui, side);
+        } else {
+            self.height(ui, side);
+        }
+        let q = cut(self, Rect::from_min_max(c + vec2(gap, gap), r.max), false);
+        self.waterfall(ui, q, dt);
+        frames
     }
 }
 
