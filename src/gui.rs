@@ -97,6 +97,8 @@ pub struct Options {
     pub skin: Option<Skin>,
     /// Ground maps keep their grey levels in a skin with one colour.
     pub grey_maps: bool,
+    /// The first display is a sector (a fan) and not a B-scope.
+    pub sector: bool,
 }
 
 /// The units on the display. The controls and the axes stay in nautical miles, feet and knots.
@@ -264,6 +266,10 @@ struct App {
     skin: Skin,
     /// Ground maps keep their grey levels in a skin with one colour.
     grey_maps: bool,
+    /// The first display is a sector (a fan) and not a B-scope.
+    sector: bool,
+    /// For each pixel of the sector: the first and the last azimuth column, and the range row.
+    fan_map: ((usize, usize, u64, usize), Vec<[u16; 3]>),
 }
 
 fn style(ctx: &egui::Context) {
@@ -444,6 +450,41 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// The sector scope: a fan in a plot, with the radar at its point. It is true to shape.
+struct Fan {
+    apex: egui::Pos2,
+    r: f32,
+    /// Half of the angle of the fan, degrees.
+    span: f64,
+}
+
+impl Fan {
+    fn new(plot: Rect, span: f64) -> Self {
+        let half = span.min(180.0).to_radians();
+        let wide = if span < 90.0 { half.sin() } else { 1.0 } as f32;
+        // A fan of more than a half circle goes below its point.
+        let below = (-half.cos()).max(0.0) as f32;
+        let r = ((plot.width() - 36.0) / 2.0 / wide).min((plot.height() - 26.0) / (1.0 + below)).floor();
+        Self { apex: pos2(plot.center().x.round(), (plot.max.y - 5.0 - r * below).round()), r, span }
+    }
+    /// `a`: degrees from the middle of the scan. `k`: the range as a part of the scale.
+    fn at(&self, a: f64, k: f64) -> egui::Pos2 {
+        self.apex + Self::dir(a) * (self.r * k as f32)
+    }
+    fn dir(a: f64) -> egui::Vec2 {
+        let (s, c) = a.to_radians().sin_cos();
+        vec2(s as f32, -c as f32)
+    }
+    fn inv(&self, q: egui::Pos2) -> (f64, f64) {
+        let d = q - self.apex;
+        (f64::from(d.x.atan2(-d.y)).to_degrees().clamp(-self.span, self.span), f64::from(d.length() / self.r).min(1.0))
+    }
+    fn arc(&self, k: f64) -> Vec<egui::Pos2> {
+        let n = (self.span / 1.5).ceil().max(2.0) as i32;
+        (-n..=n).map(|i| self.at(self.span * f64::from(i) / f64::from(n), k)).collect()
+    }
+}
+
 fn even(a: f64, b: f64, n: usize, f: impl Fn(f64) -> String) -> Vec<(f64, String)> {
     (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).map(|v| (v, f(v))).collect()
 }
@@ -517,6 +558,8 @@ impl App {
             pal: palette(),
             skin: Skin::Plain,
             grey_maps: opt.grey_maps,
+            sector: opt.sector,
+            fan_map: Default::default(),
             rows: VecDeque::new(),
             pending: VecDeque::new(),
             owed: 0.0,
@@ -1162,6 +1205,7 @@ impl App {
         ui.checkbox(&mut self.c.guard, "Guard: reject sidelobe echoes");
         choice(ui, "Waterfall", &mut self.wf_range, &[(false, "Doppler"), (true, "Range")]);
         choice(ui, "Side", &mut self.map_side, &[(true, "Map"), (false, "Height")]);
+        choice(ui, "Scope", &mut self.sector, &[(false, "B-scope"), (true, "Sector")]);
         let mut skin = self.skin;
         choice(ui, "Skin", &mut skin, &Skin::ALL);
         if skin != self.skin {
@@ -1530,14 +1574,59 @@ impl App {
         let low = matches!(self.c.mode, Mode::Pulse | Mode::Lprf);
         let video = low || v.stt.is_some() && !vs;
         let note = if vs { "closure / azimuth" } else if video && self.c.mode == Mode::Pulse && self.c.mti { if v.stt.is_some() { "moving echoes" } else { "video - last scan" } } else if low { "video + plots" } else if video { "echo in the beam" } else { "plots + tracks" };
-        let s = Scope::new(ui, rect, "B-SCOPE", note);
+        let s = Scope::new(ui, rect, if self.sector && !vs { "SECTOR SCOPE" } else { "B-SCOPE" }, note);
         let span = self.c.scan;
+        // A velocity search has no range, so it stays a B-scope.
+        let fan = (self.sector && !vs).then(|| Fan::new(s.plot, span));
         // The middle of the scope is the middle of the scan.
         let (c, mid) = (self.c, self.c.middle());
         let ax = s.x(mid - span, mid + span);
         let at = |az: f64| ax.at(mid + c.from_middle(az).to_degrees());
         let ay = if vs { s.y(V_AXIS.0 / KT, V_AXIS.1 / KT) } else { s.y(0.0, self.c.scale) };
-        if video {
+        // The place of an azimuth and a range (or a closure) on the display.
+        let put = |az: f64, y: f64| match &fan {
+            Some(f) => f.at(c.from_middle(az).to_degrees(), y / c.scale),
+            None => pos2(at(az), ay.at(y)),
+        };
+        let shown = |y: f64| fan.is_none() || y <= c.scale;
+        if let (true, Some(f)) = (video, &fan) {
+            let top = if self.c.mode == Mode::Pulse && self.c.mti { 10.0 } else if self.c.mode == Mode::Pulse { 62.0 } else { 34.0 };
+            // One point of the display for each pixel of the picture.
+            let unit = s.plot.width() / s.w as f32;
+            let rows = ((f.r / unit) as usize).max(1);
+            let cols: Vec<Vec<f32>> = self.video.as_chunks::<VIDEO_R>().0.iter().map(|c| resample(c, rows)).collect();
+            let key = (s.w, s.h, span.to_bits(), cols.len());
+            if self.fan_map.0 != key {
+                let n = cols.len() as f64;
+                let col = |a: f64| (((a + span) / (2.0 * span) * n).max(0.0) as usize).min(cols.len() - 1) as u16;
+                let mut map = Vec::with_capacity(s.w * s.h);
+                for y in 0..s.h {
+                    for x in 0..s.w {
+                        let d = s.plot.min + vec2(x as f32 + 0.5, y as f32 + 0.5) * unit - f.apex;
+                        let (a, far) = (f64::from(d.x.atan2(-d.y)).to_degrees(), d.length());
+                        let row = (far / unit) as usize;
+                        if a.abs() > span || row >= rows {
+                            map.push([0, 0, u16::MAX]);
+                            continue;
+                        }
+                        // Near the radar a pixel is as wide as many columns: it gets the strongest of them.
+                        let half = f64::from(0.5 * unit / far.max(0.5 * unit)).to_degrees();
+                        map.push([col(a - half), col(a + half), row as u16]);
+                    }
+                }
+                self.fan_map = (key, map);
+            }
+            let px = self.fan_map.1.iter().map(|&[a, b, row]| {
+                if row == u16::MAX {
+                    return Color32::TRANSPARENT;
+                }
+                let d = cols[usize::from(a)..=usize::from(b)].iter().map(|c| c[usize::from(row)]).fold(f32::NEG_INFINITY, f32::max);
+                self.colour(d, 1.0, top)
+            });
+            let px = px.collect();
+            self.pics[0].set(ui, "b", s.w, s.h, px);
+            self.pics[0].draw(&s.painter(), s.plot);
+        } else if video {
             let top = if self.c.mode == Mode::Pulse && self.c.mti { 10.0 } else if self.c.mode == Mode::Pulse { 62.0 } else { 34.0 };
             // Azimuth columns, then range, both to whole pixels.
             let cols: Vec<Vec<f32>> = self.video.as_chunks::<VIDEO_R>().0.iter().map(|c| resample(c, s.h)).collect();
@@ -1549,7 +1638,10 @@ impl App {
             self.pics[0].set(ui, "b", s.w, s.h, px);
             self.pics[0].draw(&s.painter(), s.plot);
         }
-        s.x_ticks(ax, &even(mid - span, mid + span, 4, |v| format!("{:+.0}°", if v.abs() > 180.0 { crate::dsp::circ(v, 360.0) } else { v })), true);
+        let bearings = even(mid - span, mid + span, 4, |v| format!("{:+.0}°", if v.abs() > 180.0 { crate::dsp::circ(v, 360.0) } else { v }));
+        if fan.is_none() {
+            s.x_ticks(ax, &bearings, true);
+        }
         let u = self.u;
         let marks = if vs {
             // Round numbers in the shown unit.
@@ -1558,8 +1650,39 @@ impl App {
         } else {
             even(0.0, self.c.scale, 4, |v| format!("{:.0}", v * u.far))
         };
-        s.y_ticks(ay, &marks, true);
         let p = s.painter();
+        if let Some(f) = &fan {
+            // Range arcs, with the range at the left edge of each one.
+            let full = span > 179.0;
+            for (v, t) in marks.iter().filter(|m| m.0 > 0.0) {
+                let k = v / c.scale;
+                let line = Stroke::new(1.0, if (k - 1.0).abs() < 1e-9 { LINE } else { GRID });
+                if full {
+                    p.circle_stroke(f.apex, f.r * k as f32, line);
+                } else {
+                    p.add(Shape::line(f.arc(k), line));
+                }
+                if span > 100.0 {
+                    p.text(f.at(0.0, k) + vec2(3.0, 2.0), Align2::LEFT_TOP, t, font(10.5), MUTED);
+                } else {
+                    // A small distance in from the arc: the bearing of the edge is at the corner.
+                    p.text(f.at(-span, k) + Fan::dir(-span - 90.0) * 5.0 - Fan::dir(-span) * 9.0, Align2::RIGHT_CENTER, t, font(10.5), MUTED);
+                }
+            }
+            // Bearing lines, with the bearing outside the last arc.
+            for (i, (v, t)) in bearings.iter().enumerate() {
+                if full && i == 4 {
+                    continue;
+                }
+                let a = v - mid;
+                let edge = (i == 0 || i == 4) && !full;
+                p.line_segment([f.apex, f.at(a, 1.0)], Stroke::new(1.0, if edge { LINE } else { GRID }));
+                let q = f.at(a, 1.0) + Fan::dir(a) * 12.0;
+                p.text(pos2(q.x.clamp(s.plot.min.x + 14.0, s.plot.max.x - 14.0), q.y.clamp(s.plot.min.y + 7.0, s.plot.max.y - 7.0)), Align2::CENTER_CENTER, t, font(10.5), MUTED);
+            }
+        } else {
+            s.y_ticks(ay, &marks, true);
+        }
         let deg = f64::to_degrees;
         // Plots fade with age.
         for q in &v.plots {
@@ -1572,15 +1695,30 @@ impl App {
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
             // As wide as the angle error (two sigma each side), not as wide as the beam.
             let half = if video { 3.0 } else { (deg(spread(accuracy(q.bw, q.snr_db), q.el)) * 2.0) as f32 / (2.0 * span) as f32 * s.plot.width() };
+            let c = c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 });
+            if let (Some(f), Some(r)) = (&fan, q.range) {
+                if !shown(r / NM) {
+                    continue;
+                }
+                // A bar across the bearing line. Its width in degrees gets smaller near the radar.
+                let (m, k) = (put(q.az, r / NM), (r / NM / self.c.scale) as f32);
+                let side = Fan::dir(self.c.from_middle(q.az).to_degrees() + 90.0) * if video { 3.0 } else { (half * 2.0 * span.to_radians() as f32 * f.r * k / s.plot.width()).max(4.0) };
+                p.line_segment([m - side, m + side], Stroke::new(4.0, c));
+                continue;
+            }
             let r = Rect::from_center_size(pos2(at(q.az), y), vec2(2.0 * half.max(4.0), 4.0));
-            p.rect_filled(r, 0.0, c.gamma_multiply((1.0 - age).clamp(0.08, 1.0) * if video { 0.5 } else { 1.0 }));
+            p.rect_filled(r, 0.0, c);
         }
         // An analogue tube shows the echoes only. A modern processor adds the track symbols.
         if !vs && (self.skin != Skin::Amber || self.c.modern) {
             for t in &v.tracks {
                 let dt = v.time - t.last;
                 let pos: [f64; 3] = std::array::from_fn(|i| t.pos[i] + t.vel[i] * dt - v.own[i]);
-                let place = |q: [f64; 3]| pos2(at(q[0].atan2(q[1])), ay.at(q[0].hypot(q[1]).hypot(q[2]) / NM));
+                let far = |q: [f64; 3]| q[0].hypot(q[1]).hypot(q[2]) / NM;
+                let place = |q: [f64; 3]| put(q[0].atan2(q[1]), far(q));
+                if !shown(far(pos)) {
+                    continue;
+                }
                 let a = place(pos);
                 // Where the target goes in 30 seconds, relative to the radar.
                 let b = place(std::array::from_fn(|i| pos[i] + (t.vel[i] - v.own_vel[i]) * 30.0));
@@ -1613,7 +1751,10 @@ impl App {
         if self.truth {
             for t in v.truth.iter().filter(|t| t.look.visible) {
                 let y = if vs { t.look.closure / KT } else { t.look.range / NM };
-                cross(&p, at(t.look.az), ay.at(y), FAULT);
+                let q = put(t.look.az, y);
+                if shown(y) {
+                    cross(&p, q.x, q.y, FAULT);
+                }
             }
         }
         if self.hint {
@@ -1622,25 +1763,35 @@ impl App {
                 let l = t.look;
                 let y = if vs { l.closure / KT } else { l.range / NM };
                 let place = if l.visible { format!("el {:+.1}°", deg(l.el)) } else { "below horizon".into() };
-                hint(&p, s.plot, pos2(at(l.az), ay.at(y)), &format!("{} {:.0} {} {place}", t.name(), u.far(l.range), u.dist), &mut used);
+                hint(&p, s.plot, put(l.az, y), &format!("{} {:.0} {} {place}", t.name(), u.far(l.range), u.dist), &mut used);
             }
         }
-        p.vline(at(v.az), s.plot.y_range(), Stroke::new(1.0, if v.visit { AMBER } else { TRACE }));
-        if v.dish.0.lost > 0 {
-            // Where the dish really points.
-            p.vline(at(v.dish.0.dish), s.plot.y_range(), Stroke::new(1.0, FAULT));
+        // The line of the beam, and the line of the dish when its motors lost steps.
+        let lost = (v.dish.0.lost > 0).then_some((v.dish.0.dish, FAULT));
+        for (az, col) in [(v.az, if v.visit { AMBER } else { TRACE })].into_iter().chain(lost) {
+            match &fan {
+                Some(f) => p.line_segment([f.apex, put(az, c.scale)], Stroke::new(1.0, col)),
+                None => p.vline(at(az), s.plot.y_range(), Stroke::new(1.0, col)),
+            };
         }
         if let Some(t) = &v.stt {
             let y = if vs { t.closure / KT } else { t.range / NM };
-            let c = pos2(at(t.az), ay.at(y));
+            let c = put(t.az, y);
             let col = if t.hold { TRACE } else if t.coast < 0.15 { OK } else { AMBER };
             p.circle_stroke(c, 9.0, Stroke::new(1.5, col));
-            p.hline(s.plot.x_range(), c.y, Stroke::new(1.0, col.gamma_multiply(0.35)));
+            match &fan {
+                // The range of the target is an arc.
+                Some(f) => drop(p.add(Shape::line(f.arc((y / self.c.scale).min(1.0)), Stroke::new(1.0, col.gamma_multiply(0.35))))),
+                None => drop(p.hline(s.plot.x_range(), c.y, Stroke::new(1.0, col.gamma_multiply(0.35)))),
+            }
         } else if !vs {
             // Acquisition cursor: two bars.
-            let c = pos2(at(v.cursor.0), ay.at(v.cursor.1 / NM));
+            let c = put(v.cursor.0, v.cursor.1 / NM);
+            // On the sector scope the bars point along the bearing line.
+            let up = if fan.is_some() { Fan::dir(self.c.from_middle(v.cursor.0).to_degrees()) } else { vec2(0.0, -1.0) };
             for d in [-6.0, 6.0] {
-                p.vline(c.x + d, c.y - 7.0..=c.y + 7.0, Stroke::new(1.5, AMBER));
+                let m = c + up.rot90() * d;
+                p.line_segment([m - up * 7.0, m + up * 7.0], Stroke::new(1.5, AMBER));
             }
         }
         // Elevation bar, on the right side: -30 to +30 degrees.
@@ -1652,7 +1803,13 @@ impl App {
         if let Some(q) = resp.interact_pointer_pos()
             && !vs
         {
-            let (az, r) = (crate::dsp::wrap(ax.inv(q.x).to_radians()), ay.inv(q.y) * NM);
+            let (az, r) = match &fan {
+                Some(f) => {
+                    let (a, k) = f.inv(q);
+                    (crate::dsp::wrap((mid + a).to_radians()), k * c.scale * NM)
+                }
+                None => (crate::dsp::wrap(ax.inv(q.x).to_radians()), ay.inv(q.y) * NM),
+            };
             if resp.clicked() {
                 self.click(ui, &resp, az, r);
             } else if resp.secondary_clicked() {
