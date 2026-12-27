@@ -330,3 +330,8 @@ These points are not as in a real radar:
 - A target turns with no bank angle.
 - The time for the extra pulses does not make the track weaker.
 - The track itself uses one point with a strength that changes, not the points of the model.
+
+A sharp ISAR image also counts in the decision. The radar puts the image in cells of 2 m and compares
+it with the parts of each type in the same view, with shifts of up to 6 m. This gives the type from the
+side, where the engine lines are absent and the range profiles of two airliners are almost the same.
+The image counts when its resolution across is better than 3 m and it is not older than 20 s.
