@@ -13,6 +13,7 @@ pub const FT: f64 = 0.3048;
 pub const RE: f64 = 8.495e6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Platform {
     Airborne,
     Ground,
@@ -20,6 +21,7 @@ pub enum Platform {
 
 /// The radar bands, with a typical wavelength for each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Band {
     L,
     S,
@@ -61,6 +63,7 @@ impl Band {
 
 /// The type of an antenna.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// A parabolic dish with the feed in front of it.
     Dish,
@@ -93,6 +96,7 @@ impl Kind {
 
 /// The feed that the ground dish uses for search. A track always uses the pencil beam.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Feed {
     /// A second feed lights one fifth of the dish height, so the beam is five times as high.
     Wide,
@@ -101,6 +105,7 @@ pub enum Feed {
 
 /// The antenna that the user selects.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Antenna {
     pub band: Band,
     /// Carrier frequency, GHz.
@@ -299,6 +304,7 @@ pub enum Turn {
 
 /// What a military aircraft does when a radar locks it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum React {
     #[default]
     On,
@@ -351,6 +357,7 @@ pub struct Look {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Scenario {
     Pair,
     LookDown,

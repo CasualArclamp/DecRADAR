@@ -19,6 +19,8 @@ const DAMPING: f64 = 0.10;
 const DT: f64 = 1.0 / 8000.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Drive {
     /// Reduction gear ratio.
     pub gear: f64,

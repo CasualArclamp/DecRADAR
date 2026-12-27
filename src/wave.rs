@@ -3,6 +3,7 @@
 use crate::world::{C, NM};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     /// Non-coherent pulse radar: amplitude only.
     Pulse,

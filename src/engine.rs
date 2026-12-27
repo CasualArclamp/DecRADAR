@@ -24,6 +24,8 @@ pub const ROW: usize = 1024;
 pub const ROWS_PER_S: f64 = 60.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Controls {
     pub mode: Mode,
     pub platform: Platform,
@@ -56,6 +58,9 @@ pub struct Controls {
     pub hear: bool,
     /// Array: the track beams find the type of each track during the scan.
     pub nctr: bool,
+    /// Track while scan: a track with no echo for this time goes off the display, seconds. 0 is the
+    /// automatic rule.
+    pub timeout: f64,
     /// Pulse mode: subtract the last scan from the video of the B-scope.
     pub mti: bool,
     /// Platform altitude (ft) and speed (kt), airborne only.
@@ -197,6 +202,7 @@ impl Default for Controls {
             mti: false,
             hear: false,
             nctr: false,
+            timeout: 0.0,
             alt: 20_000.0,
             speed: 480.0,
             clutter: true,
@@ -258,7 +264,20 @@ pub struct Plot {
     pub snr_db: f32,
     /// Width of the beam that made this plot, radians.
     pub bw: f64,
+    /// A track beam of an array made this plot, not the search scan.
+    pub beam: bool,
 }
+
+impl Plot {
+    /// The time that the plot stays on the displays. A search plot stays for two scans. A track beam
+    /// comes again after a short time, so its plot stays only until the next ones.
+    pub fn life(&self, frame_s: f64) -> f64 {
+        if self.beam { (2.2 * frame_s).min(TRAIL) } else { 2.2 * frame_s }
+    }
+}
+
+/// The longest time on the displays for a plot from a track beam, seconds.
+const TRAIL: f64 = 3.0;
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -288,6 +307,9 @@ const MPRF_FAR: f64 = 160.0 * NM;
 const PLATE_RATE: f64 = 60.0 * std::f64::consts::PI / 180.0;
 const TYPE_TIME: f64 = 10.0;
 const TYPE_AGAIN: f64 = 20.0;
+
+/// An array with track beams loses a track that has no echo for this time, seconds.
+const TIMEOUT: f64 = 8.0;
 
 /// An array sends a beam to each track after this time, seconds.
 const UPDATE: f64 = 1.0;
@@ -1958,9 +1980,8 @@ impl Engine {
         while self.rows.len() > 240 {
             self.rows.pop_front();
         }
-        let old = 2.2 * self.frame_s;
-        let now = self.world.time;
-        self.plots.retain(|p| now - p.time < old);
+        let (now, frame) = (self.world.time, self.frame_s);
+        self.plots.retain(|p| now - p.time < p.life(frame));
         debug_assert!(power.len() >= ng);
     }
 
@@ -1992,6 +2013,9 @@ impl Engine {
     fn hear(&mut self, d: &Dwell, plots: &[Plot]) {
         let best = plots.iter().max_by(|a, b| a.snr_db.total_cmp(&b.snr_db));
         self.playing.clear();
+        if self.aside() {
+            return;
+        }
         for (i, (w, iq, vm)) in d.heard.iter().enumerate() {
             let n = w.pulses;
             let row = |g: usize| &iq[g * n..(g + 1) * n];
@@ -2130,7 +2154,9 @@ impl Engine {
 
     fn pictures(&mut self, w: &Wave, power: &[f32], notch: f64, (az, el): (f64, f64), index: usize) {
         // The pictures show the scan and the lock. A beam to a track would make stripes in the waterfall.
-        if self.quiet || self.visit.is_some() && self.stt.is_none() {
+        // With a selected track, they show the beams to that track.
+        let scan = self.visit.is_none() || self.stt.is_some();
+        if self.quiet || !scan && self.aside() || !scan && self.focus().is_none() {
             return;
         }
         let (ng, n) = (w.gates, w.pulses);
@@ -2150,7 +2176,7 @@ impl Engine {
             let k = (-w.duration() / 1.5).exp() as f32;
             self.video.iter_mut().for_each(|v| *v *= k);
         }
-        if low || locked.is_some() && index == 0 {
+        if low && scan || locked.is_some() && index == 0 {
             // The video of one beam position, for the B-scope.
             let cells = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng);
             let mut v = if pulse && self.ctl.mti {
@@ -2239,6 +2265,10 @@ impl Engine {
             row[o..o + wide].copy_from_slice(&part);
             Arc::new(row)
         };
+        // The scan continues behind a selected track of an array, but the displays keep the last beam to it.
+        if self.aside() {
+            return;
+        }
         self.row = Some(WfRow { doppler, range });
         if !pulse {
             let map = (0..ng * n).map(|i| db(power[i / n * n + (i % n + n / 2) % n])).collect();
@@ -2270,7 +2300,7 @@ impl Engine {
                 e += w * el;
                 top = top.max(f.1.p);
             }
-            Plot { time: now, range, closure, az: wrap(first + a / sum), el: e / sum, snr_db: db(top), bw: hw.bw_az }
+            Plot { time: now, range, closure, az: wrap(first + a / sum), el: e / sum, snr_db: db(top), bw: hw.bw_az, beam: false }
         };
         match self.mode() {
             Mode::Pulse | Mode::Lprf => {
@@ -2398,7 +2428,9 @@ impl Engine {
             let still = p.closure.is_some_and(|c| c.abs() < 80.0);
             still && p.range.zip(down).is_some_and(|(r, h)| r > h - 300.0 && r < h + 1000.0)
         };
+        let beam = self.visit.is_some();
         for p in plots.into_iter().filter(|p| !altitude(p)) {
+            let p = Plot { beam, ..p };
             // The same target in the next beam position: one plot, not two.
             let twin = self.plots.iter().rposition(|q| {
                 let near = |a: Option<f64>, b: Option<f64>, most: f64| match (a, b) {
@@ -2540,7 +2572,16 @@ impl Engine {
             }
         }
         let f = self.frame_s;
-        self.tracks.retain(|t| now - t.last < if t.firm() { 3.6 * f } else { 2.6 * f });
+        // An array sends a beam to each track each second. A track with no echo in that beam is lost.
+        // A scan must have one more pass of the beam before it can lose a track.
+        let beams = self.beams[0].array && self.mode() != Mode::Pulse && self.ctl.steer.is_none();
+        let most = match self.ctl.timeout {
+            t if t > 0.0 && beams => t,
+            t if t > 0.0 => t.max(1.3 * f),
+            _ if beams => (3.6 * f).min(TIMEOUT),
+            _ => 3.6 * f,
+        };
+        self.tracks.retain(|t| now - t.last < if t.firm() { most } else { most.min(2.6 * f) });
         if self.chosen.is_some_and(|p| self.tracks.iter().all(|t| t.id != p.0)) {
             self.pick_track(None);
         }
@@ -2683,6 +2724,19 @@ impl Engine {
         self.visit_for = Some(self.tracks[i].id);
         self.visited = true;
         Some(beam)
+    }
+
+    /// An array with a selected track shows and plays only the beams to that track. True for a beam
+    /// that is not for the selected track.
+    fn aside(&self) -> bool {
+        self.focus().is_some_and(|id| self.visit.is_none() || self.visit_for != Some(id))
+    }
+
+    /// The selected track of an array, when the array can send beams to it.
+    fn focus(&self) -> Option<u32> {
+        let (id, _) = self.chosen?;
+        let array = self.beams[0].array && self.stt.is_none() && self.mode() != Mode::Pulse && self.ctl.steer.is_none();
+        (array && !self.quiet && self.ctl.digital() && self.tracks.iter().any(|t| t.id == id && t.firm() && self.beam_to(t).is_some())).then_some(id)
     }
 
     /// The direction of a track now, if it is in the scan.

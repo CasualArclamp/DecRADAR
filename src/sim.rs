@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 /// Levels of the sounds, 0 to 1.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Mix {
     pub echo: f32,
     pub tone: f32,
