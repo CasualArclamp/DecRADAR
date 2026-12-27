@@ -139,3 +139,21 @@ fn isar_works_with_a_slow_crossing() {
     println!("first image after {:.0} s, then {:.2} of {:.2} degrees, {:.2} m across", first.unwrap(), id.turned, id.need, m.across);
     assert!(first.unwrap() < 15.0 && m.across < 1.5);
 }
+
+/// From the side there are no engine lines, and the range profile is short. The ISAR image must then
+/// give the type.
+#[test]
+fn image_gives_the_type_from_the_side() {
+    let (mut right, mut wrong, mut all) = (0, 0, 0);
+    for (kind, ty) in TYPES.iter().enumerate() {
+        // The last one turns slowly: its image is three times less sharp across.
+        for (seed, aspect, turn) in [(1, 82.0, 0.12), (2, 97.0, 0.12), (3, 108.0, 0.12), (4, 90.0, 0.035)] {
+            let id = look(kind, 30.0, aspect, turn, 25.0, seed);
+            let good = id.name() == Some(ty.name);
+            (right, wrong, all) = (right + usize::from(good), wrong + usize::from(id.name().is_some() && !good), all + 1);
+            println!("{:8} {aspect:5.0}: {:?} {:?} lines {} across {:?}", ty.name, id.name(), id.guesses.first(), id.engine, id.image.as_ref().map(|m| (m.across * 10.0).round() / 10.0));
+        }
+    }
+    println!("{right} right, {wrong} wrong of {all}");
+    assert!(right * 10 >= all * 8 && wrong * 20 <= all);
+}

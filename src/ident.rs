@@ -426,6 +426,8 @@ pub struct Ident {
     score: Vec<f64>,
     looks: f64,
     began: f64,
+    /// The time of the image that gave `shape`, and how much the image is like each type.
+    shape: (f64, Vec<f64>),
     pub id: Option<Arc<Id>>,
     /// The longest time with no look that does not start the image again, seconds. A lock looks
     /// all the time. The beams to a track of a scan come some times each second, and some get no echo.
@@ -459,6 +461,7 @@ impl Ident {
             score: vec![],
             looks: 0.0,
             began: 0.0,
+            shape: (0.0, vec![]),
             id: None,
             gap: 0.5,
             planner: FftPlanner::new(),
@@ -489,6 +492,7 @@ impl Ident {
         self.score = vec![0.0; TYPES.len()];
         self.looks = 0.0;
         self.began = now;
+        self.shape = (0.0, vec![]);
         self.id = None;
     }
 
@@ -704,12 +708,22 @@ impl Ident {
         let (excess, peaks) = self.peaks();
         let engine = coherent && peaks.len() >= 3;
         let fits: Vec<(f64, f64)> = TYPES.iter().map(|t| if engine { Self::fit(t, &peaks) } else { (0.0, 1.0) }).collect();
+        // A sharp image shows the shape of the aircraft: compare it with the shape of each type.
+        let had = self.id.as_ref().and_then(|i| i.image.clone().map(|m| (m, i.image_time)));
+        match &had {
+            Some((m, t)) if m.across < 3.0 && now - t < 20.0 => {
+                if self.shape.0 != *t || self.shape.1.is_empty() {
+                    self.shape = (*t, self.shapes(m, l.el));
+                }
+            }
+            _ => self.shape.1.clear(),
+        }
         // Evidence grows with the time, up to a limit: the errors are not independent.
         let strong = top > 4.0 * floor;
         if strong || engine {
             self.looks = (self.looks + 1.0).min(8.0);
             for (i, s) in self.score.iter_mut().enumerate() {
-                let v = if strong { 45.0 * alike[i] } else { 0.0 } + 14.0 * fits[i].0;
+                let v = if strong { 45.0 * alike[i] } else { 0.0 } + 14.0 * fits[i].0 + 60.0 * self.shape.1.get(i).copied().unwrap_or(0.0);
                 *s += (v - *s) / self.looks;
             }
         }
@@ -724,7 +738,6 @@ impl Ident {
             let m = v.iter().copied().fold(1e-20, f32::max);
             v.iter().map(|x| db(x / m).max(-40.0)).collect::<Vec<f32>>()
         };
-        let had = self.id.as_ref().and_then(|i| i.image.clone().map(|m| (m, i.image_time)));
         let turned = self.pulses.back().zip(self.pulses.front()).map_or(0.0, |(a, b)| wrap(a.phi - b.phi).abs());
         let image = if now >= self.next[2] && self.pulses.len() >= 24 && now - self.told < self.gap.max(2.0) {
             self.next[2] = now + 0.45;
@@ -760,6 +773,65 @@ impl Ident {
             time: now - self.began,
             simple: !coherent,
         }));
+    }
+
+    /// How much an image is like each type, 0 to 1: the image in cells of 2 m, against the parts of the
+    /// type in the same view. The radar does not know the middle of the target well, so it tries shifts.
+    fn shapes(&self, m: &Image, el: f64) -> Vec<f64> {
+        const Q: f64 = 2.0;
+        let wide = m.n as f64 * m.px;
+        let n = (wide / Q).ceil() as usize;
+        let mut got = vec![0f32; n * n];
+        for (i, v) in m.db.iter().enumerate() {
+            let (x, y) = (((i % m.n) as f64 + 0.5) * m.px / Q, ((i / m.n) as f64 + 0.5) * m.px / Q);
+            got[(y as usize).min(n - 1) * n + (x as usize).min(n - 1)] += 10f32.powf(v / 10.0);
+        }
+        // Remove the noise and the sidelobes.
+        let mut sorted = got.clone();
+        sorted.sort_by(f32::total_cmp);
+        let floor = 2.0 * sorted[sorted.len() / 2];
+        let root = |v: &mut Vec<f32>| {
+            v.iter_mut().for_each(|x| *x = x.max(0.0).sqrt());
+            let e = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-20);
+            v.iter_mut().for_each(|x| *x /= e);
+        };
+        got.iter_mut().for_each(|v| *v -= floor);
+        root(&mut got);
+        // The angle of the line of sight in the image, with the error of the track.
+        let phi = (-m.nose.0).atan2(m.nose.1) + self.error;
+        let (c, s) = (phi.cos(), phi.sin());
+        (0..TYPES.len())
+            .map(|k| {
+                let mut lib = vec![0f32; n * n];
+                for p in seen(k, phi, el) {
+                    // Across to the right, and away from the radar. The first row is far.
+                    let x = (-p.pos[0] * s + p.pos[1] * c + wide / 2.0) / Q - 0.5;
+                    let y = (wide / 2.0 - (p.pos[0] * c + p.pos[1] * s + p.pos[2] * el.tan())) / Q - 0.5;
+                    let (i, j) = (y.floor(), x.floor());
+                    for (di, dj) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let (a, b) = (i as i64 + di, j as i64 + dj);
+                        if a >= 0 && b >= 0 && (a as usize) < n && (b as usize) < n {
+                            let w = (1.0 - (y - a as f64).abs()) * (1.0 - (x - b as f64).abs());
+                            lib[a as usize * n + b as usize] += (p.share * w) as f32;
+                        }
+                    }
+                }
+                root(&mut lib);
+                let mut best = 0f32;
+                for dy in -3i64..=3 {
+                    for dx in -3i64..=3 {
+                        let mut sum = 0.0;
+                        for a in dy.max(0)..(n as i64 + dy.min(0)) {
+                            for b in dx.max(0)..(n as i64 + dx.min(0)) {
+                                sum += got[(a * n as i64 + b) as usize] * lib[((a - dy) * n as i64 + b - dx) as usize];
+                            }
+                        }
+                        best = best.max(sum);
+                    }
+                }
+                f64::from(best)
+            })
+            .collect()
     }
 
     /// The burst spectrum above its floor, dB, and its lines: frequency and strength.
