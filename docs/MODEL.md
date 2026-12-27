@@ -82,6 +82,7 @@ the LPRF of the AN/APG-82(V)1 and the other values are estimates:
 | AN/AWG-9 | Flat, 0.91 m | 10 kW | -4 dB | 110 nm |
 | AN/APG-71 | Flat, 0.91 m | 10 kW | -6 dB | 122 nm |
 | AN/APG-63 | Flat, 0.91 m | 5.2 kW | -1 dB | 83 nm |
+| AN/APG-68(V)9 | Flat, 0.6 m (0.74 m by 0.48 m in the aircraft) | 17.5 kW | 0 dB | 71 nm |
 | AN/APG-82(V)1 | Array, 0.91 m | 20 kW | -6 dB | 143 nm |
 | Captor-E | Array, 0.70 m | 14 kW | -5 dB | 100 nm |
 

@@ -25,7 +25,7 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 - In a lock, it finds the type of the aircraft (NCTR) and makes an ISAR image of it in a turn.
 - You select the antennas at the start: frequency, diameter and type. They set the beam, the gain and
   the inertia. Search and track can use different antennas.
-- You can use the radars of the F-4S, F-14A, F-14D, F-15C, F-15EX and Typhoon, with only the modes that
+- You can use the radars of the F-4S, F-14A, F-14D, F-15C, F-16C, F-15EX and Typhoon, with only the modes that
   they had. A modern processor adds the other modes and SAR to the old antennas.
 - The ground radar has a dish with stepper motors, which can ring and lose steps. A small dish in
   the window shows its movement.

@@ -25,7 +25,7 @@ pub struct Radar {
     loss_db: f64,
 }
 
-pub const RADARS: [Radar; 6] = [
+pub const RADARS: [Radar; 7] = [
     Radar {
         short: "F-4S",
         plane: "F-4S Phantom II",
@@ -86,6 +86,22 @@ pub const RADARS: [Radar; 6] = [
         size: 0.91,
         peak_w: 5.2e3,
         loss_db: -1.0,
+    },
+    Radar {
+        short: "F-16C",
+        plane: "F-16C Fighting Falcon",
+        name: "AN/APG-68(V)9",
+        id: "f16",
+        modes: &[Mode::Hprf, Mode::Mprf],
+        digital: true,
+        maps: true,
+        gimbal: 60.0,
+        kind: Kind::Flat,
+        // The antenna is 0.74 m by 0.48 m. This is a circle of the same area.
+        ghz: 9.86,
+        size: 0.6,
+        peak_w: 17.5e3,
+        loss_db: 0.0,
     },
     Radar {
         short: "F-15EX",

@@ -460,6 +460,11 @@ struct Dbs {
     /// Samples of a long dwell that the radar did not give yet.
     rest: std::collections::VecDeque<C32>,
     prf: f64,
+    /// The antenna turns during a dwell: the azimuth at its start and at its end, and its samples.
+    turn: (f64, f64),
+    all: usize,
+    /// Columns of this dwell that the display does not have yet, in the order of the sweep.
+    wait: std::collections::VecDeque<Out>,
 }
 
 #[derive(Default)]
@@ -662,6 +667,9 @@ impl Sar {
                     pic: if kind.patch() { vec![f32::NEG_INFINITY; DBS_COLS * DBS_ROWS] } else { vec![] },
                     rest: Default::default(),
                     prf: 1.0,
+                    turn: (0.0, 0.0),
+                    all: 0,
+                    wait: Default::default(),
                     plan,
                 }));
             }
@@ -1817,12 +1825,17 @@ impl Sar {
                     }
                 }
             }
-            self.out.extend(s.pic.chunks(DBS_ROWS).enumerate().filter(|(c, _)| used[*c]).map(|(c, l)| Out::Column(c, l.to_vec())));
+            s.wait.extend(s.pic.chunks(DBS_ROWS).enumerate().filter(|(c, _)| used[*c]).map(|(c, l)| Out::Column(c, l.to_vec())));
         } else {
             for c in 0..cols {
-                self.out.push(Out::Column(c0 + c, (0..DBS_ROWS).map(|g| db(power[g * cols + c])).collect()));
+                s.wait.push_back(Out::Column(c0 + c, (0..DBS_ROWS).map(|g| db(power[g * cols + c])).collect()));
             }
         }
+        // The display gets the columns in the direction of the sweep, while the antenna turns.
+        if s.dir < 0 {
+            s.wait.make_contiguous().reverse();
+        }
+        s.turn = (az - 0.5 * step * f64::from(s.dir), az + 0.5 * step * f64::from(s.dir));
         let mid = make(DBS_ROWS / 2, &mut Rng::new(seed));
         echo.copy_from_slice(&mid);
         let mut b = echo[..pulses].to_vec();
@@ -1841,6 +1854,7 @@ impl Sar {
         self.span = span;
         let k = 0.5 / (echo.iter().map(|c| c.norm_sqr()).sum::<f32>() / echo.len() as f32).max(1e-20).sqrt();
         s.rest = echo.iter().map(|c| c * k).collect();
+        s.all = s.rest.len();
         s.prf = prf;
         if s.beam * s.dir >= most {
             s.dir = -s.dir;
@@ -1856,9 +1870,17 @@ impl Sar {
 
     /// The next samples of a dwell. A long dwell goes out in parts, so that time stays smooth.
     fn more(&mut self, s: &mut Dbs) -> f64 {
+        // Short parts: the antenna and the image move in small steps, slow near the nose and fast
+        // at the sides, as the time for one beam width changes.
         let all = s.rest.len();
-        let long = (0.15 * s.prf) as usize;
+        let long = ((0.03 * s.prf) as usize).max(8);
         let n = if all <= long { all } else { all / all.div_ceil(long) };
+        let done = 1.0 - (all - n) as f64 / s.all.max(1) as f64;
+        self.az = s.turn.0 + (s.turn.1 - s.turn.0) * done;
+        let keep = if all == n { 0 } else { (s.wait.len() as f64 * (all - n) as f64 / all as f64) as usize };
+        while s.wait.len() > keep {
+            self.out.extend(s.wait.pop_front());
+        }
         self.echo = Some(Echo { iq: s.rest.drain(..n).collect(), prf: s.prf, shift: Some(0.0), pitch: 420.0, level: false });
         n as f64 / s.prf
     }

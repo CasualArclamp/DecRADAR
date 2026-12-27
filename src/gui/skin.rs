@@ -3,6 +3,7 @@
 //! around each display.
 
 use super::*;
+use crate::sar::Type;
 use eframe::egui::layers::ShapeIdx;
 use eframe::epaint::shape_transform::adjust_colors;
 
@@ -80,7 +81,7 @@ impl Skin {
     pub fn of_radar(id: &str) -> Skin {
         match id {
             "f4" => Skin::Amber,
-            "f14" | "f14d" | "f15" => Skin::Green,
+            "f14" | "f14d" | "f15" | "f16" => Skin::Green,
             _ => Skin::Colour,
         }
     }
@@ -136,6 +137,15 @@ enum Act {
     Bars,
     Tilt(f64),
     Gain(f32),
+    /// Ground map: the type, the detail, the look side, the movers, the next place and the range.
+    Map(Type),
+    Detail,
+    Look,
+    Movers,
+    Next,
+    Far(f64),
+    /// Make a spotlight image at the cursor of a sector map.
+    Mark,
 }
 
 impl App {
@@ -199,6 +209,15 @@ impl App {
             Act::Bars => (format!("{}BAR", c.bars), false),
             Act::Tilt(d) => (if d > 0.0 { "TLT+" } else { "TLT-" }.into(), false),
             Act::Gain(d) => (if d > 0.0 { "GN+" } else { "GN-" }.into(), false),
+            // The button for DBS shows which of the three types is on.
+            Act::Map(Type::Dbs) => (if c.sar.kind.dbs() { format!("{:?}", c.sar.kind).to_uppercase() } else { "DBS".into() }, c.sar.kind.dbs()),
+            Act::Map(t) => (match t { Type::Strip => "STRP", Type::Spot => "SPOT", _ => "GMTI" }.into(), c.sar.kind == t),
+            Act::Detail => (if c.sar.res < 1.0 { format!("{:.1}M", c.sar.res) } else { format!("{:.0}M", c.sar.res) }, false),
+            Act::Look => (if c.sar.right { "RGHT" } else { "LEFT" }.into(), false),
+            Act::Movers => ("MOV".into(), c.sar.gmti),
+            Act::Next => ("NEXT".into(), false),
+            Act::Mark => ("DESG".into(), false),
+            Act::Far(d) => (if d > 0.0 { "RNG+" } else { "RNG-" }.into(), false),
         }
     }
 
@@ -210,7 +229,12 @@ impl App {
             Act::Sar => !c.maps(),
             Act::Auto if c.mode == Mode::Pulse => !c.digital(),
             Act::Auto => !c.can_change_prf(),
-            Act::Manual | Act::Scale(_) | Act::Scan | Act::Bars | Act::Tilt(_) => c.mapping(),
+            Act::Manual => c.mapping(),
+            Act::Map(Type::Strip) => c.sar.gimbal < 90.0,
+            Act::Detail => !matches!(c.sar.kind, Type::Strip | Type::Spot),
+            Act::Look | Act::Movers => c.sar.kind.sector(),
+            Act::Next => c.sar.kind != Type::Spot,
+            Act::Mark => self.ground.slew.is_none(),
             _ => false,
         }
     }
@@ -250,6 +274,46 @@ impl App {
                 self.c.tilt = (self.c.tilt + d).clamp(lo, hi);
             }
             Act::Gain(d) => self.gain = (self.gain + d).clamp(-20.0, 20.0),
+            Act::Map(t) => {
+                let s = &mut self.c.sar;
+                let old = s.kind;
+                // A second push of DBS goes to the next sharpness.
+                s.kind = match (t, old) {
+                    (Type::Dbs, Type::Dbs) => Type::Dbs1,
+                    (Type::Dbs, Type::Dbs1) => Type::Dbs2,
+                    _ => t,
+                };
+                if s.kind != old {
+                    s.spot = None;
+                    s.res = if s.kind == Type::Spot { 1.0 } else { s.res.max(3.0) };
+                }
+            }
+            Act::Detail => {
+                let s = &mut self.c.sar;
+                let list: &[f64] = if s.kind == Type::Spot { &[3.0, 1.0, 0.3] } else { &[10.0, 3.0, 1.0] };
+                let i = list.iter().position(|r| (r - s.res).abs() < 1e-6).unwrap_or(0);
+                s.res = list[(i + 1) % list.len()];
+            }
+            Act::Look => {
+                self.c.sar.right = !self.c.sar.right;
+                self.c.sar.spot = None;
+            }
+            Act::Movers => self.c.sar.gmti = !self.c.sar.gmti,
+            Act::Next => {
+                let own = self.view.as_ref().map(|v| v.own);
+                let s = &mut self.c.sar;
+                s.spot = None;
+                if let Some(own) = own {
+                    s.spot = Some(s.landmark(own, 20.0));
+                    s.detail = None;
+                }
+            }
+            Act::Mark => {
+                if let Some((x, y)) = self.ground.slew.take() {
+                    self.spotlight(x, y);
+                }
+            }
+            Act::Far(d) => self.c.sar.range = (self.c.sar.range + d).clamp(5.0, 40.0),
         }
     }
 
@@ -272,8 +336,12 @@ impl App {
         }
         let top = [Act::Mode(Mode::Pulse), Act::Mode(Mode::Hprf), Act::Mode(Mode::Mprf), Act::Mode(Mode::Lprf), Act::Sar, Act::Auto];
         let bottom = [Act::Lock, Act::Unlock, Act::Id, Act::Manual, Act::Hint, Act::Freeze];
-        let left = [Act::Scale(1), Act::Scale(-1), Act::Scan, Act::Bars];
-        let right = [Act::Tilt(0.5), Act::Tilt(-0.5), Act::Gain(1.0), Act::Gain(-1.0)];
+        // The buttons at the sides are for the scan, or for the ground map.
+        let (left, right): (Vec<Act>, Vec<Act>) = if self.c.mapping() {
+            (vec![Act::Map(Type::Strip), Act::Map(Type::Spot), Act::Map(Type::Dbs), Act::Map(Type::Gmti), Act::Movers], vec![Act::Detail, Act::Look, Act::Next, Act::Mark, Act::Far(2.5), Act::Far(-2.5)])
+        } else {
+            (vec![Act::Scale(1), Act::Scale(-1), Act::Scan, Act::Bars], vec![Act::Tilt(0.5), Act::Tilt(-0.5), Act::Gain(1.0), Act::Gain(-1.0)])
+        };
         let ink = self.skin.ink();
         let mut hit = None;
         // Place of each button, and of the middle of its label on the display.
@@ -285,7 +353,7 @@ impl App {
             }
         }
         for (col, x, lx) in [(left, outer.min.x + FRAME / 2.0, glass.min.x + LABELS.1 / 2.0 + 1.0), (right, outer.max.x - FRAME / 2.0, glass.max.x - LABELS.1 / 2.0 - 1.0)] {
-            for (i, a) in col.into_iter().enumerate() {
+            for (i, &a) in col.iter().enumerate() {
                 let y = glass.min.y + glass.height() * (i as f32 + 1.0) / (col.len() as f32 + 1.0);
                 all.push((a, Rect::from_center_size(pos2(x, y), vec2(13.0, 34.0)), pos2(lx, y)));
             }
