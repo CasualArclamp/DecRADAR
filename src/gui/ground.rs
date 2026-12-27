@@ -58,6 +58,8 @@ impl Look {
 /// What the ground displays keep.
 #[derive(Default)]
 pub struct Ground {
+    /// The pictures keep their grey levels in a skin with one colour.
+    pub(super) keep: bool,
     plan: Option<Arc<Plan>>,
     /// Columns that wait, so that the strip moves at a steady speed.
     pending: VecDeque<(usize, Vec<f32>)>,
@@ -306,7 +308,7 @@ impl App {
                     }
                     g.fine_pic.set(s.ui, "fine", w, h, px);
                 }
-                g.fine_pic.draw(&s.painter(), Rect::from_min_size(point(x0, y0), vec2(w as f32, h as f32) / ppp));
+                g.fine_pic.draw_as(&s.painter(), Rect::from_min_size(point(x0, y0), vec2(w as f32, h as f32) / ppp), g.tint());
             }
         }
         let p = s.painter();
@@ -664,7 +666,7 @@ impl App {
             g.near.set(s.ui, "near", s.w, s.h, px);
             g.seen = Some(key);
         }
-        g.near.draw(&s.painter(), s.plot);
+        g.near.draw_as(&s.painter(), s.plot, g.tint());
         Place { from, at: s.plot.min, zoom: z }
     }
 
@@ -766,7 +768,7 @@ impl App {
                 let px = (0..n * n).map(|i| grey(v[i % n * n + i / n], tone)).collect();
                 g.pic.set(s.ui, "sar", n, n, px);
             }
-            g.pic.draw(&s.painter(), place);
+            g.pic.draw_as(&s.painter(), place, g.tint());
         }
         Place { from: (0.0, 0.0), at: place.min, zoom: 1.0 }
     }
@@ -842,7 +844,7 @@ impl App {
             let px = px.collect();
             g.pic.set(s.ui, "sar", w, h, px);
         }
-        g.pic.draw(&s.painter(), s.plot);
+        g.pic.draw_as(&s.painter(), s.plot, g.tint());
         // The place of the aircraft.
         s.plot.min + vec2(ox as f32, oy as f32) / s.ui.ctx().pixels_per_point()
     }
@@ -1142,5 +1144,12 @@ impl App {
                 s.detail = None;
             }
         }
+    }
+}
+
+impl Ground {
+    /// The tint of a radar picture: `KEEP` holds its grey levels in a skin with one colour.
+    fn tint(&self) -> Color32 {
+        if self.keep { super::skin::KEEP } else { Color32::WHITE }
     }
 }

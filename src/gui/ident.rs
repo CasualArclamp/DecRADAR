@@ -201,7 +201,7 @@ impl App {
         let side = n as f32 / ppp;
         let snap = |v: f32| (v * ppp).round() / ppp;
         let min = place.min + vec2(snap((place.width() - side) / 2.0), snap((place.height() - side) / 2.0));
-        self.isar_pic.draw(p, Rect::from_min_size(pos2(snap(min.x), snap(min.y)), vec2(side, side)));
+        self.isar_pic.draw_as(p, Rect::from_min_size(pos2(snap(min.x), snap(min.y)), vec2(side, side)), self.tint());
         // The direction of the nose, at the edge of the image.
         let c = place.center();
         let u = vec2(m.nose.0 as f32, -m.nose.1 as f32);
