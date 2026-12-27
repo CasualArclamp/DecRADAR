@@ -1989,3 +1989,31 @@ fn lock_moves_its_track() {
         assert!(e.stt.is_some() && worst < 300.0, "{mode:?} {worst}");
     }
 }
+
+/// A selected track of an array at long range: some beams to it get no echo. The ISAR angle must
+/// continue through these short times, and not start again from zero.
+#[test]
+fn selected_far_track_keeps_its_isar_angle() {
+    let p = Platform::Airborne;
+    let c = Controls { mode: Mode::Mprf, antenna: Antenna { kind: Kind::Array, ..Antenna::of(p) }, scan: 60.0, bars: 2, scale: 80.0, traffic: false, ..Default::default() }.fit();
+    let mut e = Engine::new(c, 1);
+    e.world.targets.clear();
+    let kind = decradar::ident::find("757").unwrap();
+    e.world.spawn(68.0 * NM, 0.5, 9450.0, 460.0 * decradar::world::KT, Turn::Course(-2.0), 0.0, kind);
+    while e.world.time < 20.0 {
+        e.step();
+    }
+    let t = e.tracks.iter().find(|t| t.firm()).expect("a track");
+    let d: [f64; 3] = std::array::from_fn(|k| t.pos[k] - e.world.own[k]);
+    e.command(Cmd::Select(d[0].atan2(d[1]), d[0].hypot(d[1]).hypot(d[2])));
+    let (mut most, mut falls) = (0f64, 0);
+    while e.world.time < 55.0 {
+        e.step();
+        if let Some(id) = e.view(0.0).id {
+            falls += usize::from(id.turned < most - 0.05);
+            most = most.max(id.turned);
+        }
+    }
+    println!("{most:.2} degrees, {falls} results below the largest angle");
+    assert!(most > 0.3 && falls == 0, "{most} {falls}");
+}

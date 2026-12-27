@@ -427,6 +427,9 @@ pub struct Ident {
     looks: f64,
     began: f64,
     pub id: Option<Arc<Id>>,
+    /// The longest time with no look that does not start the image again, seconds. A lock looks
+    /// all the time. The beams to a track of a scan come some times each second, and some get no echo.
+    pub gap: f64,
     planner: FftPlanner<f32>,
     rng: Rng,
 }
@@ -457,6 +460,7 @@ impl Ident {
             looks: 0.0,
             began: 0.0,
             id: None,
+            gap: 0.5,
             planner: FftPlanner::new(),
             rng: Rng::new(seed ^ 0x1d),
         }
@@ -530,7 +534,7 @@ impl Ident {
         if coherent {
             let step = hw.lambda / (2.0 * cells.width());
             // After a break, the radar does not know how the target turned.
-            if now - self.seen > 0.5 {
+            if now - self.seen > self.gap {
                 self.pulses.clear();
                 (self.phi, self.told) = (phi, now);
             }
@@ -722,7 +726,7 @@ impl Ident {
         };
         let had = self.id.as_ref().and_then(|i| i.image.clone().map(|m| (m, i.image_time)));
         let turned = self.pulses.back().zip(self.pulses.front()).map_or(0.0, |(a, b)| wrap(a.phi - b.phi).abs());
-        let image = if now >= self.next[2] && self.pulses.len() >= 24 && now - self.told < 2.0 {
+        let image = if now >= self.next[2] && self.pulses.len() >= 24 && now - self.told < self.gap.max(2.0) {
             self.next[2] = now + 0.45;
             // A short turn after a good image does not replace it.
             let new = self.image();
