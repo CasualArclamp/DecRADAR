@@ -352,6 +352,10 @@ Delete the file to get the usual settings again.
 In a lock, the numbers of the status strip are averages, and they change three times a second.
 The plot of a track beam of an array stays on the displays for 3 seconds. A plot of the scan stays for two scans.
 
+With an `Array`, a click on a track selects it. The range-Doppler map, the waterfall and the sound then come
+only from the beams to that track, about four each second. The scan continues, and the other tracks stay.
+Click an empty place to see and hear the scan again.
+
 ## Sector scope
 
 `Scope` in the `View` tab (or `--sector`) changes the B-scope into a sector scope. The sector scope is a fan with the

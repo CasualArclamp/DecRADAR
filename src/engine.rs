@@ -2013,6 +2013,9 @@ impl Engine {
     fn hear(&mut self, d: &Dwell, plots: &[Plot]) {
         let best = plots.iter().max_by(|a, b| a.snr_db.total_cmp(&b.snr_db));
         self.playing.clear();
+        if self.aside() {
+            return;
+        }
         for (i, (w, iq, vm)) in d.heard.iter().enumerate() {
             let n = w.pulses;
             let row = |g: usize| &iq[g * n..(g + 1) * n];
@@ -2151,7 +2154,9 @@ impl Engine {
 
     fn pictures(&mut self, w: &Wave, power: &[f32], notch: f64, (az, el): (f64, f64), index: usize) {
         // The pictures show the scan and the lock. A beam to a track would make stripes in the waterfall.
-        if self.quiet || self.visit.is_some() && self.stt.is_none() {
+        // With a selected track, they show the beams to that track.
+        let scan = self.visit.is_none() || self.stt.is_some();
+        if self.quiet || !scan && self.aside() || !scan && self.focus().is_none() {
             return;
         }
         let (ng, n) = (w.gates, w.pulses);
@@ -2171,7 +2176,7 @@ impl Engine {
             let k = (-w.duration() / 1.5).exp() as f32;
             self.video.iter_mut().for_each(|v| *v *= k);
         }
-        if low || locked.is_some() && index == 0 {
+        if low && scan || locked.is_some() && index == 0 {
             // The video of one beam position, for the B-scope.
             let cells = ((self.ctl.scale * NM / w.gate_m()) as usize).min(ng);
             let mut v = if pulse && self.ctl.mti {
@@ -2260,6 +2265,10 @@ impl Engine {
             row[o..o + wide].copy_from_slice(&part);
             Arc::new(row)
         };
+        // The scan continues behind a selected track of an array, but the displays keep the last beam to it.
+        if self.aside() {
+            return;
+        }
         self.row = Some(WfRow { doppler, range });
         if !pulse {
             let map = (0..ng * n).map(|i| db(power[i / n * n + (i % n + n / 2) % n])).collect();
@@ -2715,6 +2724,19 @@ impl Engine {
         self.visit_for = Some(self.tracks[i].id);
         self.visited = true;
         Some(beam)
+    }
+
+    /// An array with a selected track shows and plays only the beams to that track. True for a beam
+    /// that is not for the selected track.
+    fn aside(&self) -> bool {
+        self.focus().is_some_and(|id| self.visit.is_none() || self.visit_for != Some(id))
+    }
+
+    /// The selected track of an array, when the array can send beams to it.
+    fn focus(&self) -> Option<u32> {
+        let (id, _) = self.chosen?;
+        let array = self.beams[0].array && self.stt.is_none() && self.mode() != Mode::Pulse && self.ctl.steer.is_none();
+        (array && !self.quiet && self.ctl.digital() && self.tracks.iter().any(|t| t.id == id && t.firm() && self.beam_to(t).is_some())).then_some(id)
     }
 
     /// The direction of a track now, if it is in the scan.

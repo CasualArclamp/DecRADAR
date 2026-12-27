@@ -1918,3 +1918,45 @@ fn a_locked_target_reacts() {
         }
     });
 }
+
+/// An array with a selected track: the Doppler displays and the sound come only from the beams to that
+/// track. The scan continues, and the other tracks stay.
+#[test]
+fn array_shows_only_the_selected_track() {
+    let p = Platform::Airborne;
+    let c = Controls { mode: Mode::Mprf, antenna: Antenna { kind: Kind::Array, ..Antenna::of(p) }, scenario: Scenario::Raid, scan: 60.0, bars: 4, ..Default::default() }.fit();
+    let run = |select: bool| {
+        let mut e = Engine::new(c, 1);
+        while e.world.time < 15.0 {
+            e.step();
+        }
+        let firm = e.tracks.iter().filter(|t| t.firm()).count();
+        assert!(firm >= 3, "{firm} tracks");
+        if select {
+            let t = e.tracks.iter().find(|t| t.firm()).unwrap();
+            let d: [f64; 3] = std::array::from_fn(|k| t.pos[k] - e.world.own[k]);
+            e.command(Cmd::Select(d[0].atan2(d[1]), d[0].hypot(d[1]).hypot(d[2])));
+        }
+        let (mut maps, mut last, mut quiet, mut steps) = (0usize, std::ptr::null(), 0usize, 0usize);
+        while e.world.time < 23.0 {
+            e.step();
+            if e.world.time < 17.0 {
+                continue;
+            }
+            let rd = e.view(0.0).rd.map_or(std::ptr::null(), |m| std::sync::Arc::as_ptr(&m));
+            maps += usize::from(rd != last);
+            last = rd;
+            steps += 1;
+            quiet += usize::from(e.echo.as_ref().is_none_or(|x| x.iq.iter().all(|v| v.norm_sqr() == 0.0)));
+        }
+        let tracks = e.tracks.iter().filter(|t| t.firm()).count();
+        println!("select {select}: {maps} maps, {quiet} of {steps} steps with no sound, {tracks} tracks, picked {:?}", e.view(0.0).picked);
+        (maps as f64, quiet as f64 / steps as f64, tracks, e.view(0.0).picked.is_some())
+    };
+    let (all, one) = (run(false), run(true));
+    assert!(one.3 && !all.3);
+    // Some beams go to the selected track each second, and they are a small part of all beams.
+    assert!(one.0 > 12.0 && one.0 < 0.5 * all.0, "{} {}", one.0, all.0);
+    assert!(one.1 > 0.4 && one.1 < 0.97 && all.1 < 0.1, "{} {}", one.1, all.1);
+    assert!(one.2 + 1 >= all.2, "{} {}", one.2, all.2);
+}
