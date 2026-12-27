@@ -2017,3 +2017,36 @@ fn selected_far_track_keeps_its_isar_angle() {
     println!("{most:.2} degrees, {falls} results below the largest angle");
     assert!(most > 0.3 && falls == 0, "{most} {falls}");
 }
+
+/// A beam that looks up has no ground in it. An aircraft that flies across the line of sight has the
+/// Doppler of the ground, but the lock must stay on its clear echo and not go to the memory.
+#[test]
+fn look_up_lock_needs_no_notch() {
+    let p = Platform::Airborne;
+    let c = Controls { mode: Mode::Mprf, antenna: Antenna { kind: Kind::Array, ..Antenna::of(p) }, scale: 80.0, alt: 12500.0, speed: 650.0, scan: 20.0, bars: 2, tilt: 3.0, traffic: false, ..Default::default() }.fit();
+    let mut e = Engine::new(c, 2);
+    e.world.targets.clear();
+    let kind = decradar::ident::find("757").unwrap();
+    e.world.spawn(46.0 * NM, -0.12, 30000.0 * FT, 460.0 * decradar::world::KT, Turn::Hot, 0.0, kind);
+    run(&mut e, 12.0);
+    e.command(Cmd::LockBest);
+    run(&mut e, 5.0);
+    assert!(e.stt.is_some_and(|s| s.locked()), "a lock");
+    // The target turns across the line of sight.
+    e.world.targets[0].turn = Turn::Beam;
+    run(&mut e, 70.0);
+    let l = e.world.look(&e.world.targets[0]);
+    println!("el {:.1} deg, closure {:.0} kt of {:.0} kt own speed", l.el.to_degrees(), l.closure / decradar::world::KT, e.world.own_speed / decradar::world::KT);
+    let (mut steps, mut memory, mut lost) = (0, 0, 0);
+    let end = e.world.time + 20.0;
+    while e.world.time < end {
+        e.step();
+        steps += 1;
+        match e.stt {
+            Some(s) => memory += usize::from(s.memory || s.coast > 0.3),
+            None => lost += 1,
+        }
+    }
+    println!("{memory} of {steps} steps in memory, {lost} with no lock");
+    assert!(lost == 0 && memory * 20 < steps, "{memory} {lost} {steps}");
+}

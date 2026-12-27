@@ -113,22 +113,26 @@ pub fn track(mode: Mode, scale_nm: f64, range: f64, fd: f64, notch: f64, down: O
         let g = w.fold(range);
         let f = crate::dsp::circ(fd, w.prf()).abs();
         let guard = 4.5 * w.prf() / w.pulses as f64 + notch;
+        let range = (g - w.tx as f64 - 1.0).min(w.gates as f64 - g - 2.0);
+        // An echo in the notch can be visible when the ground is weak. An echo in the transmitter pulse is not.
+        let clear = if range < 1.0 { range - 100.0 } else { range.min((f - guard) / w.prf() * w.gates as f64) };
         // The strong ground return from straight down, in the same gates and filters.
         if let Some((r, fa, width)) = down
             && crate::dsp::circ(fd - fa, w.prf()).abs() < width
             && crate::dsp::circ(g - w.fold(r) - 3.0, w.gates as f64).abs() < 9.0
             && w.gates > 40
         {
-            return -1.0;
+            // The worst place, also for an echo that is in the notch with each PRF.
+            return clear.min(0.0) - 1.0;
         }
         // Just after that echo, the steep ground around it has many Doppler values.
         if let Some((r, ..)) = down
             && w.gates > 40
             && crate::dsp::circ(g - w.fold(r) - 1.5, w.gates as f64).abs() < 4.5
         {
-            return 0.0;
+            return clear.min(0.0);
         }
-        (g - w.tx as f64 - 1.0).min(w.gates as f64 - g - 2.0).min((f - guard) / w.prf() * w.gates as f64)
+        clear
     };
     match mode {
         Mode::Pulse | Mode::Lprf => {

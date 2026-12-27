@@ -1292,6 +1292,27 @@ impl Engine {
         }) && self.ground.get(g.rem_euclid(w.gates as f64) as usize).is_none_or(|l| *l > GROUND)
     }
 
+    /// A lock from the air with a beam that looks up: the main beam has no ground in it, and the notch
+    /// hides an aircraft that flies across the line of sight. The radar measures the ground: the level
+    /// in the filters of the notch, in the gates near the gate of the lock. None: not in this mode.
+    fn weak_ground(&self, w: &Wave, power: &[f32], g: f64, notch: f64) -> Option<f32> {
+        if matches!(self.mode(), Mode::Pulse | Mode::Lprf) || self.ctl.platform == Platform::Ground || notch <= 0.0 {
+            return None;
+        }
+        let (ng, n) = (w.gates, w.pulses);
+        let bin = w.prf() / n as f64;
+        let mut tops: Vec<f32> = (w.tx..ng)
+            .filter(|gi| (3.0..=12.0).contains(&circ(*gi as f64 - g, ng as f64).abs()) || ng < 40 && circ(*gi as f64 - g, ng as f64).abs() >= 1.0)
+            .map(|gi| (0..n).filter(|k| circ(*k as f64 * bin, w.prf()).abs() < notch).map(|k| power[gi * n + k]).fold(0.0, f32::max))
+            .collect();
+        if tops.len() < 3 {
+            return None;
+        }
+        tops.sort_by(f32::total_cmp);
+        // Most of the gates are below this level. The largest of some tens of noise filters is near 8.
+        Some(tops[tops.len() * 3 / 4].max(8.0))
+    }
+
     /// Measure the ground in each LPRF gate: the mean level of the filters in the notch, in the gates
     /// before and after it. The gate itself does not count, because its echo can be an aircraft.
     fn measure_ground(&mut self, w: &Wave, power: &[f32], notch: f64) {
@@ -2919,6 +2940,7 @@ impl Engine {
         // The gate at the start of the CPI and the filter for its centre.
         let g = w.fold(s.range);
         let notch = if self.ground_gate(&w, (s.az, s.el), g) { notch } else { 0.0 };
+        let weak = self.weak_ground(&w, power, g, notch);
         let fp = 2.0 * (s.closure - cpi.vm) / self.hw.lambda + w.ramp * 2.0 * s.range / C;
         let ranging = w.ramp > 0.0;
         let bin = w.prf() / n as f64;
@@ -3001,7 +3023,9 @@ impl Engine {
                     // For the first echo of an LPRF lock, the range gate is wide. An echo near the
                     // plot is better than a stronger aircraft far from it.
                     let near = if mode == Mode::Lprf && s.good == 0 { 1.0 / (1.0 + (2.0 * circ(gi as f64 - g, ng as f64) / reach).powi(2)) as f32 } else { 1.0 };
-                    if p < least || p * near < top || f.abs() < notch || circ(f - fp, w.prf()).abs() > window {
+                    // An echo in the notch that is much stronger than the ground there is an aircraft.
+                    let ground = f.abs() < notch && weak.is_none_or(|l| p < 16.0 * l);
+                    if p < least || p * near < top || ground || circ(f - fp, w.prf()).abs() > window {
                         continue;
                     }
                     // The local floor: the other gates at this Doppler, or the other filters.
@@ -3061,6 +3085,8 @@ impl Engine {
         // While the dish turns to the target, the echoes are from other directions.
         let there = (miss.0 / self.hw.bw_az).hypot(miss.1 / self.hw.bw_el) < 1.0;
         let mut hit = hit.filter(|_| there);
+        // The echo is clear of the weak ground: the notch does not hide it.
+        s.notched &= hit.is_none() || weak.is_none();
         if s.memory {
             // Ground echoes are different in each CPI. The target is steady.
             match hit {
