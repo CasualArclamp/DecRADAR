@@ -2028,6 +2028,12 @@ impl Engine {
         if let Some((t, l, _)) = hit {
             let air = self.hw.air(self.world.own[2], t.pos[2], l.range);
             self.ident.step(now, dt, &t, &l, &self.hw, air, self.mode() != Mode::Pulse);
+            // The label of the track is the result of the lock, also when the scan gave a different type.
+            if let (Some(id), Some(c)) = (self.ident.id.clone(), self.carried)
+                && let Some(t) = self.tracks.iter_mut().find(|t| t.id == c)
+            {
+                relabel(&mut t.kind, &id);
+            }
             if self.ctl.hear && let Some(e) = self.ident.sideband(dt, t.kind, t.id) {
                 self.echo = Some(e);
                 // The warning receiver would cover this weak sound.
@@ -2830,9 +2836,11 @@ impl Engine {
         let air = self.hw.air(self.world.own[2], x.pos[2], l.range);
         let ident = if picked { &mut self.look } else { &mut self.ident };
         ident.step(now, dt, &x, &l, &self.hw, air, true);
-        if let Some(k) = ident.id.as_ref().and_then(|d| d.name().map(|n| (n, d.guesses[0].1))) {
-            self.tracks[i].kind = Some(k);
-            self.job = self.job.filter(|j| j.0 != id);
+        if let Some(d) = ident.id.clone() {
+            relabel(&mut self.tracks[i].kind, &d);
+            if d.name().is_some() {
+                self.job = self.job.filter(|j| j.0 != id);
+            }
         }
     }
 
@@ -3386,6 +3394,16 @@ pub fn hprf_span(lambda: f64) -> f64 {
 
 /// Full width of the Doppler waterfall, Hz. MPRF: the highest PRF. The other modes: the
 /// lowest one, so that the PRF changes do not show at the sides.
+/// The type label of a track takes the latest result. A result that is not safe after some seconds, and
+/// that has a different first type, removes the label.
+fn relabel(kind: &mut Option<(&'static str, f32)>, id: &ident::Id) {
+    if let Some(name) = id.name() {
+        *kind = Some((name, id.guesses[0].1));
+    } else if id.time > 3.0 && kind.is_some_and(|k| id.guesses.first().is_some_and(|g| g.0 != k.0)) {
+        *kind = None;
+    }
+}
+
 pub fn span(mode: Mode, scale: f64, lambda: f64) -> f64 {
     match mode {
         Mode::Hprf => hprf_span(lambda),

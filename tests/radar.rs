@@ -2050,3 +2050,19 @@ fn look_up_lock_needs_no_notch() {
     println!("{memory} of {steps} steps in memory, {lost} with no lock");
     assert!(lost == 0 && memory * 20 < steps, "{memory} {lost} {steps}");
 }
+
+/// The type label of a track is the latest result: a lock replaces a wrong label from the scan.
+#[test]
+fn lock_replaces_a_wrong_type_label() {
+    let mut e = Engine::new(Controls { mode: Mode::Mprf, scenario: Scenario::Beam, ..Default::default() }.fit(), 1);
+    run(&mut e, 14.0);
+    for t in &mut e.tracks {
+        t.kind = Some(("wrong", 0.9));
+    }
+    e.command(Cmd::LockBest);
+    run(&mut e, 20.0);
+    let name = e.view(0.0).id.and_then(|i| i.name()).expect("a type from the lock");
+    let labels: Vec<_> = e.tracks.iter().filter_map(|t| t.kind.map(|k| k.0)).collect();
+    println!("lock: {name}, labels: {labels:?}");
+    assert!(labels.contains(&name) && !labels.contains(&"wrong"), "{name} {labels:?}");
+}
