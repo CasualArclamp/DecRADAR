@@ -9,6 +9,7 @@ use eframe::epaint::shape_transform::adjust_colors;
 
 /// The look of the four scopes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Skin {
     /// The DecSAT look.
     #[default]

@@ -11,6 +11,7 @@ The program starts with this screen. Click a dish, or build your own:
 | `Band` | L, S, C, X, Ku or Ka: transmitter power and loss in the air |
 | `Carrier` | The frequency in the band. A higher frequency makes a narrower beam |
 | `NCTR` | Array only. `In the scan` shows the type beside each track, with no lock |
+| `Time-out` | A track with no echo for this time goes off the display. `Auto`: 8 s for an array with track beams, and 3.6 scans for other antennas. A scan always gets one more pass before it loses a track |
 | `Type` | `Dish`, `Cassegrain` (more gain, higher sidelobes), `Flat` (low sidelobes) or `Array` (nose antenna only, shown as a plate with a grid of elements) |
 | `Diameter` | Beam width and gain. A large dish is heavy, so it turns slowly |
 | `TX power` | Peak power of the transmitter. 16 times the power doubles the range. The ground echoes also become stronger |
@@ -338,8 +339,18 @@ shafts. A dial shows a ring in place of a pointer when the shaft turns too fast 
 and `--feed` select the antenna, and `--track Ku,1` adds a track antenna.
 `--sar strip`, `spot`, `dbs`, `dbs1`, `dbs2` or `gmti` starts a ground map, with `--aim`, `--res`, `--range`, `--looks`, `--left`, `--movers` and `--place`.
 The selection screen opens only when there are no radar options.
-`--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
+`--hear` plays the engine sideband in a lock. `--timeout S` sets the track time-out in seconds. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
 `--course` gives the aircraft of `--fighter` a compass course in degrees, and `--collide` a collision course.
+
+## Settings
+
+The program remembers its settings. It writes them to `decradar-settings.json` beside the exe, 2 seconds
+after a change and when it closes. A start with no options reads the file. A start with options uses only
+the options, and then writes them to the file. A run with `--shot` or `--render` does not change the file.
+Delete the file to get the usual settings again.
+
+In a lock, the numbers of the status strip are averages, and they change three times a second.
+The plot of a track beam of an array stays on the displays for 3 seconds. A plot of the scan stays for two scans.
 
 ## Sector scope
 

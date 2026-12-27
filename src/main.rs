@@ -45,6 +45,7 @@ Options:
   --left             SAR looks to the left (the sea)
   --place X,Y        place of the spotlight image, metres east and north of the start
   --hear             in a lock, the sound of the engine sideband
+  --timeout S        a track with no echo for S seconds goes off the display (0: automatic)
   --mti              Pulse mode: subtract the last scan from the B-scope
   --auto-prf         select HPRF, MPRF or LPRF after the lock
   --truth            show the true target positions
@@ -199,6 +200,7 @@ fn parse() -> Result<Args, String> {
             "--keys" => a.opt.keys = true,
             "--hear" => c.hear = true,
             "--nctr" => c.nctr = true,
+            "--timeout" => c.timeout = num(val()?)?,
             "--react" => {
                 c.react = match val()?.as_str() {
                     "on" => decradar::world::React::On,
@@ -269,6 +271,12 @@ fn parse() -> Result<Args, String> {
     c.scan = scan.unwrap_or(c.antenna.scan(c.platform));
     *c = c.fit();
     a.opt.select = select || !any;
+    // A run that makes a picture or a sound file does not change the settings file.
+    a.opt.save = a.opt.shot.is_none() && a.render.is_none();
+    // A start with no options continues with the settings of the last run.
+    if std::env::args().len() == 1 && let Some(s) = decradar::gui::settings::Saved::load() {
+        s.apply(&mut a.opt);
+    }
     Ok(a)
 }
 

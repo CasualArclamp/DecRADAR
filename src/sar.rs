@@ -24,6 +24,7 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Type {
     #[default]
     Strip,
@@ -65,6 +66,8 @@ impl Type {
 
 /// The settings of the SAR modes.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Setup {
     pub on: bool,
     pub kind: Type,

@@ -4,6 +4,7 @@
 
 mod ground;
 mod ident;
+pub mod settings;
 mod skin;
 pub use skin::Skin;
 
@@ -99,6 +100,8 @@ pub struct Options {
     pub grey_maps: bool,
     /// The first display is a sector (a fan) and not a B-scope.
     pub sector: bool,
+    /// Write the settings to the file when they change.
+    pub save: bool,
 }
 
 /// The units on the display. The controls and the axes stay in nautical miles, feet and knots.
@@ -188,6 +191,7 @@ impl Picture {
 
 /// The tabs of the settings column.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Tab {
     #[default]
     Radar,
@@ -270,6 +274,10 @@ struct App {
     sector: bool,
     /// For each pixel of the sector: the first and the last azimuth column, and the range row.
     fan_map: ((usize, usize, u64, usize), Vec<[u16; 3]>),
+    /// The numbers of the lock strip, with an average.
+    read: Option<Read>,
+    /// The settings in the file, and the time of the last check.
+    saved: (Option<settings::Saved>, Instant),
 }
 
 fn style(ctx: &egui::Context) {
@@ -451,6 +459,82 @@ impl<'a> Scope<'a> {
 }
 
 /// The sector scope: a fan in a plot, with the radar at its point. It is true to shape.
+/// The numbers of the lock strip: azimuth, elevation, height (m), range, closure and SNR. Each number is
+/// an average, and the display takes a new value three times a second, so that you can read it.
+#[derive(Clone, Copy, Debug)]
+struct Read {
+    since: f64,
+    time: f64,
+    live: [f64; 6],
+    shown: [f64; 6],
+    at: f64,
+}
+
+impl Read {
+    /// Time constants of the averages, seconds. The range changes in a steady way, so its average is short.
+    const TAU: [f64; 6] = [0.6, 0.6, 1.5, 0.2, 0.6, 1.0];
+    /// Time between two new values on the display, seconds.
+    const STEP: f64 = 0.33;
+
+    fn height(own: f64, r: f64, el: f64) -> f64 {
+        own + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE)
+    }
+
+    /// `since` is the start time of the lock: a new lock starts new averages.
+    fn next(last: Option<Read>, time: f64, since: f64, raw: [f64; 6]) -> Read {
+        match last {
+            Some(mut r) if r.since == since && time >= r.time => {
+                let dt = time - r.time;
+                for (i, (l, x)) in r.live.iter_mut().zip(raw).enumerate() {
+                    let d = if i == 0 { crate::dsp::wrap(x - *l) } else { x - *l };
+                    *l += d * (1.0 - (-dt / Read::TAU[i]).exp());
+                }
+                r.time = time;
+                if time - r.at >= Read::STEP {
+                    (r.shown, r.at) = (r.live, time);
+                }
+                r
+            }
+            _ => Read { since, time, live: raw, shown: raw, at: time },
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::Read;
+
+    /// Noise on each number: the display changes three times a second, with much less noise, and a new
+    /// lock starts at the new values.
+    #[test]
+    fn average() {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed >> 8) / f64::from(1u32 << 24) - 0.5
+        };
+        let (mut r, mut changes, mut sum, mut n) = (None::<Read>, 0, 0.0, 0);
+        for i in 0..600 {
+            let t = f64::from(i) / 60.0;
+            let raw = [0.9 + 0.01 * noise(), 0.02, 9000.0, 130_000.0 - 250.0 * t, 250.0 + 6.0 * noise(), 18.0 + 4.0 * noise()];
+            let next = Read::next(r, t, 5.0, raw);
+            changes += usize::from(r.is_some_and(|l| l.shown != next.shown));
+            if t > 3.0 {
+                sum += (next.shown[5] - 18.0).powi(2);
+                n += 1;
+                // The range average follows a target that closes at 250 m/s.
+                assert!((next.shown[3] - raw[3]).abs() < 150.0, "range {} {}", next.shown[3], raw[3]);
+            }
+            r = Some(next);
+        }
+        assert!((28..=31).contains(&changes), "{changes} changes in 10 s");
+        // The noise has an RMS of 1.15 dB.
+        assert!((sum / f64::from(n)).sqrt() < 0.25, "SNR noise {}", (sum / f64::from(n)).sqrt());
+        let new = Read::next(r, 10.0, 10.0, [-0.5; 6]);
+        assert_eq!(new.shown, [-0.5; 6]);
+    }
+}
+
 struct Fan {
     apex: egui::Pos2,
     r: f32,
@@ -560,6 +644,8 @@ impl App {
             grey_maps: opt.grey_maps,
             sector: opt.sector,
             fan_map: Default::default(),
+            read: None,
+            saved: (None, Instant::now()),
             rows: VecDeque::new(),
             pending: VecDeque::new(),
             owed: 0.0,
@@ -595,6 +681,32 @@ impl App {
             app.launch();
         }
         app
+    }
+
+    /// The settings that the next start gets.
+    fn to_save(&self) -> settings::Saved {
+        settings::Saved {
+            controls: Controls { paused: false, steer: None, ..self.c },
+            mix: self.mix,
+            truth: self.truth,
+            hint: self.hint,
+            tab: self.tab,
+            height: !self.map_side,
+            metric: self.u == METRIC,
+            skin: Some(self.skin),
+            grey_maps: self.grey_maps,
+            sector: self.sector,
+        }
+    }
+
+    /// Write the settings when they are different from the file.
+    fn keep(&mut self) {
+        let now = self.to_save();
+        if self.opt.save && self.saved.0.as_ref() != Some(&now) {
+            now.save();
+            self.saved.0 = Some(now);
+        }
+        self.saved.1 = Instant::now();
     }
 
     /// Start the simulator thread, one time only.
@@ -1022,6 +1134,7 @@ impl App {
                 if self.c.antenna.kind == Kind::Array && self.c.platform == Platform::Airborne && self.c.digital() {
                     choice(ui, "NCTR", &mut self.c.nctr, &[(false, "In a lock"), (true, "In the scan")]);
                 }
+                choice(ui, "Time-out", &mut self.c.timeout, &[(0.0, "Auto"), (8.0, "8 s"), (16.0, "16 s"), (32.0, "32 s")]);
                 // The dish on the ground can look almost straight up.
                 let tilt = if self.c.platform == Platform::Ground { -2.0..=85.0 } else { -15.0..=20.0 };
                 slide(ui, "Tilt", &mut self.c.tilt, tilt, 0.5, "°");
@@ -1468,6 +1581,8 @@ impl App {
     }
 
     fn strip(&mut self, ui: &mut Ui) {
+        self.read = self.view.as_ref().and_then(|v| v.stt.map(|s| Read::next(self.read, v.time, s.since, [s.az, s.el, Read::height(v.own[2], s.range, s.el), s.range, s.closure, f64::from(s.snr_db)])));
+        let read = self.read;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         let p = ui.painter();
         let Some(v) = &self.view else { return };
@@ -1510,11 +1625,9 @@ impl App {
         // Scan angle and height come first, in large digits, at the same place in a scan and a lock.
         const BIG: f32 = 28.0;
         let u = self.u;
-        let height = |r: f64, el: f64| {
-            let h = v.own[2] + r * el.sin() + (r * el.cos()).powi(2) / (2.0 * RE);
-            format!("{:5.0}", u.height(h.max(0.0)))
-        };
-        let (az, el) = v.stt.map_or((v.az, v.el), |s| (s.az, s.el));
+        let height = |r: f64, el: f64| format!("{:5.0}", u.height(Read::height(v.own[2], r, el).max(0.0)));
+        // In a lock the numbers are averages, and they change three times a second.
+        let (az, el) = read.map_or((v.az, v.el), |r| (r.shown[0], r.shown[1]));
         let (az, el) = v.sar.map_or((az, el), |m| (m.0, -(v.own[2] / self.map_range(v)).min(1.0).asin()));
         item(format!("{:+6.1}°", crate::dsp::wrap(az).to_degrees()), "az", BIG);
         item(format!("{:+5.1}°", el.to_degrees()), "el", BIG);
@@ -1525,11 +1638,12 @@ impl App {
                 item(format!("{:.0}", v.own[2] / FT * u.high), u.alt, 20.0);
                 item(format!("{:.0}", v.own_vel[1] / KT * u.far), u.speed, 20.0);
             }
-            Some(s) => {
-                item(height(s.range, s.el), u.alt, BIG);
-                item(format!("{:5.1}", u.far(s.range)), u.dist, 20.0);
-                item(format!("{:+5.0}", s.closure / KT * u.far), &format!("{} closure", u.speed), 20.0);
-                item(format!("{:4.1}", s.snr_db), "dB SNR", 20.0);
+            Some(_) => {
+                let r = read.map_or([0.0; 6], |r| r.shown);
+                item(format!("{:5.0}", u.height(r[2].max(0.0))), u.alt, BIG);
+                item(format!("{:5.1}", u.far(r[3])), u.dist, 20.0);
+                item(format!("{:+5.0}", r[4] / KT * u.far), &format!("{} closure", u.speed), 20.0);
+                item(format!("{:4.1}", r[5]), "dB SNR", 20.0);
                 if let Some(n) = v.id.as_ref().filter(|_| self.c.digital()).and_then(|i| i.name()) {
                     item(n.into(), "type", 20.0);
                 }
@@ -1691,7 +1805,7 @@ impl App {
                 (false, Some(r), _) => ay.at(r / NM),
                 _ => continue,
             };
-            let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
+            let age = ((v.time - q.time) / q.life(v.frame_s)) as f32;
             let c = if video { Color32::from_rgb(120, 230, 255) } else { OK };
             // As wide as the angle error (two sigma each side), not as wide as the beam.
             let half = if video { 3.0 } else { (deg(spread(accuracy(q.bw, q.snr_db), q.el)) * 2.0) as f32 / (2.0 * span) as f32 * s.plot.width() };
@@ -2032,7 +2146,7 @@ impl App {
         if self.c.mode != Mode::Pulse {
             for q in &v.plots {
                 if let Some(r) = q.range {
-                    let age = ((v.time - q.time) / (2.2 * v.frame_s)) as f32;
+                    let age = ((v.time - q.time) / q.life(v.frame_s)) as f32;
                     p.circle_filled(pos2(ax.at(r * q.el.cos() / NM), ay.at(high(r, q.el))), 2.0, OK.gamma_multiply((1.0 - age).clamp(0.08, 1.0)));
                 }
             }
@@ -2342,6 +2456,9 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.saved.1.elapsed().as_secs_f32() > 2.0 {
+            self.keep();
+        }
         if let Some(v) = self.sh.view.lock().unwrap().take() {
             self.view = Some(v);
             self.video.copy_from_slice(&self.sh.video.lock().unwrap());
@@ -2411,6 +2528,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.keep();
         self.sh.quit.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
