@@ -717,7 +717,7 @@ fn box_corrects_a_lock_on_a_blade_line() {
         let t = &mut e.world.targets[0];
         let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
         (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
-        let jem = t.jem;
+        let jem = decradar::ident::TYPES[t.kind].blade_rate();
         run(&mut e, 10.0);
         let l = e.world.look(&e.world.targets[0]);
         e.command(Cmd::Lock(l.az, l.range));
@@ -894,7 +894,7 @@ fn lock_finds_the_body_line() {
                 let t = &mut e.world.targets[0];
                 let k = 24.0 * NM / t.pos[0].hypot(t.pos[1]);
                 (t.pos[0], t.pos[1], t.pos[2]) = (t.pos[0] * k, t.pos[1] * k, 4500.0);
-                let jem = t.jem;
+                let jem = decradar::ident::TYPES[t.kind].blade_rate();
                 run(&mut e, 10.0);
                 let l = e.world.look(&e.world.targets[0]);
                 e.command(Cmd::Lock(l.az, l.range));

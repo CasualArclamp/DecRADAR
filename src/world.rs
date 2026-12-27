@@ -334,8 +334,6 @@ pub struct Target {
     pub rcs: f64,
     /// The aircraft, a place in `ident::TYPES`.
     pub kind: usize,
-    /// Engine compressor blade rate, Hz.
-    pub jem: f64,
     /// Slow complex fading (Swerling) state.
     pub fade: C32,
     /// Civil traffic: the part of the route that it flies now.
@@ -462,7 +460,6 @@ impl World {
             cycle,
             rcs: TYPES[kind].rcs,
             kind,
-            jem: TYPES[kind].blade_rate(),
             fade: C32::new(0.6, 0.0),
             leg: None,
         };
@@ -536,7 +533,7 @@ impl World {
                 t.id = id;
                 t.kind = (rng.u64() % HIGH as u64) as usize;
                 let ty = &TYPES[t.kind];
-                (t.rcs, t.jem, t.speed) = (ty.rcs, ty.blade_rate(), ty.speed * KT);
+                (t.rcs, t.speed) = (ty.rcs, ty.speed * KT);
                 t.pos = [own[0] + r * az.sin(), own[1] + r * az.cos(), alt];
                 let h = self.steer(&self.targets[i]);
                 self.targets[i].heading = h;
