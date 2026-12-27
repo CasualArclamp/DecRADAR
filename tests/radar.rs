@@ -1960,3 +1960,32 @@ fn array_shows_only_the_selected_track() {
     assert!(one.1 > 0.4 && one.1 < 0.97 && all.1 < 0.1, "{} {}", one.1, all.1);
     assert!(one.2 + 1 >= all.2, "{} {}", one.2, all.2);
 }
+
+/// In a lock, the track of the locked target stays on the target: the lock moves it.
+#[test]
+fn lock_moves_its_track() {
+    for mode in [Mode::Pulse, Mode::Mprf] {
+        let c = Controls { mode, scenario: Scenario::Beam, ..Default::default() }.fit();
+        let mut e = Engine::new(c, 1);
+        while e.world.time < 14.0 {
+            e.step();
+        }
+        e.command(Cmd::LockBest);
+        let mut worst = 0f64;
+        while e.world.time < 44.0 {
+            e.step();
+            let Some(s) = e.stt.filter(|s| s.locked() && s.coast < 0.3 && !s.memory) else { continue };
+            if e.world.time < 24.0 {
+                continue;
+            }
+            let at = e.world.place(s.range, s.az, s.el);
+            let near = e.tracks.iter().map(|t| {
+                let dt = e.world.time - t.last;
+                (0..3).map(|k| (t.pos[k] + t.vel[k] * dt - at[k]).powi(2)).sum::<f64>().sqrt()
+            }).fold(f64::INFINITY, f64::min);
+            worst = worst.max(near);
+        }
+        println!("{mode:?}: lock {}, the track is at most {worst:.0} m from the lock", e.stt.is_some());
+        assert!(e.stt.is_some() && worst < 300.0, "{mode:?} {worst}");
+    }
+}

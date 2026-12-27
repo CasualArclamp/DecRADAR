@@ -738,6 +738,8 @@ pub struct Engine {
     plate: f64,
     /// The track of this beam.
     visit_for: Option<u32>,
+    /// The track of the locked target. The lock moves it.
+    carried: Option<u32>,
     /// NCTR in the scan: the track that the radar examines now, and the start time.
     job: Option<(u32, f64)>,
     /// A lock with an array: this CPI belongs to the scan, and its pictures and sounds are not used.
@@ -823,6 +825,7 @@ impl Engine {
             visited: false,
             plate: 0.0,
             visit_for: None,
+            carried: None,
             job: None,
             quiet: false,
             chosen: None,
@@ -1943,6 +1946,7 @@ impl Engine {
                     self.errors.pop_front();
                 }
                 self.stt = self.follow(s, &cpi, &sp, &power, notch, (az, el));
+                self.carry();
                 self.recognise(wave.duration());
             }
             None => {
@@ -2737,6 +2741,34 @@ impl Engine {
         let (id, _) = self.chosen?;
         let array = self.beams[0].array && self.stt.is_none() && self.mode() != Mode::Pulse && self.ctl.steer.is_none();
         (array && !self.quiet && self.ctl.digital() && self.tracks.iter().any(|t| t.id == id && t.firm() && self.beam_to(t).is_some())).then_some(id)
+    }
+
+    /// In a lock the scan does not update the tracks. The track of the locked target gets its place and
+    /// its speed from the lock, so its symbol stays on the target.
+    fn carry(&mut self) {
+        let Some(s) = self.stt.filter(|s| !s.hold) else {
+            self.carried = None;
+            return;
+        };
+        if !s.locked() || s.memory || s.coast > 0.3 {
+            return;
+        }
+        let now = self.world.time;
+        let pos = self.world.place(s.range, s.az, s.el);
+        // The place one second later, without the movement of the radar.
+        let next = self.world.place(s.range - s.closure, s.az + s.usual.0, s.el + s.usual.1);
+        let vel = [next[0] - pos[0], next[1] - pos[1] + self.world.own_speed, next[2] - pos[2]];
+        let known = self.carried.filter(|id| self.tracks.iter().any(|t| t.id == *id));
+        // The track that is nearest to the lock, when it started from that track.
+        let near = |t: &Track| {
+            let dt = now - t.last;
+            (0..3).map(|k| (t.pos[k] + t.vel[k] * dt - pos[k]).powi(2)).sum::<f64>().sqrt()
+        };
+        let found = || self.tracks.iter().filter(|t| t.firm()).map(|t| (near(t), t.id)).filter(|x| x.0 < 6000.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1);
+        self.carried = known.or_else(found);
+        if let Some(t) = self.carried.and_then(|id| self.tracks.iter_mut().find(|t| t.id == id)) {
+            (t.pos, t.vel, t.last, t.snr_db) = (pos, vel, now, s.snr_db);
+        }
     }
 
     /// The direction of a track now, if it is in the scan.
