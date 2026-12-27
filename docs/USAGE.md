@@ -341,6 +341,16 @@ The selection screen opens only when there are no radar options.
 `--hear` plays the engine sideband in a lock. `--aircraft` selects the type for `--fighter`, and `--isar` shows the large ISAR page in a lock.
 `--course` gives the aircraft of `--fighter` a compass course in degrees, and `--collide` a collision course.
 
+## Sector scope
+
+`Scope` in the `View` tab (or `--sector`) changes the B-scope into a sector scope. The sector scope is a fan with the
+radar at its point. The curved lines are ranges, and the straight lines are bearings.
+
+- The sector scope is true to shape: two targets that are near to each other look near.
+- The B-scope gives more space to near targets.
+- Clicks, the cursor, the lock and all skins work the same on the two scopes.
+- A velocity search has no range, so it stays a B-scope.
+
 ## Skins
 
 A skin gives the four displays the look of a radar era. Select it with `Skin` in the `View` tab, or with `--skin NAME`.
@@ -367,6 +377,9 @@ reverse video shows a function that is on.
 
 On a DBS or GMTI map, the arrow keys move a cursor across the ground. `Shift` makes it slow. `Enter` or `DESG` makes a
 spotlight image of the place below the cursor. A click on the map does the same.
+
+A new spotlight image moves across the last image in 0.6 s. The display does not go dark. The edge of the new part
+is a line at the azimuth of the antenna: with the antenna 45° to the right, the line is at 45°.
 
 In a DBS sweep the antenna turns slowly near the nose and quickly at the sides, because the radar needs more time for
 each beam width where the Doppler change is small.

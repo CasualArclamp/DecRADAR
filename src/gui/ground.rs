@@ -71,6 +71,11 @@ pub struct Ground {
     next: usize,
     /// Spotlight: all columns, and the part of the aperture in them.
     image: Option<(Arc<Vec<f32>>, f32)>,
+    /// A new spotlight image that moves into the display from the left, and the part of the pass that is done.
+    target: Option<Arc<Vec<f32>>>,
+    wiped: f32,
+    /// A newer image came in the middle of a pass: the columns at the left are of the older one.
+    stale: bool,
     /// Beam sharpening: azimuth columns.
     polar: Vec<f32>,
     fresh: bool,
@@ -129,7 +134,10 @@ impl Ground {
                     self.cols.clear();
                     self.marks.clear();
                     self.focus.clear();
-                    self.image = None;
+                    // A new spotlight image moves in across the last one: the display does not go dark.
+                    if p.kind != Type::Spot || self.image.as_ref().is_none_or(|i| i.0.len() != p.rows * p.rows) {
+                        (self.image, self.target) = (None, None);
+                    }
                     self.next = 0;
                     self.drawn = 0;
                     self.starts += 1;
@@ -156,8 +164,14 @@ impl Ground {
                     }
                 }
                 Out::Image(v, part) => {
-                    self.image = Some((v, part));
-                    self.fresh = true;
+                    let old = self.image.take().map(|i| i.0).filter(|o| o.len() == v.len());
+                    // In the middle of a pass, the pass continues with the newer image.
+                    let busy = old.is_some() && self.target.as_ref().is_some_and(|t| t.len() == v.len());
+                    self.image = Some((old.unwrap_or_else(|| Arc::new(vec![f32::NEG_INFINITY; v.len()])), part));
+                    (self.target, self.stale) = (Some(v), busy);
+                    if !busy {
+                        self.wiped = 0.0;
+                    }
                 }
                 Out::Detail(p, v, part) => self.fine = Some((p, v, part)),
                 Out::Mark(m) => self.marks.push(m),
@@ -336,6 +350,7 @@ impl App {
 
     pub(super) fn sar_image(&mut self, ui: &mut Ui, rect: Rect, dt: f32) {
         let Some(v) = self.view.clone() else { return };
+        self.ground.wipe(dt, v.sar.map_or(0.0, |m| m.0));
         let plan = self.ground.plan.clone();
         let kind = self.c.sar.kind;
         let text = plan.as_ref().filter(|p| p.kind == kind).map_or(String::new(), |p| match kind {
@@ -1191,8 +1206,73 @@ impl App {
 }
 
 impl Ground {
+    /// A new spotlight image goes across the display in this time, seconds.
+    const WIPE: f32 = 0.6;
+
+    /// Move the next part of a new spotlight image into the display. The edge of the new part is a
+    /// line at the azimuth of the antenna `az`, as on a display with the nose of the aircraft up.
+    pub(super) fn wipe(&mut self, dt: f32, az: f64) {
+        let (Some(new), Some((img, _))) = (&self.target, &mut self.image) else { return };
+        let n = (new.len() as f64).sqrt().round() as usize;
+        // Across the line, to the right. The pass goes from one corner of the image to the other.
+        let (mx, my) = (az.cos().abs() as f32, (az.sin() * az.cos().signum()) as f32);
+        let half = (mx + my.abs()) / 2.0;
+        let edge = |part: f32| if part <= 0.0 { f32::NEG_INFINITY } else if part >= 1.0 { f32::INFINITY } else { (2.0 * part - 1.0) * half };
+        let from = edge(self.wiped);
+        self.wiped += dt / Self::WIPE;
+        let to = edge(self.wiped);
+        let img = Arc::make_mut(img);
+        for c in 0..n {
+            let x = ((c as f32 + 0.5) / n as f32 - 0.5) * mx;
+            for r in 0..n {
+                let u = x + ((r as f32 + 0.5) / n as f32 - 0.5) * my;
+                if u > from && u <= to {
+                    img[c * n + r] = new[c * n + r];
+                }
+            }
+        }
+        self.fresh = true;
+        let to = if self.wiped >= 1.0 { n } else { 0 };
+        if to == n && self.stale {
+            // One more pass puts the newest image in all columns.
+            (self.stale, self.wiped) = (false, 0.0);
+        } else if to == n {
+            self.image.as_mut().expect("an image").0 = self.target.take().expect("a new image");
+        }
+    }
+
     /// The tint of a radar picture: `KEEP` holds its grey levels in a skin with one colour.
     fn tint(&self) -> Color32 {
         if self.keep { super::skin::KEEP } else { Color32::WHITE }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new spotlight image moves in from the left, column after column.
+    #[test]
+    fn wipe() {
+        let mut g = Ground::default();
+        g.take(vec![Out::Image(Arc::new(vec![1.0; 16]), 0.5)]);
+        g.wipe(Ground::WIPE, 0.0);
+        assert_eq!(*g.image.as_ref().unwrap().0, vec![1.0; 16]);
+        g.take(vec![Out::Image(Arc::new(vec![2.0; 16]), 1.0)]);
+        g.wipe(Ground::WIPE / 2.0, 0.0);
+        let v = g.image.as_ref().unwrap();
+        assert_eq!((&v.0[..8], &v.0[8..], v.1), (&[2.0; 8][..], &[1.0; 8][..], 1.0));
+        // A newer image in the middle of the pass: the pass continues, and one more pass follows.
+        g.take(vec![Out::Image(Arc::new(vec![3.0; 16]), 1.0)]);
+        g.wipe(Ground::WIPE, 0.0);
+        assert_eq!((&g.image.as_ref().unwrap().0[..8], &g.image.as_ref().unwrap().0[8..]), (&[2.0; 8][..], &[3.0; 8][..]));
+        g.wipe(Ground::WIPE, 0.0);
+        assert!(g.target.is_none() && *g.image.as_ref().unwrap().0 == vec![3.0; 16]);
+        // The antenna at 45 degrees to the right: the edge is a line at 45 degrees.
+        g.take(vec![Out::Image(Arc::new(vec![4.0; 16]), 1.0)]);
+        g.wipe(Ground::WIPE / 2.0, std::f64::consts::FRAC_PI_4);
+        let v = &g.image.as_ref().unwrap().0;
+        let new: Vec<(usize, usize)> = (0..16).filter(|i| v[*i] == 4.0).map(|i| (i / 4, i % 4)).collect();
+        assert!(new.len() == 10 && new.iter().all(|(c, r)| c + r <= 3));
     }
 }
