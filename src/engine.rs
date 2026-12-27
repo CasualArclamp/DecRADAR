@@ -310,6 +310,8 @@ const TYPE_AGAIN: f64 = 20.0;
 
 /// An array with track beams loses a track that has no echo for this time, seconds.
 const TIMEOUT: f64 = 8.0;
+/// The image of a selected track continues through a time with no echo that is this long, seconds.
+const TRACK_GAP: f64 = 6.0;
 
 /// An array sends a beam to each track after this time, seconds.
 const UPDATE: f64 = 1.0;
@@ -829,7 +831,11 @@ impl Engine {
             job: None,
             quiet: false,
             chosen: None,
-            look: Ident::new(seed ^ 0x5e1e),
+            look: {
+                let mut look = Ident::new(seed ^ 0x5e1e);
+                look.gap = TRACK_GAP;
+                look
+            },
             side: false,
             ground2: vec![],
             first: None,
