@@ -1662,7 +1662,7 @@ impl App {
                 } else {
                     p.add(Shape::line(f.arc(k), line));
                 }
-                if span > 100.0 {
+                if span > 80.0 {
                     p.text(f.at(0.0, k) + vec2(3.0, 2.0), Align2::LEFT_TOP, t, font(10.5), MUTED);
                 } else {
                     // A small distance in from the arc: the bearing of the edge is at the corner.
