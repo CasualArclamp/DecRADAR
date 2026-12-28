@@ -7,7 +7,10 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
+# The program must not contain the folder names of this computer.
+$cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargo=cargo",
+    "--remap-path-prefix=$root=decradar") -join [char]0x1f
 $env:CARGO_TARGET_DIR = Join-Path $root 'target\portable'
 cargo build --release --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }

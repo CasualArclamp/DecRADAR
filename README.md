@@ -1,17 +1,31 @@
 # DecRADAR
 
+[![release](https://img.shields.io/github/v/release/CasualArclamp/DecRADAR?logo=github&label=release)](https://github.com/CasualArclamp/DecRADAR/releases/latest) [![downloads](https://img.shields.io/github/downloads/CasualArclamp/DecRADAR/total?logo=github&label=downloads)](https://github.com/CasualArclamp/DecRADAR/releases)
+
 DecRADAR is a radar search and track simulator for Windows, written in Rust. It has an
 airborne radar and a ground radar. The displays and the sounds come from calculated I/Q samples.
 
-![The DecRADAR window](docs/window.png)
+![A lock on a target in MPRF, with its type](docs/window.png)
 
-![A SAR strip map](docs/sar.png)
+A spotlight SAR image of an airport:
+
+![A spotlight SAR image of an airport](docs/sar.png)
+
+An ISAR image of a 757 in a lock:
 
 ![An ISAR image and the type of a locked target](docs/isar.png)
 
+Doppler beam sharpening with the F-16C radar and the green display:
+
+![Doppler beam sharpening with the green display](docs/dbs.png)
+
+The GMTI map of vehicles and ships that move:
+
 ![The GMTI map](docs/gmti.png)
 
-![The dish selection screen](docs/select.png)
+The selection screen:
+
+![The antenna selection screen](docs/select.png)
 
 ## What it does
 
@@ -34,17 +48,32 @@ airborne radar and a ground radar. The displays and the sounds come from calcula
 
 ## Use
 
-1. Run `scripts\build-portable.ps1`. The script writes `exe\decradar.exe`.
-2. Start `exe\decradar.exe`.
-3. Select a dish and push `START RADAR`.
+1. Download the exe file from the [latest release](https://github.com/CasualArclamp/DecRADAR/releases/latest). There is nothing to install.
+2. Start it. Windows can show a warning, because the file has no signature.
+3. Select an antenna and push `START RADAR`.
 4. Select a mode.
 5. Click a track on the B-scope to select it, and double-click it to lock it.
+
+## Build
+
+1. Install [Rust](https://rustup.rs) 1.95 or later, with the MSVC build tools.
+2. Run `powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1`. The script writes `exe\decradar.exe`.
+3. Run `cargo test --release` for the tests.
+
+Only Windows is tested.
+
+## A simulator, not a real radar
+
+DecRADAR is for learning and for fun. It has no connection to radio hardware. The names of real radars and aircraft
+only show which type a preset looks like. Their values come from public sources, and most of them are estimates.
+No manufacturer or air force has a part in this project.
 
 ## More information
 
 - [docs/USAGE.md](docs/USAGE.md): the window, the keys and the command line.
 - [docs/MODEL.md](docs/MODEL.md): the radar model and its limits.
 - [docs/CREDITS.md](docs/CREDITS.md): the authors of the 3D models.
+- [docs/THIRD-PARTY.txt](docs/THIRD-PARTY.txt): the licences of the Rust crates and the fonts.
 
 ## Licence
 

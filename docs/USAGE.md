@@ -27,7 +27,8 @@ again, and the first targets are nearer for a radar with a short range.
 
 ### Real radars
 
-The second row has the radars of six fighters. Each one has only the modes that it really had:
+The second row has the radars of seven fighters. Each one has only the modes that it had. Most of the other values are
+estimates: see [MODEL.md](MODEL.md#real-radars).
 
 | Card | Radar | Modes | Scan limit |
 |---|---|---|---|
