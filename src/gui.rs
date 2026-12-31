@@ -2,6 +2,7 @@
 //! waterfall. The look is the DecSAT look. Each picture has one texel for one physical
 //! pixel (see `dsp::resample`), so nothing aliases.
 
+mod about;
 mod ground;
 mod ident;
 pub mod settings;
@@ -92,6 +93,8 @@ pub struct Options {
     pub height: bool,
     /// Show the list of keys.
     pub keys: bool,
+    /// Show the About window.
+    pub about: bool,
     /// Show km, m and km/h.
     pub metric: bool,
     /// The look of the displays. None: the look of the time of the radar.
@@ -266,6 +269,7 @@ struct App {
     isar_pic: Picture,
     isar_key: (usize, usize),
     help: bool,
+    about: bool,
     ground: ground::Ground,
     skin: Skin,
     /// Ground maps keep their grey levels in a skin with one colour.
@@ -669,6 +673,7 @@ impl App {
             isar_pic: Picture::default(),
             isar_key: (0, 0),
             help: opt.keys,
+            about: opt.about,
             ground: Default::default(),
             opt,
             started: Instant::now(),
@@ -1339,13 +1344,18 @@ impl App {
             ui.set_height(24.0);
             ui.label(RichText::new("DecRADAR").color(SALMON).strong().size(14.0));
             ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(MUTED));
-            if self.select {
-                return;
-            }
             let button = |ui: &mut Ui, name: &str, on: bool, w: f32, tip: &str| {
                 let t = RichText::new(name).color(if on { Color32::WHITE } else { TEXT });
                 ui.add_sized([w, 24.0], egui::Button::new(t).fill(if on { SELECT } else { BG })).on_hover_text(tip).clicked()
             };
+            if self.select {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, "About", self.about, 50.0, "The version, GitHub and donations") {
+                        self.about = !self.about;
+                    }
+                });
+                return;
+            }
             // The button of a mode that the real radar does not have.
             let none = self.c.radar.map(|i| format!("The {} does not have this mode. Modern DSP adds it", RADARS[i].name)).unwrap_or_default();
             let missing = |ui: &mut Ui, name: &str, w: f32| {
@@ -1388,6 +1398,9 @@ impl App {
                 ui.label(RichText::new(format!("{} · {}", r.plane, r.name)).color(MUTED));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "About", self.about, 50.0, "The version, GitHub and donations") {
+                    self.about = !self.about;
+                }
                 if button(ui, "Keys", self.help, 46.0, "Show the keys and the mouse actions (F1)") {
                     self.help = !self.help;
                 }
@@ -2517,6 +2530,7 @@ impl eframe::App for App {
         egui::Panel::top("top").frame(plain(BAR, 6)).show(ui, |ui| {
             self.bar(ui);
         });
+        about::window(ui.ctx(), &mut self.about);
         if self.select {
             egui::CentralPanel::default().frame(plain(BG, 10)).show(ui, |ui| self.selection(ui));
             *self.sh.controls.lock().unwrap() = self.c;
@@ -2603,7 +2617,7 @@ impl App {
 pub fn run(opt: Options) -> eframe::Result {
     let size = opt.size.unwrap_or([1440.0, 900.0]);
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([1000.0, 640.0]).with_title("DecRADAR"),
+        viewport: egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([1060.0, 640.0]).with_title("DecRADAR"),
         ..Default::default()
     };
     eframe::run_native("DecRADAR", native, Box::new(|cc| Ok(Box::new(App::new(cc, opt)))))

@@ -53,6 +53,7 @@ Options:
   --tab T            settings tab: radar | dish | target | sound | view
   --height           show the height display in place of the map
   --keys             show the list of keys
+  --about            show the About window
   --fighter FT,NM    spawn an aircraft: altitude and distance
   --course DEG       its compass course. Without this, it flies to the radar
   --collide          it flies to the place where it meets the radar
@@ -96,7 +97,7 @@ fn parse() -> Result<Args, String> {
         fn num<T: std::str::FromStr>(s: String) -> Result<T, String> {
             s.parse().map_err(|_| format!("'{s}' is not a correct number"))
         }
-        any |= !matches!(arg.as_str(), "--metric" | "--skin" | "--grey-maps" | "--sector" | "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys");
+        any |= !matches!(arg.as_str(), "--metric" | "--skin" | "--grey-maps" | "--sector" | "--mute" | "--volume" | "--echo" | "--tone" | "--motor" | "--size" | "--seed" | "--tab" | "--height" | "--keys" | "--about");
         match arg.as_str() {
             "--render" => a.render = Some(val()?),
             "--mode" => {
@@ -198,6 +199,7 @@ fn parse() -> Result<Args, String> {
             "--grey-maps" => a.opt.grey_maps = true,
             "--sector" => a.opt.sector = true,
             "--keys" => a.opt.keys = true,
+            "--about" => a.opt.about = true,
             "--hear" => c.hear = true,
             "--nctr" => c.nctr = true,
             "--timeout" => c.timeout = num(val()?)?,
